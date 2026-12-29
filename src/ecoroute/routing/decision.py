@@ -96,6 +96,11 @@ class Candidate:
     excluded_because: str | None = None
     # The token-price part of cost_usd, with what it rests on (pricing.RequestCost).
     cost: RequestCost | None = None
+    # The input tokens this model was priced on: the request's, with the part of the cached
+    # prefix probably warm in this model's cache moved from cache writes to cache reads.
+    tokens: RequestTokens | None = None
+    # Cache reads assumed because this model's cache is probably warm (an estimate).
+    warm_reads: int = 0
 
     def score(self, policy: Policy) -> float:
         return self.cost_usd + policy.lambda_energy * self.energy_wh
@@ -178,6 +183,7 @@ class Router:
         models_reason: str | None = None,
         tokens: RequestTokens | None = None,
         out_source: str | None = None,
+        warm: Mapping[str, int] | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
 
@@ -189,6 +195,13 @@ class Router:
         tokens: the request's input tokens (whole request, cache split, how counted); it
         replaces in_tokens. Without either, input is estimated as characters / 4 of the
         scanned text. Every cost in the explanation is labelled an estimate.
+
+        warm: model name -> tokens of the request's cached prefix probably still in that
+        model's prompt cache (gateway.sessions, an estimate). Those tokens are priced as
+        cache reads on that model; every other model pays the cached prefix as a cache write
+        (a cold cache). None means the cache state is not tracked (all assumed cold); {}
+        means it is tracked and no model is warm. It changes prices only: clearance and
+        the quality floor are applied exactly as without it.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -217,7 +230,7 @@ class Router:
             pool = [m for m in self.catalog if m["name"] in keep]
             if models_reason:
                 steps.append(f"Choice limited to {len(pool)} models: {models_reason}.")
-        cands = [self._candidate(m, conf.level, p_success, tokens, out_tokens) for m in pool]
+        cands = [self._candidate(m, conf.level, p_success, tokens, out_tokens, warm) for m in pool]
         allowed = [c for c in cands if c.allowed]
         steps.insert(0, _confidentiality_step(conf, len(allowed), len(cands)))
         if not allowed:
@@ -237,7 +250,7 @@ class Router:
             f"models are predicted to succeed."
         )
 
-        steps.append(_cost_step(tokens, out_tokens))
+        steps.append(_cost_step(tokens, out_tokens, warm, cands))
         if qualified:
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
             steps.append(_choice_step(best, allowed, tokens, out_tokens, out_note))
@@ -279,7 +292,15 @@ class Router:
             below_floor=not qualified,
         )
 
-    def _candidate(self, m, level, p_success, tokens: RequestTokens, out_tokens) -> Candidate:
+    def _candidate(
+        self, m, level, p_success, tokens: RequestTokens, out_tokens, warm=None
+    ) -> Candidate:
+        reads = min(max(0, int((warm or {}).get(m["name"], 0))), tokens.cache_write)
+        if reads:
+            tokens = replace(
+                tokens, cache_read=tokens.cache_read + reads,
+                cache_write=tokens.cache_write - reads,
+            )  # fmt: skip
         price = request_cost(
             m, tokens.uncached_in, tokens.cache_read, tokens.cache_write, out_tokens,
             cache_ttl=tokens.cache_ttl, tokens_estimated=tokens.estimated,
@@ -296,6 +317,8 @@ class Router:
             allowed=allowed,
             excluded_because=None if allowed else f"clearance {clearance} < prompt level {level}",
             cost=price,
+            tokens=tokens,
+            warm_reads=reads,
         )
 
     def true_cost(self, m: Mapping[str, Any], in_tokens: int, out_tokens: int):
@@ -366,16 +389,37 @@ def _fmt_cost(usd: float) -> str:
     return f"estimated ${usd:.5f}"
 
 
-def _cost_step(tokens: RequestTokens, out_tokens: int) -> str:
+def _cost_step(
+    tokens: RequestTokens,
+    out_tokens: int,
+    warm: Mapping[str, int] | None = None,
+    cands: list[Candidate] | None = None,
+) -> str:
     """The baseline every cost in the explanation rests on (rule 1: estimates say so)."""
     text = (
         f"Costs are estimates, not measured: each model is priced on the same request, "
         f"{tokens.describe()}, plus {out_tokens:,} output tokens assumed, at catalog prices."
     )
-    if tokens.cache_write:
+    if not tokens.cache_write:
+        return text
+    hot = [c for c in cands or [] if c.warm_reads]
+    if warm is None:
         text += (
             " The model's cache state is not known, so the cached prefix is priced as a "
             "cold cache write on every model."
+        )
+    elif not hot:
+        text += (
+            " No model has served this conversation's cached prefix within the cache "
+            "lifetime, so the cache is assumed cold and the prefix is priced as a cold "
+            "cache write on every model."
+        )
+    else:
+        names = ", ".join(f"{c.name} ({c.warm_reads:,} tokens)" for c in hot)
+        text += (
+            f" Cache state estimated from this conversation's earlier turns: cache warm on "
+            f"{names} (estimated), priced there as cache reads; every other model is priced "
+            f"with a cold cache write for the cached prefix."
         )
     return text
 
@@ -384,10 +428,15 @@ def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int, out_note: str) 
     """What the chosen model's price rests on, short enough for X-EcoRoute-Reason (the
     header carries only this step, so it repeats the main assumptions of _cost_step)."""
     how = "estimated as characters / 4" if tokens.estimated else tokens.method
-    cache = (
-        f"{tokens.cache_read:,} cache reads assumed" if tokens.cache_read
-        else "cache assumed cold"
-    )  # fmt: skip
+    priced = c.tokens or tokens
+    if c.warm_reads:
+        cache = f"cache warm on {c.name} (estimated): {c.warm_reads:,} cache reads"
+        if priced.cache_write:
+            cache += f", {priced.cache_write:,} cache writes"
+    elif priced.cache_read:
+        cache = f"{priced.cache_read:,} cache reads assumed"
+    else:
+        cache = "cache assumed cold"
     parts = [
         f"{tokens.total:,} input tokens {how}",
         f"assumes {out_tokens:,} output tokens ({out_note})",

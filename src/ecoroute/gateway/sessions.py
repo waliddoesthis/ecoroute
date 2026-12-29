@@ -1,0 +1,202 @@
+"""Per-conversation prompt-cache state: which model probably holds which prefix in its cache.
+
+Each model has its own prompt cache, so the same turn costs cache reads on the model that
+served the conversation a moment ago and a cache write on any other. This module keeps,
+per conversation and per model, the prefixes the gateway sent with a cache breakpoint and
+when they expire, so `choose()` can price the cached prefix as reads on a warm model and
+as writes on a cold one. It is a guess about the provider's cache, labelled an estimate.
+
+Rule 3: nothing here holds prompt text or keys. A conversation and a prefix are known only
+by a keyed hash (HMAC-SHA256 with a random per-process secret, cut to 16 bytes), so a
+stored value cannot be matched against a guessed prompt. Nothing is written to disk; the
+state is lost on restart (every model is then assumed cold). Memory is bounded: at most
+max_conversations conversations (least recently used dropped first) and max_prefixes
+prefixes per model in each.
+
+Cache behaviour followed (https://platform.claude.com/docs/en/build-with-claude/prompt-caching,
+read 2026-12-29):
+- "By default, the cache has a 5-minute lifetime. The cache is refreshed for no additional
+  cost each time the cached content is used. The lifetime is measured from the start of
+  the request that writes or reads the cache entry." A 1h breakpoint lives one hour.
+- Each breakpoint looks for a prior write at its own position and the earlier ones: "The
+  system checks at most 20 positions for each breakpoint, counting the breakpoint itself".
+- "If cache_creation_input_tokens and cache_read_input_tokens are both 0, the prompt
+  wasn't cached": the model then holds nothing for the conversation.
+Billed usage, when the provider reports it, wins over the guess.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
+# Positions each breakpoint checks for a prior write, the breakpoint itself included.
+LOOKBACK_BLOCKS = 20
+DIGEST_BYTES = 16
+
+
+@dataclass(frozen=True)
+class Prefixes:
+    """A request's prefixes, as keyed hashes (no text).
+
+    points[i]: (hash of the request from its start through block i, estimated tokens
+    through block i), blocks in the API's cache order (tools, system, messages).
+    marks: (index into points, ttl) of each cache breakpoint."""
+
+    points: tuple[tuple[bytes, int], ...] = ()
+    marks: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass
+class _Entry:
+    expires: float
+    ttl: str
+    billed: int | None = None  # cached tokens the provider billed through this prefix
+
+
+class CacheState:
+    """Which prefix each model probably has warm, per conversation. Thread-safe."""
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        max_conversations: int = 1000,
+        max_prefixes: int = 16,
+    ) -> None:
+        self.clock = clock
+        self.max_conversations = max_conversations
+        self.max_prefixes = max_prefixes
+        self._secret = os.urandom(32)
+        self._lock = threading.Lock()
+        # conversation hash -> model name -> prefix hash -> entry
+        self._convs: OrderedDict[bytes, dict[str, OrderedDict[bytes, _Entry]]] = OrderedDict()
+
+    def hasher(self) -> hmac.HMAC:
+        """A keyed SHA-256 to feed bytes into; .copy().digest() gives running prefix keys."""
+        return hmac.new(self._secret, digestmod=hashlib.sha256)
+
+    def digest(self, h: hmac.HMAC) -> bytes:
+        return h.digest()[:DIGEST_BYTES]
+
+    def key(self, *parts: bytes) -> bytes:
+        h = self.hasher()
+        for p in parts:
+            h.update(len(p).to_bytes(8, "big") + p)
+        return self.digest(h)
+
+    def __len__(self) -> int:
+        return len(self._convs)
+
+    def snapshot(self) -> dict[bytes, dict[str, dict[bytes, tuple[float, str, int | None]]]]:
+        """A copy of the whole state, for inspection (only hashes, names and numbers)."""
+        with self._lock:
+            return {
+                c: {m: {k: (e.expires, e.ttl, e.billed) for k, e in es.items()}
+                    for m, es in models.items()}
+                for c, models in self._convs.items()
+            }  # fmt: skip
+
+    def _purge(self, entries: OrderedDict[bytes, _Entry], now: float) -> None:
+        for k in [k for k, e in entries.items() if e.expires <= now]:
+            del entries[k]
+
+    def _match(self, entries, prefixes: Prefixes) -> tuple[int, list[bytes]]:
+        """(tokens readable from entries, the entries hit), the longest hit over all
+        breakpoints, each looking back LOOKBACK_BLOCKS positions."""
+        best, hit = 0, []
+        for idx, _ttl in prefixes.marks:
+            for j in range(idx, max(-1, idx - LOOKBACK_BLOCKS), -1):
+                k, tokens = prefixes.points[j]
+                e = entries.get(k)
+                if e is not None:
+                    hit.append(k)
+                    best = max(best, tokens if e.billed is None else min(tokens, e.billed))
+                    break
+        return best, hit
+
+    def warm(self, conv: bytes, prefixes: Prefixes) -> dict[str, int]:
+        """Model name -> tokens of this request's prefix probably in that model's cache
+        (estimated tokens, capped at what the provider billed as cached when known).
+        Models with nothing warm are left out."""
+        if not prefixes.marks:
+            return {}
+        with self._lock:
+            models = self._convs.get(conv)
+            if models is None:
+                return {}
+            self._convs.move_to_end(conv)
+            now, out = self.clock(), {}
+            for name, entries in list(models.items()):
+                self._purge(entries, now)
+                if not entries:
+                    del models[name]
+                    continue
+                tokens, _ = self._match(entries, prefixes)
+                if tokens > 0:
+                    out[name] = tokens
+            return out
+
+    def record(
+        self,
+        conv: bytes,
+        model: str,
+        prefixes: Prefixes,
+        usage: Mapping[str, Any] | None,
+        started: float,
+    ) -> None:
+        """After `model` answered a request (status 200) that started at `started`.
+
+        usage: the response's usage. When it has cache_read_input_tokens or
+        cache_creation_input_tokens, those billed numbers decide: both 0 means the model
+        cached nothing (the conversation is cold on it); reads 0 means the prefixes
+        thought warm were not. Without them, the breakpoints are assumed written."""
+        if not prefixes.marks:
+            return
+        read = created = None
+        if isinstance(usage, Mapping) and (
+            "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+        ):
+            read = _count(usage.get("cache_read_input_tokens"))
+            created = _count(usage.get("cache_creation_input_tokens"))
+        with self._lock:
+            models = self._convs.get(conv)
+            if models is None:
+                models = self._convs[conv] = {}
+            self._convs.move_to_end(conv)
+            while len(self._convs) > self.max_conversations:
+                self._convs.popitem(last=False)
+            if read is not None and read + created == 0:
+                models.pop(model, None)  # not cached, e.g. below the model's minimum length
+                return
+            entries = models.setdefault(model, OrderedDict())
+            self._purge(entries, self.clock())
+            _, hit = self._match(entries, prefixes)
+            for k in hit:
+                if read == 0:  # billed no reads: what looked warm was not
+                    del entries[k]
+                else:  # a hit refreshes the entry's lifetime
+                    entries[k].expires = started + TTL_SECONDS[entries[k].ttl]
+            # Billed cached tokens cover the prefix through the last breakpoint, so they
+            # cap what any of this request's breakpoints can be read as next time.
+            billed = None if read is None else read + created
+            for idx, ttl in prefixes.marks:
+                k = prefixes.points[idx][0]
+                entries[k] = _Entry(started + TTL_SECONDS[ttl], ttl, billed)
+                entries.move_to_end(k)
+            while len(entries) > self.max_prefixes:
+                entries.popitem(last=False)
+
+
+def _count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0

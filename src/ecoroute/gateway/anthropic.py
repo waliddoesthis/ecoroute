@@ -18,10 +18,11 @@ Per request:
 2. The graph scores the last thing the human typed (Claude Code's own reminders are
    removed first), so an agent's follow-up turns (tool results only) share that prompt's
    quality score, and its embedding is computed once. The cost covers the whole request
-   (system, tools, every message and tool result), as an estimate (request_tokens), and
-   it grows with the history, so a later turn of the same task can go to another model,
-   which then starts with a cold prompt cache. Nothing keeps a task on one model yet:
-   cache state and the rule for when to switch come later (tasks 6 and 7).
+   (system, tools, every message and tool result), as an estimate (request_tokens). The
+   cached prefix is priced as cache reads on a model whose prompt cache is probably warm
+   for this conversation and as a cache write on the others (sessions.CacheState, from
+   earlier turns and the provider's billed usage). There is no rule yet that keeps a task
+   on one model (task 7): the warm model only wins when it is the cheapest.
 3. When the client asked for the cheapest model on offer (Claude Code's background tasks
    ask for Haiku), that request is kept on it; otherwise the graph chooses freely.
 4. If the chosen model rejects the request (400, for example a thinking setting it does
@@ -55,6 +56,7 @@ from ecoroute.gateway.redaction import (
     restore_message,
     restore_stream,
 )
+from ecoroute.gateway.sessions import CacheState, Prefixes
 from ecoroute.routing import NoAllowedModel
 from ecoroute.routing.decision import output_tokens
 from ecoroute.routing.pricing import RequestTokens
@@ -297,34 +299,46 @@ def _chars(block: Mapping[str, Any]) -> int:
     return len(json.dumps({k: v for k, v in block.items() if k != "cache_control"}, default=str))
 
 
-def _leaves(parts: list[Mapping[str, Any]]):
-    """Each part, with a tool_result's content blocks walked one by one (each can carry
-    its own cache_control breakpoint), the tool_result itself after them."""
-    for part in parts:
-        if part.get("type") == "tool_result" and isinstance(part.get("content"), list):
-            yield from ((b, _block_chars(b)) for b in _blocks(part["content"]))
-            yield part, 0
+def _nested(part: Mapping[str, Any]) -> bool:
+    return part.get("type") == "tool_result" and isinstance(part.get("content"), list)
+
+
+def _leaves(body: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any], int]]:
+    """(tag, part, characters) for each block of a request, in the API's cache order:
+    tools, system, then every message's blocks, a tool_result's content blocks one by one
+    (each can carry its own cache_control breakpoint) and the tool_result itself after
+    them. tag says where the block sits (section, message index and role), for the prefix
+    hash. Messages that are not objects are skipped."""
+    parts: list[tuple[str, Mapping[str, Any]]] = [
+        ("tools", t) for t in body.get("tools") or [] if isinstance(t, Mapping)
+    ]
+    parts += [("system", b) for b in _blocks(body.get("system"))]
+    for i, msg in enumerate(body.get("messages") or []):
+        if isinstance(msg, Mapping):
+            parts += [(f"m{i}:{msg.get('role')}", b) for b in _blocks(msg.get("content"))]
+    out = []
+    for tag, part in parts:
+        if _nested(part):
+            out += [(tag + ":in", b, _block_chars(b)) for b in _blocks(part["content"])]
+            out.append((tag, part, 0))
         else:
-            yield part, _block_chars(part)
+            out.append((tag, part, _block_chars(part)))
+    return out
 
 
-def request_tokens(body: Mapping[str, Any]) -> RequestTokens:
+def request_tokens(body: Mapping[str, Any], leaves=None) -> RequestTokens:
     """Estimated input tokens of a whole Messages request: tool definitions, system prompt,
     every message (tool calls, tool results, files read), as characters / 4.
 
     Tokens up to the last cache_control breakpoint (in the API's order: tools, system,
     messages, including blocks inside a tool_result) are the cached prefix, given as cache
-    writes: without the model's cache state (not tracked here) a cold cache is assumed. A
-    1h breakpoint makes the writes 1h. Messages that are not objects are skipped. Only
-    lengths are kept, never the text."""
-    parts: list[Mapping[str, Any]] = [t for t in body.get("tools") or [] if isinstance(t, Mapping)]
-    parts += _blocks(body.get("system"))
-    for msg in body.get("messages") or []:
-        if isinstance(msg, Mapping):
-            parts += _blocks(msg.get("content"))
+    writes (a cold cache); the router prices them as cache reads on a model whose cache is
+    probably warm for this conversation (see sessions.CacheState). A 1h breakpoint makes
+    the writes 1h. Only lengths are kept, never the text. leaves: _leaves(body), when the
+    caller has already walked the request."""
     total = prefix = 0
     ttl = "5m"
-    for part, chars in _leaves(parts):
+    for _tag, part, chars in _leaves(body) if leaves is None else leaves:
         total += chars
         mark = part.get("cache_control")
         if isinstance(mark, Mapping):
@@ -342,6 +356,91 @@ def request_tokens(body: Mapping[str, Any]) -> RequestTokens:
         uncached_in=new, cache_write=cached, cache_ttl=ttl,
         method="characters / 4 over the whole request (system, tools, every message)",
     )  # fmt: skip
+
+
+def _canonical(part: Mapping[str, Any], drop: tuple[str, ...] = ("cache_control",)) -> bytes:
+    """A block as stable bytes to hash (never kept): sorted JSON without cache_control,
+    which moves from turn to turn while the content stays the same."""
+    text = json.dumps({k: v for k, v in part.items() if k not in drop}, sort_keys=True, default=str)
+    return text.encode("utf-8", "surrogatepass")
+
+
+def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> Prefixes:
+    """The request's prefixes as keyed hashes (sessions.Prefixes): one running hash per
+    block, with the estimated tokens through it, and the positions of its breakpoints (a
+    top-level cache_control marks the last block). No text is kept."""
+    h, points, marks, total = state.hasher(), [], [], 0
+    for tag, part, chars in _leaves(body) if leaves is None else leaves:
+        total += chars
+        drop = ("cache_control", "content") if _nested(part) else ("cache_control",)
+        h.update(tag.encode() + b"\0" + _canonical(part, drop) + b"\0")
+        points.append((state.digest(h.copy()), total // CHARS_PER_TOKEN))
+        mark = part.get("cache_control")
+        if isinstance(mark, Mapping):
+            marks.append((len(points) - 1, "1h" if mark.get("ttl") == "1h" else "5m"))
+    top = body.get("cache_control")
+    if isinstance(top, Mapping) and points:
+        marks.append((len(points) - 1, "1h" if top.get("ttl") == "1h" else "5m"))
+    return Prefixes(tuple(points), tuple(marks))
+
+
+def conversation_key(
+    body: Mapping[str, Any], incoming: Mapping[str, str], state: CacheState
+) -> bytes:
+    """A conversation's identity: a keyed hash of the caller's credential (each API key's
+    organization has its own cache), the system prompt and the first user message. Only
+    the hash is kept, never the credential or the text. incoming: lower-case names."""
+    first = next(
+        (m for m in body.get("messages") or []
+         if isinstance(m, Mapping) and m.get("role") == "user"),
+        {},
+    )  # fmt: skip
+    return state.key(
+        str(incoming.get("x-api-key", "")).encode("utf-8", "replace"),
+        str(incoming.get("authorization", "")).encode("utf-8", "replace"),
+        b"\0".join(_canonical(b) for b in _blocks(body.get("system"))),
+        b"\0".join(_canonical(b) for b in _blocks(first.get("content"))),
+    )
+
+
+# A stream's usage is in its first event (message_start); stop looking after this much.
+_USAGE_SCAN_BYTES = 64 * 1024
+_NEED_MORE = object()
+
+
+def _stream_usage(buf: bytes):
+    """The usage of message_start at the start of an SSE stream ({} when it has none), or
+    _NEED_MORE while that event has not fully arrived."""
+    events = buf.replace(b"\r\n", b"\n").split(b"\n\n")
+    for event in events[:-1]:  # the last piece may be incomplete
+        for line in event.split(b"\n"):
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                data = json.loads(line[5:])
+            except ValueError:
+                continue
+            if isinstance(data, Mapping) and data.get("type") == "message_start":
+                message = data.get("message")
+                usage = message.get("usage") if isinstance(message, Mapping) else None
+                return usage if isinstance(usage, Mapping) else {}
+    return _NEED_MORE
+
+
+async def tap_usage(chunks: AsyncIterator[bytes], on_usage) -> AsyncIterator[bytes]:
+    """Pass a stream on unchanged and call on_usage(usage) once its message_start has
+    arrived. Only the first bytes are looked at, then dropped; if no message_start comes
+    within _USAGE_SCAN_BYTES, on_usage is never called."""
+    buf, looking = b"", True
+    async for chunk in chunks:
+        if looking:
+            buf += chunk
+            usage = _stream_usage(buf)
+            if usage is not _NEED_MORE:
+                on_usage(usage)
+            if usage is not _NEED_MORE or len(buf) > _USAGE_SCAN_BYTES:
+                buf, looking = b"", False
+        yield chunk
 
 
 class ScanCache:
@@ -582,6 +681,10 @@ def register_messages(
             floor=det.floor, weak_kinds=det.weak_kinds, stop_at_restricted=det.stop_at_restricted,
         )  # fmt: skip
     scans = ScanCache(det, work)
+    # Which prefix each model probably has in its prompt cache, per conversation (hashes
+    # only, in memory). On app.state so tests can give it a fake clock.
+    caches = CacheState()
+    app.state.prompt_cache = caches
     decisions: OrderedDict[tuple, Any] = OrderedDict()
     reason = "the models that accept Anthropic Messages requests (Claude Code's format)"
     hosted = caller_keys_only or bool(getattr(backend, "caller_keys_only", False))
@@ -601,7 +704,7 @@ def register_messages(
             return refuse_no_key()
         return None
 
-    def choose(body: dict, request: Request):
+    def choose(body: dict, request: Request, incoming: Mapping[str, str]):
         if not pool:
             raise HTTPException(503, "no model with an anthropic_base_url provider is deployed")
         requested = str(body.get("model") or "")
@@ -630,11 +733,17 @@ def register_messages(
         # Cost covers the whole request (after redaction); the quality score reads prompt.
         # A growing agent turn misses this decision cache, but eco keeps the prompt's
         # embedding by hash, so only the cost and p_success are computed again.
-        tokens = request_tokens(body)
+        # The cache lifetime runs from the start of the request (prompt-caching docs).
+        started = caches.clock()
+        leaves = _leaves(body)
+        tokens = request_tokens(body, leaves)
+        prefixes = cache_prefixes(body, caches, leaves)
+        conv = conversation_key(body, incoming, caches)
+        warm = caches.warm(conv, prefixes)
         out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
-            tokens, out_tokens, out_source,
+            tokens, out_tokens, out_source, tuple(sorted(warm.items())),
         )  # fmt: skip
         d = decisions.get(key)
         if d is None:
@@ -642,7 +751,7 @@ def register_messages(
                 d = eco.route(
                     prompt, context=context, policy=policy,
                     out_tokens=out_tokens, out_source=out_source, tokens=tokens,
-                    classification=conf, models=names, models_reason=why,
+                    classification=conf, models=names, models_reason=why, warm=warm,
                 )  # fmt: skip
             except NoAllowedModel as e:
                 raise HTTPException(403, f"no model reachable here is cleared for this: {e}") from e
@@ -655,7 +764,8 @@ def register_messages(
             decisions.move_to_end(key)
         allowed = {c.name for c in d.candidates if c.allowed}
         asked = asked if asked is not None and asked["name"] in allowed else None
-        return d, asked, body, mapping, kinds, prompt
+        seen = (conv, prefixes, started)
+        return d, asked, body, mapping, kinds, prompt, seen
 
     @app.post("/v1/messages")
     async def messages(request: Request):
@@ -663,7 +773,10 @@ def register_messages(
         if (refused := hosted_refusal(incoming)) is not None:
             return refused
         body = await request.json()
-        d, asked, body, mapping, kinds, prompt = await run_in_threadpool(choose, body, request)
+        d, asked, body, mapping, kinds, prompt, seen = await run_in_threadpool(
+            choose, body, request, incoming
+        )
+        conv, prefixes, started = seen
         chosen = by_name[d.model]
         headers = d.headers()
         if decision_log is not None and not _is_tool_turn(body):
@@ -695,13 +808,25 @@ def register_messages(
         )
         out = {**_ascii(headers), **passthrough_headers(r)}
         ctype = r.headers.get("content-type", "application/json")
+
+        def served(usage: Mapping[str, Any] | None) -> None:
+            """The model that answered now probably holds this request's prefixes."""
+            caches.record(conv, model["name"], prefixes, usage, started)
+
         if body.get("stream") and r.status_code == 200:
-            stream = restore_stream(relay(r), mapping) if mapping else relay(r)
+            raw = tap_usage(relay(r), served)
+            stream = restore_stream(raw, mapping) if mapping else raw
             return StreamingResponse(
                 stream, status_code=200, media_type="text/event-stream", headers=out
             )
         content = await r.aread()
         await r.aclose()
+        if r.status_code == 200:
+            try:
+                usage = json.loads(content).get("usage")
+            except (ValueError, AttributeError):
+                usage = None
+            served(usage if isinstance(usage, Mapping) else None)
         if mapping and r.status_code == 200:
             try:
                 content = json.dumps(restore_message(json.loads(content), mapping)).encode()

@@ -645,3 +645,268 @@ def test_block_chars_never_fails_on_a_malformed_document():
         {"type": "text", "text": "ok"},
     ]}]}  # fmt: skip
     assert request_tokens(body).total >= 1
+
+
+# Session cache state (task 6): each model has its own prompt cache, per conversation.
+# Test prices copied from tests/test_pricing.py (official page, read 2026-12-29).
+CACHED = [
+    {"name": "claude-haiku-4-5", "provider": "anthropic", "api_id": "claude-haiku-4-5",
+     "clearance": "internal", "anchor": {"model": "b"}, "price_in_per_mtok": 1.00,
+     "price_out_per_mtok": 5.00, "price_cache_write_5m_per_mtok": 1.25,
+     "price_cache_write_1h_per_mtok": 2.00, "price_cache_read_per_mtok": 0.10},
+    {"name": "claude-opus-5-6", "provider": "anthropic", "api_id": "claude-opus-5-6",
+     "clearance": "internal", "anchor": {"model": "c"}, "price_in_per_mtok": 4.00,
+     "price_out_per_mtok": 20.00, "price_cache_write_5m_per_mtok": 5.00,
+     "price_cache_write_1h_per_mtok": 8.00, "price_cache_read_per_mtok": 0.20},
+]  # fmt: skip
+SESSION_SECRET = "zebra-quartz-session"
+
+
+class UsageUpstream(Upstream):
+    """A fake upstream that reports prompt-cache usage, in JSON or in message_start."""
+
+    def __init__(self, usage=None):
+        super().__init__()
+        self.usage = usage
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        self.calls.append((request.url.path, body, dict(request.headers)))
+        usage = {"input_tokens": 5, "output_tokens": 1, **(self.usage or {})}
+        msg = {"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+               "content": [], "usage": usage}  # fmt: skip
+        if not body.get("stream"):
+            return httpx.Response(200, json=msg)
+        start = json.dumps({"type": "message_start", "message": msg}).encode()
+        sse = b"event: message_start\r\ndata: " + start + b"\r\n\r\n"
+        sse += b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+
+def cached_client(upstream, p=(0.1, 0.97)):
+    """Opus 5.6 is the only model that qualifies (Haiku 4.5 is predicted to fail), so a
+    conversation stays on Opus while Haiku is priced next to it. clock: the fake time."""
+    base = ModelMeanPredictor().fit(np.zeros((2, 2)), np.array([p, p]), ["b", "c"])
+    eco = EcoRoute(base, "fake", CACHED)
+    eco.embed = lambda texts: np.zeros((len(texts), 3), np.float32)
+    seen = []
+    route = eco.route
+
+    def recording_route(*a, **kw):
+        seen.append(route(*a, **kw))
+        return seen[-1]
+
+    eco.route = recording_route
+    backend = AnthropicBackend(PROVIDERS, env={}, transport=httpx.MockTransport(upstream))
+    app = create_app(eco, EchoBackend(), messages_backend=backend, providers=PROVIDERS)
+    clock = [1000.0]
+    app.state.prompt_cache.clock = lambda: clock[0]
+    return TestClient(app), seen, clock
+
+
+def _turn(n, ttl=None, first="fix the bug " + SESSION_SECRET):
+    """Turn n of a conversation with 100,000 cached tokens (400k characters of system
+    prompt behind a breakpoint), Claude Code style: a breakpoint on the last block too."""
+    mark = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
+    messages = [{"role": "user", "content": first}]
+    for i in range(1, n):
+        messages += [{"role": "assistant", "content": f"answer {i}"},
+                     {"role": "user", "content": f"next step {i}"}]  # fmt: skip
+    last = messages[-1]["content"]
+    messages[-1] = {"role": "user",
+                    "content": [{"type": "text", "text": last, "cache_control": mark}]}  # fmt: skip
+    return {
+        "model": "claude-opus-5-6", "max_tokens": 100,
+        "system": [{"type": "text", "text": "s" * 400_000, "cache_control": mark}],
+        "messages": messages,
+    }  # fmt: skip
+
+
+def _by_name(d):
+    return {c.name: c for c in d.candidates}
+
+
+def _opus_reads(seen):
+    return _by_name(seen[-1])["claude-opus-5-6"].warm_reads
+
+
+def test_session_state_second_turn_reads_the_cache_on_the_same_model_only():
+    client, seen, _clock = cached_client(Upstream())
+    r1 = client.post("/v1/messages", json=_turn(1))
+    r2 = client.post("/v1/messages", json=_turn(2))
+    assert r1.status_code == r2.status_code == 200
+    d1, d2 = seen
+    assert d1.model == d2.model == "claude-opus-5-6"
+    # Turn 1: nothing is warm, every model writes the cached prefix.
+    assert _by_name(d1)["claude-opus-5-6"].cost.cache_read_usd == 0
+    assert "cache assumed cold" in r1.headers["x-ecoroute-reason"]
+    # Turn 2 on Opus 5.6: the 100,000 cached tokens (and turn 1's few) are read, about
+    # $0.02 (PRODUCT.md).
+    opus = _by_name(d2)["claude-opus-5-6"]
+    assert 100_000 <= opus.warm_reads <= 100_010
+    assert opus.cost.cache_read_usd == pytest.approx(0.02, rel=0.001)
+    assert opus.cost.cache_write_usd < 0.0001  # only the few new tokens are written
+    # Haiku 4.5 never served this conversation: its cache is cold, the prefix is written.
+    haiku = _by_name(d2)["claude-haiku-4-5"]
+    assert haiku.warm_reads == 0 and haiku.cost.cache_read_usd == 0
+    assert haiku.cost.cache_write_usd == pytest.approx(0.125, rel=0.001)
+    # The explanation says which state was assumed, as an estimate.
+    reason = r2.headers["x-ecoroute-reason"]
+    assert f"cache warm on claude-opus-5-6 (estimated): {opus.warm_reads:,} cache reads" in reason
+    assert "Price basis (estimate)" in reason and reason.isascii()
+    text = d2.explain()
+    assert f"cache warm on claude-opus-5-6 ({opus.warm_reads:,} tokens) (estimated)" in text
+    assert "every other model is priced with a cold cache write" in text
+
+
+def test_session_state_other_conversation_or_key_is_cold():
+    client, seen, _clock = cached_client(Upstream())
+    one, two = {"x-api-key": "sk-ant-api-one"}, {"x-api-key": "sk-ant-api-two"}
+    client.post("/v1/messages", json=_turn(1), headers=one)
+    client.post("/v1/messages", json=_turn(2, first="another task entirely"), headers=one)
+    client.post("/v1/messages", json=_turn(2), headers=two)
+    client.post("/v1/messages", json=_turn(2), headers=one)
+    assert [_by_name(d)["claude-opus-5-6"].warm_reads > 0 for d in seen] == [0, 0, 0, 1]
+    assert "cache assumed cold" in seen[1].steps[-1]
+
+
+def test_session_state_expires_after_the_ttl_and_a_hit_refreshes_it():
+    client, seen, clock = cached_client(Upstream())
+
+    def warm_after(dt, n):
+        clock[0] += dt
+        client.post("/v1/messages", json=_turn(n))
+        return _opus_reads(seen) > 0
+
+    assert not warm_after(0, 1)
+    assert warm_after(299, 2)  # within 5 minutes
+    assert warm_after(299, 3)  # the hit at 299 s refreshed the lifetime
+    assert not warm_after(301, 4)  # 5 minutes after the last use: expired, cold again
+    assert "cache assumed cold" in seen[-1].steps[-1]
+
+
+def test_session_state_one_hour_breakpoint_lives_one_hour():
+    client, seen, clock = cached_client(Upstream())
+    client.post("/v1/messages", json=_turn(1, ttl="1h"))
+    clock[0] += 3000
+    client.post("/v1/messages", json=_turn(2, ttl="1h"))
+    assert _opus_reads(seen) >= 100_000
+    assert _by_name(seen[-1])["claude-opus-5-6"].tokens.cache_ttl == "1h"
+    clock[0] += 3601
+    client.post("/v1/messages", json=_turn(3, ttl="1h"))
+    assert _opus_reads(seen) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_session_state_billed_usage_updates_the_state(stream):
+    # The provider billed 40,000 cached tokens: the next turn reads at most that many.
+    up = UsageUpstream({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 40_000})
+    client, seen, _clock = cached_client(up)
+    r = client.post("/v1/messages", json={**_turn(1), "stream": stream})
+    assert r.status_code == 200
+    assert (b"message_start" in r.content) == stream
+    client.post("/v1/messages", json=_turn(2))
+    assert _opus_reads(seen) == 40_000
+    # Both usage fields 0: the model cached nothing, so the next turn is cold on it.
+    up.usage = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    assert client.post("/v1/messages", json={**_turn(3), "stream": stream}).status_code == 200
+    client.post("/v1/messages", json=_turn(4))
+    assert _opus_reads(seen) == 0
+    assert "cache assumed cold" in seen[-1].steps[-1]
+
+
+def test_session_state_no_reads_billed_drops_the_prefix_thought_warm():
+    # Opus looked warm from turn 1, but the provider billed no reads on turn 2.
+    up = UsageUpstream()
+    client, seen, _clock = cached_client(up)
+    client.post("/v1/messages", json=_turn(1))
+    up.usage = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 100_010}
+    client.post("/v1/messages", json=_turn(2))
+    assert _opus_reads(seen) >= 100_000
+    snap = client.app.state.prompt_cache.snapshot()
+    (entries,) = (models["claude-opus-5-6"] for models in snap.values())
+    # Turn 1's entries (its system and last block) are gone; turn 2's own writes remain.
+    assert [billed for _e, _t, billed in entries.values()] == [100_010, 100_010]
+    client.post("/v1/messages", json=_turn(3))
+    assert 100_000 <= _opus_reads(seen) <= 100_010
+
+
+def test_session_state_holds_only_hashes_no_text_or_key(caplog):
+    caplog.set_level("DEBUG")
+    client, _seen, _clock = cached_client(Upstream())
+    key = "sk-ant-api03-" + "k" * 40
+    for n in (1, 2, 3):
+        client.post("/v1/messages", json=_turn(n), headers={"x-api-key": key})
+    state = client.app.state.prompt_cache
+    snap = state.snapshot()
+    assert len(snap) == 1
+    names, blobs = set(), []
+    for conv, models in snap.items():
+        blobs.append(conv)
+        for model, entries in models.items():
+            names.add(model)
+            for prefix, (expires, ttl, billed) in entries.items():
+                blobs.append(prefix)
+                assert isinstance(expires, float) and ttl in ("5m", "1h")
+                assert billed is None or isinstance(billed, int)
+    assert names == {"claude-opus-5-6"}
+    assert all(isinstance(b, bytes) and len(b) == 16 for b in blobs)
+    dump = repr(snap) + repr(vars(state))
+    for text in (SESSION_SECRET, "fix the bug", "next step", "sss", key, "kkkk"):
+        assert text not in dump
+        assert text.encode() not in b"".join(blobs)
+        assert text not in caplog.text
+
+
+def test_session_state_memory_is_bounded():
+    from ecoroute.gateway.sessions import CacheState, Prefixes
+
+    state = CacheState(clock=lambda: 0.0, max_conversations=5, max_prefixes=3)
+    for i in range(50):
+        p = Prefixes(((state.key(b"%d" % i), 10),), ((0, "5m"),))
+        state.record(state.key(b"conv%d" % i), "m", p, None, 0.0)
+    assert len(state) == 5
+    conv = state.key(b"one")
+    for i in range(20):
+        p = Prefixes(((state.key(b"p%d" % i), 10 * i),), ((0, "5m"),))
+        state.record(conv, "m", p, None, 0.0)
+    assert len(state.snapshot()[conv]["m"]) == 3
+    assert len(state) == 5  # the newest conversation pushed out the oldest
+
+
+def test_session_state_tap_reads_usage_split_across_chunks():
+    import asyncio
+
+    from ecoroute.gateway.anthropic import tap_usage
+
+    usage = {"cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}
+    start = json.dumps({"type": "message_start", "message": {"usage": usage}}).encode()
+    sse = b"event: message_start\ndata: " + start + b"\n\nevent: ping\ndata: {}\n\n"
+    chunks = [sse[i : i + 9] for i in range(0, len(sse), 9)]
+    got = []
+
+    async def source():
+        for c in chunks:
+            yield c
+
+    async def run():
+        return [c async for c in tap_usage(source(), got.append)]
+
+    assert b"".join(asyncio.run(run())) == sse  # passed through unchanged
+    assert got == [usage]
+
+
+def test_session_state_never_lets_a_warm_model_skip_clearance():
+    from ecoroute.confidentiality import Classification, Level
+    from ecoroute.routing import Router
+    from ecoroute.routing.pricing import RequestTokens
+
+    catalog = [{**CACHED[0], "clearance": "restricted"}, {**CACHED[1], "clearance": "public"}]
+    d = Router(catalog).decide(
+        "q", {"claude-haiku-4-5": 0.1, "claude-opus-5-6": 0.99},
+        tokens=RequestTokens(10, cache_write=100_000),
+        classification=Classification(Level.CONFIDENTIAL, []),
+        warm={"claude-opus-5-6": 100_000},
+    )  # fmt: skip
+    assert d.model == "claude-haiku-4-5"
+    assert not _by_name(d)["claude-opus-5-6"].allowed
