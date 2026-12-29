@@ -2,15 +2,20 @@
 
 Claude Code sends every request through EcoRoute, which checks it for confidential data,
 picks the cheapest Claude model predicted to handle it, and passes the answer back. A hook
-shows each decision in Claude Code:
+shows a preview of the decision for each prompt you type:
 
 ```
-EcoRoute: claude-haiku-4-5 (easy, 75% cheaper than claude-opus-5-5)
+EcoRoute: claude-haiku-4-5 (easy, est. 75% cheaper than claude-opus-5-5, typed prompt only, list prices)
 ```
 
-The percentage compares this one request's estimated price on the chosen model with its
-estimated price on the priciest allowed model, at catalog list prices. It is an
-estimate for that request, not a measured saving on your bill.
+The hook only sends the prompt you typed to the gateway's `/route` endpoint. Its
+percentage is an estimate from that typed prompt alone (about 4 characters per token),
+at catalog list prices, against the priciest allowed model: it leaves out the system
+prompt, tools, history and prompt-cache pricing. It is not a measured saving on your
+bill, and not the estimate for the whole request. The gateway then routes the whole
+request itself (step 3 below), cache-aware, so the model it actually uses can differ from
+the one the hook named: the `X-EcoRoute-Model` header on the gateway's response is the
+actual choice.
 
 ## Set up (two commands)
 
@@ -43,7 +48,7 @@ What the setup writes:
 | setting | effect |
 |---|---|
 | `env.ANTHROPIC_BASE_URL` | Claude Code sends its requests to the gateway's `/v1/messages` |
-| `hooks.UserPromptSubmit` | `integrations/claude-code/ecoroute_hook.py` prints the decision for each prompt |
+| `hooks.UserPromptSubmit` | `integrations/claude-code/ecoroute_hook.py` prints a preview of the decision for each prompt (typed prompt only) |
 | `env.ANTHROPIC_CUSTOM_HEADERS` | with `--key`: `X-EcoRoute-Key` for a hosted gateway |
 
 To try it without any API key or cost, run the gateway with `--dry-run`: Claude Code then
@@ -69,7 +74,9 @@ answers every prompt with the name of the model that would have been used.
    characters per token), with cache reads, cache writes and price tiers. Each model has
    its own prompt cache, so the model that is probably warm for this conversation is
    priced at cache-read prices and the others at a cache write. All of these are
-   estimates and are labelled so in the explanation.
+   estimates and are labelled so in the explanation. This whole-request estimate, not
+   the hook's typed-prompt preview, is what the gateway routes on, and the model it
+   picks is reported in the `X-EcoRoute-Model` response header.
 4. **Switching mid-conversation.** A conversation warm on one model stays there unless
    the estimated saving of moving clearly beats the cost of moving, including the likely
    return (`SWITCH_MARGIN`, `SWITCH_MIN_RUN` and the other constants in
