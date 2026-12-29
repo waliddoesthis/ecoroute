@@ -56,6 +56,42 @@ class RequestCost:
         return f"${self.usd:.5f} ({kind}; {'; '.join(self.basis)})"
 
 
+@dataclass(frozen=True)
+class RequestTokens:
+    """Input tokens of one request, before it is sent, and how they were counted.
+
+    uncached_in: tokens after the last cache_control breakpoint (or all of them).
+    cache_read / cache_write: tokens up to the last breakpoint, read from or written to the
+    model's prompt cache. Which one applies needs the model's cache state; without it the
+    prefix is given as a cache write (a cold cache), the dearer case.
+    method: how the counts were made (for the explanation), e.g. "characters / 4".
+    """
+
+    uncached_in: int
+    cache_read: int = 0
+    cache_write: int = 0
+    cache_ttl: str = "5m"
+    estimated: bool = True
+    method: str = "characters / 4"
+
+    @property
+    def total(self) -> int:
+        return self.uncached_in + self.cache_read + self.cache_write
+
+    def describe(self) -> str:
+        """The counts as text, for the explanation (no prompt text, only numbers)."""
+        how = f"estimated as {self.method}" if self.estimated else self.method
+        text = f"{self.total:,} input tokens ({how})"
+        cached = []
+        if self.cache_read:
+            cached.append(f"{self.cache_read:,} as cache reads")
+        if self.cache_write:
+            cached.append(f"{self.cache_write:,} as {self.cache_ttl} cache writes")
+        if cached:
+            text += ", of which " + " and ".join(cached)
+        return text
+
+
 def _tier(m: Mapping[str, Any], prompt_tokens: int) -> tuple[Mapping[str, Any], str]:
     tiers = m.get("long_context_price") or []
     if isinstance(tiers, Mapping):

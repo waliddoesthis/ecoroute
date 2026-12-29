@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 
 from ecoroute.confidentiality import Classification, Detector, Level
-from ecoroute.routing.pricing import request_cost
+from ecoroute.routing.pricing import RequestCost, RequestTokens, request_cost
 
 
 class NoAllowedModel(RuntimeError):
@@ -94,6 +94,8 @@ class Candidate:
     allowed: bool
     qualifies: bool = False
     excluded_because: str | None = None
+    # The token-price part of cost_usd, with what it rests on (pricing.RequestCost).
+    cost: RequestCost | None = None
 
     def score(self, policy: Policy) -> float:
         return self.cost_usd + policy.lambda_energy * self.energy_wh
@@ -174,8 +176,13 @@ class Router:
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
+        tokens: RequestTokens | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
+
+        tokens: the request's input tokens (whole request, cache split, how counted); it
+        replaces in_tokens. Without either, input is estimated as characters / 4 of the
+        scanned text. Every cost in the explanation is labelled an estimate.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -187,8 +194,13 @@ class Router:
         """
         pol = Policy.parse(policy, self.profiles) if policy is not None else self.policy
         text = prompt if scan_text is None else scan_text
-        if in_tokens is None:
-            in_tokens = max(1, len(text) // 4)  # rough: about 4 characters per token
+        if tokens is None:
+            if in_tokens is None:  # rough: about 4 characters per token
+                tokens = RequestTokens(
+                    max(1, len(text) // 4), method="characters / 4 of the prompt"
+                )
+            else:
+                tokens = RequestTokens(in_tokens, estimated=False, method="given by the caller")
         # A caller may pass a classification it computed alongside the prediction.
         conf = classification or self.detector.classify(text, context)
         pool = self.catalog
@@ -198,7 +210,7 @@ class Router:
             pool = [m for m in self.catalog if m["name"] in keep]
             if models_reason:
                 steps.append(f"Choice limited to {len(pool)} models: {models_reason}.")
-        cands = [self._candidate(m, conf.level, p_success, in_tokens, out_tokens) for m in pool]
+        cands = [self._candidate(m, conf.level, p_success, tokens, out_tokens) for m in pool]
         allowed = [c for c in cands if c.allowed]
         steps.insert(0, _confidentiality_step(conf, len(allowed), len(cands)))
         if not allowed:
@@ -218,6 +230,7 @@ class Router:
             f"models are predicted to succeed."
         )
 
+        steps.append(_cost_step(tokens, out_tokens))
         if qualified:
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
             steps.append(_choice_step(best, allowed))
@@ -235,13 +248,14 @@ class Router:
                 steps.append(
                     f"No allowed model reaches tau, so {best.name} was chosen as the most "
                     f"likely to succeed (P={_fmt_p(best.p_success)}, {_fmt_cost(best.cost_usd)})."
+                    + _basis(best)
                 )
             else:
                 steps.append(
                     f"No allowed model reaches tau. {best.name} (P={_fmt_p(best.p_success)}, "
                     f"{_fmt_cost(best.cost_usd)}) was chosen as the cheapest within "
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
-                    f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
+                    f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})." + _basis(best)
                 )
 
         known = [p for p in p_success.values() if p is not None]
@@ -257,8 +271,12 @@ class Router:
             below_floor=not qualified,
         )
 
-    def _candidate(self, m, level, p_success, in_tokens, out_tokens) -> Candidate:
-        cost, energy, estimated = self.true_cost(m, in_tokens, out_tokens)
+    def _candidate(self, m, level, p_success, tokens: RequestTokens, out_tokens) -> Candidate:
+        price = request_cost(
+            m, tokens.uncached_in, tokens.cache_read, tokens.cache_write, out_tokens,
+            cache_ttl=tokens.cache_ttl, tokens_estimated=tokens.estimated,
+        )  # fmt: skip
+        cost, energy, estimated = self._full_cost(m, price.usd, out_tokens)
         clearance = Level.parse(m.get("clearance", "public"))
         allowed = clearance >= level
         return Candidate(
@@ -269,6 +287,7 @@ class Router:
             energy_estimated=estimated,
             allowed=allowed,
             excluded_because=None if allowed else f"clearance {clearance} < prompt level {level}",
+            cost=price,
         )
 
     def true_cost(self, m: Mapping[str, Any], in_tokens: int, out_tokens: int):
@@ -283,7 +302,10 @@ class Router:
             USD     = Wh / 1000 * usd_per_kwh + gpu_usd_per_hour * seconds / 3600
         Measured Wh per 1K tokens, when present, replaces the wattage estimate.
         """
-        price = request_cost(m, in_tokens, out=out_tokens).usd
+        return self._full_cost(m, request_cost(m, in_tokens, out=out_tokens).usd, out_tokens)
+
+    def _full_cost(self, m: Mapping[str, Any], price: float, out_tokens: int):
+        """true_cost from the token price already computed: adds hosting and energy."""
         energy_cfg = m.get("energy") or {}
         wh_per_1k = energy_cfg.get("wh_per_1k_out")
         measured = wh_per_1k is not None and energy_cfg.get("source") == "measured"
@@ -308,7 +330,29 @@ def _fmt_p(p: float | None) -> str:
 
 
 def _fmt_cost(usd: float) -> str:
-    return f"${usd:.5f}"
+    return f"estimated ${usd:.5f}"
+
+
+def _cost_step(tokens: RequestTokens, out_tokens: int) -> str:
+    """The baseline every cost in the explanation rests on (rule 1: estimates say so)."""
+    text = (
+        f"Costs are estimates, not measured: each model is priced on the same request, "
+        f"{tokens.describe()}, plus {out_tokens:,} output tokens assumed, at catalog prices."
+    )
+    if tokens.cache_write:
+        text += (
+            " The model's cache state is not known, so the cached prefix is priced as a "
+            "cold cache write on every model."
+        )
+    return text
+
+
+def _basis(c: Candidate) -> str:
+    """What the chosen model's price rests on (from pricing.RequestCost)."""
+    if c.cost is None:
+        return ""
+    kind = "estimate" if c.cost.estimated else "estimate (output tokens assumed)"
+    return f" Price basis ({kind}): {'; '.join(c.cost.basis)}."
 
 
 def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) -> str:
@@ -325,5 +369,9 @@ def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
     priciest = max(allowed, key=lambda c: c.cost_usd)
     if priciest is not best and priciest.cost_usd > 0:
         saved = 100 * (1 - best.cost_usd / priciest.cost_usd)
-        text += f" {saved:.0f}% cheaper than the priciest allowed model, {priciest.name}."
-    return text
+        text += (
+            f" Estimated {saved:.0f}% cheaper than the priciest allowed model, {priciest.name} "
+            f"({_fmt_cost(priciest.cost_usd)}), for this same request; an estimate, "
+            f"not a measured saving."
+        )
+    return text + _basis(best)

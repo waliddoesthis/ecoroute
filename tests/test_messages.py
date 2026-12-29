@@ -4,11 +4,19 @@ import json
 
 import httpx
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from ecoroute.gateway import AnthropicBackend, EchoBackend, EchoMessagesBackend, create_app
-from ecoroute.gateway.anthropic import human_prompt, match_requested, scan_blocks
+from ecoroute.gateway.anthropic import (
+    IMAGE_TOKENS,
+    human_prompt,
+    match_requested,
+    request_tokens,
+    scan_blocks,
+)
 from ecoroute.predictors import ModelMeanPredictor
+from ecoroute.routing.pricing import request_cost
 from ecoroute.service import EcoRoute
 
 AWS = "AKIA" + "IOSFODNN7" + "EXAMPLE"
@@ -280,3 +288,132 @@ def test_match_requested_by_family():
     pool = [m for m in CATALOG if m["provider"] == "anthropic"]
     assert match_requested("claude-haiku-4-5-20251001", pool)["name"] == "claude-haiku-4-5"
     assert match_requested("ecoroute/auto", pool) is None
+
+
+# Whole-request cost: prices from configs/models.yaml (official page, checked 2026-12-29).
+PRICED = [
+    {**CATALOG[1], "price_in_per_mtok": 1.0, "price_cache_write_5m_per_mtok": 1.25,
+     "price_cache_write_1h_per_mtok": 2.0},
+    {**CATALOG[2], "price_in_per_mtok": 4.0, "price_out_per_mtok": 20.0,
+     "price_cache_write_5m_per_mtok": 5.0, "price_cache_write_1h_per_mtok": 8.0},
+]  # fmt: skip
+
+
+def priced_client(upstream):
+    """A client over PRICED that records each decision and what the quality score read."""
+    base = ModelMeanPredictor().fit(np.zeros((2, 2)), np.array([[0.95, 0.97]] * 2), ["b", "c"])
+    eco = EcoRoute(base, "fake", PRICED)
+    seen = {"decisions": [], "embedded": []}
+
+    def embed(texts):
+        seen["embedded"] += list(texts)
+        return np.zeros((len(texts), 3), np.float32)
+
+    route = eco.route
+
+    def recording_route(*a, **kw):
+        d = route(*a, **kw)
+        seen["decisions"].append(d)
+        return d
+
+    eco.embed, eco.route = embed, recording_route
+    backend = AnthropicBackend(PROVIDERS, env={}, transport=httpx.MockTransport(upstream))
+    app = create_app(eco, EchoBackend(), messages_backend=backend, providers=PROVIDERS)
+    return TestClient(app), seen
+
+
+def _tool_turn(prompt, result_text):
+    return [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "a.py"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": result_text}]},
+    ]  # fmt: skip
+
+
+def test_whole_request_tool_result_adds_its_tokens_to_the_cost():
+    client, seen = priced_client(Upstream())
+    small = {"model": "claude-opus-5-5", "max_tokens": 100,
+             "messages": _tool_turn("fix the bug", "x")}  # fmt: skip
+    big = {**small, "messages": _tool_turn("fix the bug", "y" * 400_000)}
+    assert client.post("/v1/messages", json=small).status_code == 200
+    assert client.post("/v1/messages", json=big).status_code == 200
+    d_small, d_big = seen["decisions"]
+    assert d_small.model == d_big.model == "claude-haiku-4-5"
+    extra = d_big.chosen.cost.prompt_tokens - d_small.chosen.cost.prompt_tokens
+    assert 99_000 <= extra <= 101_000  # 400k characters / 4
+    # Haiku 4.5 input at $1 per million tokens: about $0.10 more.
+    assert d_big.chosen.cost_usd - d_small.chosen.cost_usd == pytest.approx(0.1, rel=0.02)
+    # The quality score still reads only what the human typed.
+    assert seen["embedded"] == ["fix the bug", "fix the bug"]
+
+
+def test_whole_request_one_token_message_after_50k_tokens_of_history_costs_the_50k():
+    client, seen = priced_client(Upstream())
+    history = [
+        {"role": "user", "content": "a" * 100_000},
+        {"role": "assistant", "content": "b" * 100_000},
+        {"role": "user", "content": "ok"},
+    ]
+    r = client.post(
+        "/v1/messages", json={"model": "claude-opus-5-5", "max_tokens": 100, "messages": history}
+    )
+    assert r.status_code == 200
+    d = seen["decisions"][0]
+    assert d.chosen.cost.prompt_tokens == pytest.approx(50_000, abs=5)
+    haiku = request_cost(PRICED[0], 50_000, out=100).usd
+    assert d.chosen.cost_usd == pytest.approx(haiku, rel=0.001)
+    last_only = request_cost(PRICED[0], 1, out=100).usd
+    assert d.chosen.cost_usd > 50 * last_only
+
+
+def test_whole_request_counts_system_tools_and_cache_prefix():
+    body = {
+        "tools": [{"name": "Read", "description": "d" * 3_996, "input_schema": {}}],
+        "system": [{"type": "text", "text": "s" * 4_000, "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "q" * 400},
+            {"type": "image", "source": {"type": "base64", "data": "i" * 1_000_000}}]}],
+    }  # fmt: skip
+    t = request_tokens(body)
+    # Tools (about 1,000 tokens) and system (1,000) are before the breakpoint.
+    assert 2_000 <= t.cache_write <= 2_020 and t.cache_ttl == "5m"
+    # 100 tokens of text plus one image at a flat estimate, not its base64 size.
+    assert t.uncached_in == 100 + IMAGE_TOKENS
+    assert t.estimated
+    body["system"][0]["cache_control"]["ttl"] = "1h"
+    assert request_tokens(body).cache_ttl == "1h"
+
+
+def test_whole_request_cold_prefix_is_priced_as_a_cache_write_and_said_so():
+    client, seen = priced_client(Upstream())
+    body = {
+        "model": "claude-opus-5-5", "max_tokens": 100,
+        "system": [{"type": "text", "text": "s" * 40_000, "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "fix the bug"}],
+    }  # fmt: skip
+    client.post("/v1/messages", json=body)
+    d = seen["decisions"][0]
+    assert d.chosen.cost.cache_write_usd == pytest.approx(10_000 * 1.25 / 1e6)
+    assert "cold cache write" in d.explain()
+
+
+def test_whole_request_explanation_says_estimate_with_its_baseline(caplog):
+    caplog.set_level("DEBUG")
+    client, seen = priced_client(Upstream())
+    secret_ish = "zebra-quartz-history " * 5_000
+    body = {"model": "claude-opus-5-5", "max_tokens": 100,
+            "messages": _tool_turn("fix the bug", secret_ish)}  # fmt: skip
+    r = client.post("/v1/messages", json=body)
+    text = seen["decisions"][0].explain()
+    assert "estimate" in text and "not measured" in text
+    assert "input tokens (estimated as characters / 4" in text
+    assert "100 output tokens assumed" in text
+    # The saving line names its baseline and says it is an estimate.
+    reason = r.headers["x-ecoroute-reason"]
+    assert "Estimated" in reason and "cheaper than the priciest allowed model" in reason
+    assert "claude-opus-5-5 (estimated $" in reason and "not a measured saving" in reason
+    assert "Price basis (estimate)" in reason and "token counts estimated" in reason
+    # Rule 3: neither the prompt nor the history is logged.
+    assert "zebra-quartz" not in caplog.text and "fix the bug" not in caplog.text

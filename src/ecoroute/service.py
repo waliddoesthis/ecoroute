@@ -22,6 +22,7 @@ from ecoroute.confidentiality import Classification
 from ecoroute.predictors import CatalogPredictor, Predictor
 from ecoroute.predictors.local import LocalOutcomes
 from ecoroute.routing import Decision, Policy, Router, tuned_profiles
+from ecoroute.routing.pricing import RequestTokens
 
 
 class EcoRoute:
@@ -123,9 +124,12 @@ class EcoRoute:
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
+        tokens: RequestTokens | None = None,
     ) -> Decision:
         """classification: a privacy result the caller already computed (the check is
-        skipped). models / models_reason: see Router.decide."""
+        skipped). models / models_reason: see Router.decide. tokens: the whole request's
+        input tokens for the cost (see Router.decide); the quality score still reads only
+        prompt."""
         text = prompt if scan_text is None else scan_text
         t0 = time.perf_counter()
         if classification is not None:
@@ -153,6 +157,7 @@ class EcoRoute:
             classification=classification,
             models=models,
             models_reason=models_reason,
+            tokens=tokens,
         )
         t_decide = time.perf_counter()
         graph = self.graph()

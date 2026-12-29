@@ -17,7 +17,9 @@ Per request:
    redacted and restored in the answer (redaction.py).
 2. The graph scores the last thing the human typed (Claude Code's own reminders are
    removed first). An agent's follow-up turns (tool results only) share that prompt, so
-   the whole task stays on one model and its prompt cache keeps working.
+   the whole task stays on one model and its prompt cache keeps working. The cost, by
+   contrast, covers the whole request (system, tools, every message and tool result), as
+   an estimate (request_tokens).
 3. When the client asked for the cheapest model on offer (Claude Code's background tasks
    ask for Haiku), that request is kept on it; otherwise the graph chooses freely.
 4. If the chosen model rejects the request (400, for example a thinking setting it does
@@ -50,6 +52,7 @@ from ecoroute.gateway.redaction import (
     restore_stream,
 )
 from ecoroute.routing import NoAllowedModel
+from ecoroute.routing.pricing import RequestTokens
 
 log = logging.getLogger("ecoroute.gateway")
 
@@ -160,6 +163,65 @@ def scan_blocks(body: Mapping[str, Any], include_system: bool = False) -> list[t
             if include_system or not (b.get("type") == "text" and is_reminder(t)):
                 out.append((t, msg.get("role") == "user" and b.get("type") == "text"))
     return [(t, typed) for t, typed in out if t.strip()]
+
+
+# Whole-request token estimate (no tokenizer): about 4 characters per token for English
+# text and code; an image counts as a flat number of tokens, because its base64 size says
+# little about what the provider bills for it.
+CHARS_PER_TOKEN = 4
+IMAGE_TOKENS = 1600
+
+
+def _block_chars(block: Mapping[str, Any]) -> int:
+    """Characters a content block (or tool definition) sends, image tokens as characters."""
+    kind = block.get("type")
+    if kind == "text":
+        return len(block.get("text", ""))
+    if kind == "image":
+        return IMAGE_TOKENS * CHARS_PER_TOKEN
+    if kind == "tool_result":
+        return sum(_block_chars(b) for b in _blocks(block.get("content")))
+    if kind == "tool_use":
+        return len(block.get("name", "")) + len(json.dumps(block.get("input", {})))
+    if kind == "thinking":
+        return len(block.get("thinking", ""))
+    # Tool definitions, documents, redacted thinking, server tool blocks: their JSON size
+    # (base64 attachments are overstated this way).
+    return len(json.dumps({k: v for k, v in block.items() if k != "cache_control"}))
+
+
+def request_tokens(body: Mapping[str, Any]) -> RequestTokens:
+    """Estimated input tokens of a whole Messages request: tool definitions, system prompt,
+    every message (tool calls, tool results, files read), as characters / 4.
+
+    Tokens up to the last cache_control breakpoint (in the API's order: tools, system,
+    messages) are the cached prefix, given as cache writes: without the model's cache state
+    (not tracked here) a cold cache is assumed. A 1h breakpoint makes the writes 1h.
+    Only lengths are kept, never the text."""
+    parts: list[Mapping[str, Any]] = [t for t in body.get("tools") or [] if isinstance(t, Mapping)]
+    parts += _blocks(body.get("system"))
+    for msg in body.get("messages") or []:
+        parts += _blocks(msg.get("content"))
+    total = prefix = 0
+    ttl = "5m"
+    for part in parts:
+        total += _block_chars(part)
+        mark = part.get("cache_control")
+        if isinstance(mark, Mapping):
+            prefix = total
+            if mark.get("ttl") == "1h":
+                ttl = "1h"
+    if isinstance(body.get("cache_control"), Mapping):  # automatic caching: up to the end
+        prefix = total
+        ttl = "1h" if body["cache_control"].get("ttl") == "1h" else ttl
+    cached = prefix // CHARS_PER_TOKEN
+    new = max(0, total // CHARS_PER_TOKEN - cached)
+    if cached + new == 0:
+        new = 1
+    return RequestTokens(
+        uncached_in=new, cache_write=cached, cache_ttl=ttl,
+        method="characters / 4 over the whole request (system, tools, every message)",
+    )  # fmt: skip
 
 
 class ScanCache:
@@ -445,13 +507,19 @@ def register_messages(
                     break
             mapping, kinds = r.mapping, r.kinds
         policy = request.headers.get("x-ecoroute-policy")
-        key = (hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy)
+        # Cost covers the whole request (after redaction); the quality score reads prompt.
+        tokens = request_tokens(body)
+        out_tokens = int(body.get("max_tokens") or 500)
+        key = (
+            hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
+            tokens, out_tokens,
+        )  # fmt: skip
         d = decisions.get(key)
         if d is None:
             try:
                 d = eco.route(
                     prompt, context=context, policy=policy,
-                    out_tokens=int(body.get("max_tokens") or 500),
+                    out_tokens=out_tokens, tokens=tokens,
                     classification=conf, models=names, models_reason=why,
                 )  # fmt: skip
             except NoAllowedModel as e:
