@@ -182,9 +182,13 @@ IMAGE_TOKENS = 1600
 # provider figure): 3,000 text tokens per page, the high end of a dense page, plus one
 # image (IMAGE_TOKENS), so an estimate leans high rather than low.
 PDF_PAGE_TOKENS = 3000 + IMAGE_TOKENS
-# Most pages one PDF is priced at: our own cap (not a provider figure), so a forged page
-# count cannot price a request at trillions of tokens. Every PDF estimate, the size-based
-# fallback included, is at most PDF_MAX_PAGES x PDF_PAGE_TOKENS (2.76M tokens).
+# Most pages one PDF is priced at, so a forged page count cannot price a request at
+# trillions of tokens. The provider's own limit, from
+# https://platform.claude.com/docs/en/build-with-claude/pdf-support (read
+# 2026-12-30): "Maximum pages per request 600 (100 when the request's context
+# window is under 1M tokens)". A whole request holds at most 600 pages, so one PDF does
+# too. Every PDF estimate, the size-based fallback included, is at most
+# PDF_MAX_PAGES x PDF_PAGE_TOKENS (2.76M tokens).
 PDF_MAX_PAGES = 600
 # PDF 1.5 files (LaTeX output, for example) keep their page objects in zlib-compressed
 # object streams (/Type /ObjStm). They are inflated to count pages, within these bounds
