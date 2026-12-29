@@ -1021,22 +1021,43 @@ def test_session_state_more_than_20_positions_behind_is_cold():
     assert _warm_after(one, _mark_last(body))["m"] >= 101_000
 
 
-def test_session_state_one_hour_breakpoint_reading_a_5m_entry_keeps_5_minutes():
-    # Docs: "A request that reads an entry cached with a 5-minute TTL restarts its
-    # 5-minute lifetime, even if the request now sets "ttl": "1h"."
+def test_session_state_5m_hit_does_not_count_when_a_later_1h_breakpoint_misses():
+    # Docs (Mixing different TTLs): "A hit on an entry cached with a 5-minute TTL doesn't
+    # count if a 1-hour cache_control block after it is a cache miss." Turn 2's last 1h
+    # breakpoint is new (a miss), so the 5m entries of turn 1 before it are not read: the
+    # whole prefix is a 1h write, about 100,000 tokens at $8/MTok.
     client, seen, clock = cached_client(Upstream())
     client.post("/v1/messages", json=_turn(1))  # 5m entries at t=1000
     clock[0] += 200
-    client.post("/v1/messages", json=_turn(2, ttl="1h"))  # reads them with ttl 1h
+    client.post("/v1/messages", json=_turn(2, ttl="1h"))
+    opus = _by_name(seen[-1])["claude-opus-5-6"]
+    assert opus.warm_reads == 0
+    assert opus.cost.cache_read_usd == 0
+    assert opus.cost.cache_write_usd == pytest.approx(0.80, rel=0.01)
+    snap = client.app.state.prompt_cache.snapshot()
+    (entries,) = (models["claude-opus-5-6"] for models in snap.values())
+    # Not read, so not refreshed: turn 1's last 5m entry still ends at t=1300. The system
+    # prompt's prefix is written again as 1h (from t=1200), and so is turn 2's last block.
+    assert [v[:2] for v in sorted(entries.values())] == [
+        (1300.0, "5m"), (4800.0, "1h"), (4800.0, "1h"),
+    ]  # fmt: skip
+
+
+def test_session_state_one_hour_breakpoint_reading_a_5m_entry_keeps_5_minutes():
+    # Docs: "A request that reads an entry cached with a 5-minute TTL restarts its
+    # 5-minute lifetime, even if the request now sets "ttl": "1h"." Every 1h breakpoint
+    # here is itself a hit (the same request again), so the 5m hits count.
+    client, seen, clock = cached_client(Upstream())
+    client.post("/v1/messages", json=_turn(1))  # 5m entries at t=1000
+    clock[0] += 200
+    client.post("/v1/messages", json=_turn(1, ttl="1h"))  # reads them with ttl 1h
     assert _opus_reads(seen) >= 100_000
     snap = client.app.state.prompt_cache.snapshot()
     (entries,) = (models["claude-opus-5-6"] for models in snap.values())
-    # The two entries read stay 5m, restarted at t=1200; turn 2's new write is 1h.
-    assert [v[:2] for v in sorted(entries.values())] == [
-        (1500.0, "5m"), (1500.0, "5m"), (4800.0, "1h"),
-    ]  # fmt: skip
+    # The two entries read stay 5m, restarted at t=1200.
+    assert [v[:2] for v in sorted(entries.values())] == [(1500.0, "5m"), (1500.0, "5m")]
     clock[0] += 301
-    client.post("/v1/messages", json=_turn(1, ttl="1h"))  # only those entries match: expired
+    client.post("/v1/messages", json=_turn(1, ttl="1h"))  # expired
     assert _opus_reads(seen) == 0
 
 
@@ -1083,6 +1104,136 @@ def test_session_state_thinking_budget_change_is_cold_display_change_is_not():
     shown = {"type": "enabled", "budget_tokens": 2048, "display": "omitted"}
     assert _warm_after(one, {**two, "thinking": shown})["m"] >= 101_000
     assert _warm_after(one, {**two, "max_tokens": 999})["m"] >= 101_000  # not an invalidator
+
+
+def test_session_state_retry_without_optional_settings_records_what_was_sent():
+    # Opus refuses thinking; the retry without optional settings answers. The state must
+    # hold that payload's prefixes, not the refused request's.
+    up = Upstream(refuse={"claude-opus-5-6": lambda body, h: "thinking" in body})
+    client, seen, clock = cached_client(up)
+    think = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+    turn1 = {**_turn(1), "model": "a-model-not-served-here", **think}
+    r = client.post("/v1/messages", json=turn1)
+    assert r.status_code == 200 and "thinking" not in up.calls[-1][1]
+    clock[0] += 10
+    client.post("/v1/messages", json={**_turn(2), "model": "a-model-not-served-here"})
+    assert _opus_reads(seen) >= 100_000  # what was sent is warm
+    clock[0] += 10
+    client.post("/v1/messages", json={**_turn(2), "model": "a-model-not-served-here", **think})
+    assert _opus_reads(seen) == 0  # with thinking, it was never sent: priced cold
+
+
+@pytest.mark.parametrize(
+    ("api_id", "strips"),
+    [
+        ("claude-haiku-4-5", True), ("claude-haiku-4-5-20251001", True),
+        ("claude-sonnet-4-5", True), ("claude-opus-4-1", True),
+        ("claude-opus-4-20250514", True), ("claude-sonnet-4-20250514", True),
+        ("claude-haiku-5-5", False), ("claude-opus-4-5-20251101", False),
+        ("claude-sonnet-4-6", False), ("claude-opus-5-6", False), ("claude-sonnet-5", False),
+        ("claude-mythos-preview", False), ("claude-fable-5-2", False),
+        ("claude-haiku-6", True), ("gemini-3.8-flash", True), ("", True),  # not named: cold
+    ],
+)  # fmt: skip
+def test_strips_thinking_follows_the_models_named_in_the_docs(api_id, strips):
+    from ecoroute.gateway.anthropic import strips_thinking
+
+    assert strips_thinking({"name": "x", "api_id": api_id}) is strips
+
+
+THINK = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+
+
+def _thinking_tool_loop():
+    """A 1,000-token system prompt, a short question, a thinking block and a tool call,
+    then a 100,000-token tool result behind a breakpoint."""
+    return {
+        "model": "claude-opus-5-6", "max_tokens": 100, **THINK,
+        "system": [{"type": "text", "text": "s" * 4_000, "cache_control": EPH}],
+        "messages": [
+            {"role": "user", "content": "what is in the file?"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "let me read it", "signature": "sig1"},
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "f"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r" * 400_000,
+                 "cache_control": EPH}]},
+        ],
+    }  # fmt: skip
+
+
+def _next(body, user_block):
+    out = _uncached(body)
+    out["messages"] += [
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "now answer", "signature": "sig2"},
+            {"type": "tool_use", "id": "t2", "name": "Read", "input": {"path": "g"}}]
+         if user_block["type"] == "tool_result" else [
+            {"type": "thinking", "thinking": "now answer", "signature": "sig2"},
+            {"type": "text", "text": "it holds r"}]},
+        {"role": "user", "content": [{**user_block, "cache_control": EPH}]},
+    ]  # fmt: skip
+    return out
+
+
+def _served_by(model, p):
+    """A client where model serves the conversation (p: predicted success of Haiku 4.5,
+    Opus 5.6)."""
+    client, seen, clock = cached_client(Upstream(), p=p)
+    client.post("/v1/messages", json=_thinking_tool_loop())
+    assert seen[-1].model == model
+    clock[0] += 10
+    return client, seen
+
+
+def test_session_state_text_turn_after_thinking_is_cold_on_a_model_that_strips_it():
+    # Docs: "On other models, all previously cached thinking blocks are stripped from
+    # context, and any messages that follow those thinking blocks are removed from the
+    # cache" -- "the cache misses from the first of them". Haiku 4.5 strips: only the
+    # system prompt (before the first thinking block) is still warm.
+    client, seen = _served_by("claude-haiku-4-5", (0.97, 0.97))
+    text = {"type": "text", "text": "thanks, now fix it"}
+    client.post("/v1/messages", json=_next(_thinking_tool_loop(), text))
+    haiku = _by_name(seen[-1])["claude-haiku-4-5"]
+    assert 0 < haiku.warm_reads <= 1_010
+    assert haiku.cost.cache_write_usd > 0.12  # the 100,000-token tool result is rewritten
+
+
+def test_session_state_tool_loop_with_thinking_stays_warm_on_a_model_that_strips():
+    # "Cache remains valid when only tool results are provided as user messages."
+    client, seen = _served_by("claude-haiku-4-5", (0.97, 0.97))
+    result = {"type": "tool_result", "tool_use_id": "t2", "content": "ok"}
+    client.post("/v1/messages", json=_next(_thinking_tool_loop(), result))
+    assert _by_name(seen[-1])["claude-haiku-4-5"].warm_reads >= 101_000
+
+
+def test_session_state_text_turn_after_thinking_stays_warm_on_a_model_that_keeps_it():
+    # "On Claude Opus 4.5 and later Opus models [...] thinking blocks are preserved by
+    # default, so the cache remains valid".
+    client, seen = _served_by("claude-opus-5-6", (0.1, 0.97))
+    text = {"type": "text", "text": "thanks, now fix it"}
+    client.post("/v1/messages", json=_next(_thinking_tool_loop(), text))
+    assert _opus_reads(seen) >= 101_000
+
+
+def test_session_state_citations_toggle_invalidates_system_and_messages_not_tools():
+    # Docs: "Citations toggle | ✓ | ✘ | ✘ | Enabling/disabling citations modifies the
+    # system prompt".
+    tools = [{"name": "Read", "description": "d" * 4_000, "input_schema": {"type": "object"},
+              "cache_control": EPH}]  # fmt: skip
+    one = {**_first_turn(), "tools": tools}
+    two = _mark_last(_with_tool_round(one, 1))
+    doc = {"type": "document", "source": {"type": "text", "media_type": "text/plain",
+                                          "data": "the source"}}  # fmt: skip
+    two["messages"][-1]["content"].append(doc)  # after the breakpoint
+    assert _warm_after(one, two)["m"] >= 102_000  # a document without citations: warm
+    two["messages"][-1]["content"][-1] = {**doc, "citations": {"enabled": True}}
+    on = _warm_after(one, two)["m"]
+    assert 1_000 < on < 1_100  # only the tools' entry
+    # Turned off again after a request with citations on: cold again from the system.
+    three = json.loads(json.dumps(two))
+    three["messages"][-1]["content"][-1]["citations"] = {"enabled": False}
+    assert 1_000 < _warm_after(two, three)["m"] < 1_100
 
 
 def test_session_state_tap_applies_the_cumulative_message_delta_usage():

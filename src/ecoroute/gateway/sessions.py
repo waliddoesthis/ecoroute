@@ -24,6 +24,11 @@ read 2026-12-29):
   one position, and so does a run of consecutive `tool_result` blocks".
 - "A request that reads an entry cached with a 5-minute TTL restarts its 5-minute
   lifetime, even if the request now sets "ttl": "1h"." An entry read keeps its own TTL.
+- "A hit on an entry cached with a 5-minute TTL doesn't count if a 1-hour cache_control
+  block after it is a cache miss." Such a hit is not read: the prefix is written again
+  (as 1h through the last 1h breakpoint, "1-hour cache write tokens for (B - A)").
+- Models differ in what they keep (thinking blocks): a model's prefixes can be given
+  apart from the request's (warm's by_model), see anthropic.strips_thinking.
 - "If cache_creation_input_tokens and cache_read_input_tokens are both 0, the prompt
   wasn't cached": the model then holds nothing for the conversation.
 Billed usage, when the provider reports it, wins over the guess.
@@ -118,9 +123,15 @@ class CacheState:
 
     def _match(self, entries, prefixes: Prefixes) -> tuple[int, list[bytes]]:
         """(tokens readable from entries, the entries hit), the longest hit over all
-        breakpoints, each looking back LOOKBACK_BLOCKS positions (not blocks)."""
+        breakpoints, each looking back LOOKBACK_BLOCKS positions (not blocks). A hit on a
+        5m entry does not count when a 1h breakpoint after it is a miss (its own prefix
+        is not cached); that breakpoint then finds nothing (no further lookback)."""
         best, hit = 0, []
         pos = prefixes.positions or range(len(prefixes.points))
+        missed_1h = [
+            idx for idx, ttl in prefixes.marks
+            if ttl == "1h" and prefixes.points[idx][0] not in entries
+        ]  # fmt: skip
         for idx, _ttl in prefixes.marks:
             for j in range(idx, -1, -1):
                 if pos[idx] - pos[j] >= LOOKBACK_BLOCKS:
@@ -128,15 +139,23 @@ class CacheState:
                 k, tokens = prefixes.points[j]
                 e = entries.get(k)
                 if e is not None:
+                    if e.ttl == "5m" and any(m > j for m in missed_1h):
+                        break
                     hit.append(k)
                     best = max(best, tokens if e.billed is None else min(tokens, e.billed))
                     break
         return best, hit
 
-    def warm(self, conv: bytes, prefixes: Prefixes) -> dict[str, int]:
+    def warm(
+        self,
+        conv: bytes,
+        prefixes: Prefixes,
+        by_model: Mapping[str, Prefixes] | None = None,
+    ) -> dict[str, int]:
         """Model name -> tokens of this request's prefix probably in that model's cache
         (estimated tokens, capped at what the provider billed as cached when known).
-        Models with nothing warm are left out."""
+        Models with nothing warm are left out. by_model: the prefixes as a given model
+        processes the request, when they differ from `prefixes` (same breakpoints)."""
         if not prefixes.marks:
             return {}
         with self._lock:
@@ -150,7 +169,7 @@ class CacheState:
                 if not entries:
                     del models[name]
                     continue
-                tokens, _ = self._match(entries, prefixes)
+                tokens, _ = self._match(entries, (by_model or {}).get(name, prefixes))
                 if tokens > 0:
                     out[name] = tokens
             return out
@@ -190,6 +209,7 @@ class CacheState:
             entries = models.setdefault(model, OrderedDict())
             self._purge(entries, self.clock())
             _, hit = self._match(entries, prefixes)
+            read_now = set(hit)
             for k in hit:
                 if read == 0:  # billed no reads: what looked warm was not
                     del entries[k]
@@ -201,9 +221,9 @@ class CacheState:
             for idx, ttl in prefixes.marks:
                 k = prefixes.points[idx][0]
                 e = entries.get(k)
-                if e is not None:  # read just now (refreshed above): it keeps its own TTL
+                if e is not None and k in read_now:  # refreshed above: keeps its own TTL
                     e.billed = e.billed if billed is None else billed
-                else:
+                else:  # new, or a 5m hit that did not count: written again with this TTL
                     entries[k] = _Entry(started + TTL_SECONDS[ttl], ttl, billed)
                 entries.move_to_end(k)
             while len(entries) > self.max_prefixes:

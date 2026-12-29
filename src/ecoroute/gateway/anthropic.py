@@ -373,6 +373,8 @@ def _cache_settings(body: Mapping[str, Any], leaves) -> list[tuple[int, bytes]]:
       output_config.effort: "Plan as if any change to the thinking type, the budget, or the
       top-level effort invalidates the whole cache" (thinking context-and-caching docs);
     - speed: "invalidates system and message caches";
+    - citations: "Citations toggle [...] Enabling/disabling citations modifies the system
+      prompt" (system and messages): whether any block has citations enabled;
     - tool_choice, and whether the prompt has images anywhere: message blocks.
     Tool definitions are hashed as blocks already. An omitted value is not equated with the
     model's default (defaults differ per model), so this can only under-count warmth."""
@@ -385,13 +387,17 @@ def _cache_settings(body: Mapping[str, Any], leaves) -> list[tuple[int, bytes]]:
     config = body.get("output_config")
     effort = config.get("effort") if isinstance(config, Mapping) else None
     images = any(part.get("type") == "image" for _tag, part, _chars in leaves)
+    citations = any(
+        isinstance(part.get("citations"), Mapping) and bool(part["citations"].get("enabled"))
+        for _tag, part, _chars in leaves
+    )
 
     def dump(value: Any) -> bytes:
         return json.dumps(value, sort_keys=True, default=str).encode("utf-8", "surrogatepass")
 
     return [
         (0, dump({"thinking": think, "effort": effort})),
-        (1, dump({"speed": body.get("speed")})),
+        (1, dump({"speed": body.get("speed"), "citations": citations})),
         (2, dump({"tool_choice": body.get("tool_choice"), "images": images})),
     ]
 
@@ -406,6 +412,67 @@ def _run_kind(tag: str, part: Mapping[str, Any]) -> str | None:
     if part.get("type") == "tool_result" or tag.endswith(":in"):
         return "tool_result"
     return "tool_use" if part.get("type") == "tool_use" else None
+
+
+# Models that keep thinking blocks from earlier turns, from "What invalidates the cache"
+# (prompt-caching docs, read 2026-12-29): "On Claude Opus 4.5 and later Opus models, Claude
+# Sonnet 4.6 and later Sonnet models, Claude Haiku 5.5, and every Claude Fable and Claude
+# Mythos model, thinking blocks are preserved by default, so the cache remains valid".
+_CLAUDE_ID = re.compile(r"(?<![a-z0-9])claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?=-|@|$)")
+_FABLE_MYTHOS = re.compile(r"(?<![a-z0-9])claude-(fable|mythos)(?=-|@|$)")
+_KEEPS_FROM = {"opus": (4, 5), "sonnet": (4, 6)}
+
+
+def strips_thinking(model: Mapping[str, Any]) -> bool:
+    """Whether the model strips thinking blocks of earlier turns (the docs: "On other
+    models, all previously cached thinking blocks are stripped from context, and any
+    messages that follow those thinking blocks are removed from the cache"), e.g. Claude
+    Haiku 4.5. A model the docs do not name as keeping them (a later Haiku, a model that
+    is not Claude) is assumed to strip: its cache is then priced colder, never warmer."""
+    name = str(model.get("api_id") or model.get("name") or "").lower()
+    if _FABLE_MYTHOS.search(name):
+        return False
+    m = _CLAUDE_ID.search(name)
+    if m is None:
+        return True
+    family, version = m.group(1), (int(m.group(2)), int(m.group(3) or 0))
+    if family == "haiku":
+        return version != (5, 5)
+    return version < _KEEPS_FROM[family]
+
+
+def _message_index(tag: str) -> int | None:
+    if not tag.startswith("m"):
+        return None
+    try:
+        return int(tag[1:].split(":", 1)[0])
+    except ValueError:
+        return None
+
+
+def stripped_leaves(body: Mapping[str, Any], leaves) -> list | None:
+    """The request's leaves as a model that strips earlier thinking processes them: "A
+    user message that isn't a tool result removes all the earlier thinking blocks, so the
+    cache misses from the first of them" (thinking context-and-caching docs). Thinking
+    blocks before the last user message that has anything but tool results are dropped
+    (a tool-result message with a text block beside counts as such: colder). Applied
+    whether or not the request turns thinking on (also colder). None when nothing is
+    dropped."""
+    last = -1
+    for i, msg in enumerate(body.get("messages") or []):
+        if (
+            isinstance(msg, Mapping) and msg.get("role") == "user"
+            and any(b.get("type") != "tool_result" for b in _blocks(msg.get("content")))
+        ):  # fmt: skip
+            last = i
+    out = [
+        leaf for leaf in leaves
+        if not (
+            leaf[1].get("type") in ("thinking", "redacted_thinking")
+            and (i := _message_index(leaf[0])) is not None and i < last
+        )
+    ]  # fmt: skip
+    return out if len(out) < len(leaves) else None
 
 
 def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> Prefixes:
@@ -813,8 +880,13 @@ def register_messages(
         leaves = _leaves(body)
         tokens = request_tokens(body, leaves)
         prefixes = cache_prefixes(body, caches, leaves)
+        stripped = stripped_leaves(body, leaves)
+        by_model = {}
+        if stripped is not None:
+            sp = cache_prefixes(body, caches, stripped)
+            by_model = {m["name"]: sp for m in pool if strips_thinking(m)}
         conv = conversation_key(body, incoming, caches)
-        warm = caches.warm(conv, prefixes)
+        warm = caches.warm(conv, prefixes, by_model)
         out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
@@ -839,7 +911,18 @@ def register_messages(
             decisions.move_to_end(key)
         allowed = {c.name for c in d.candidates if c.allowed}
         asked = asked if asked is not None and asked["name"] in allowed else None
-        seen = (conv, prefixes, started)
+
+        def sent_prefixes(payload: Mapping[str, Any], model: Mapping[str, Any]) -> Prefixes:
+            """The prefixes of the payload actually sent, as the model that answered
+            processes it (a retry without optional settings has other prefixes)."""
+            if payload is body:
+                return by_model.get(model["name"], prefixes)
+            lv = _leaves(payload)
+            if strips_thinking(model) and (st := stripped_leaves(payload, lv)) is not None:
+                lv = st
+            return cache_prefixes(payload, caches, lv)
+
+        seen = (conv, sent_prefixes, started)
         return d, asked, body, mapping, kinds, prompt, seen
 
     @app.post("/v1/messages")
@@ -851,7 +934,7 @@ def register_messages(
         d, asked, body, mapping, kinds, prompt, seen = await run_in_threadpool(
             choose, body, request, incoming
         )
-        conv, prefixes, started = seen
+        conv, sent_prefixes, started = seen
         chosen = by_name[d.model]
         headers = d.headers()
         if decision_log is not None and not _is_tool_turn(body):
@@ -883,6 +966,9 @@ def register_messages(
         )
         out = {**_ascii(headers), **passthrough_headers(r)}
         ctype = r.headers.get("content-type", "application/json")
+        prefixes = None
+        if r.status_code == 200:
+            prefixes = await run_in_threadpool(sent_prefixes, payload, model)
 
         def served(usage: Mapping[str, Any] | None) -> None:
             """The model that answered now probably holds this request's prefixes."""
