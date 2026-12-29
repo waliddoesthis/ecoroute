@@ -1,7 +1,13 @@
 # EcoRoute model catalog (starting pool). See docs/model-research.md.
 #
-# price_*_per_mtok : USD per 1M tokens, standard tier, as of 2026-10-01.
-#                    Anthropic prices are official; others come from aggregators. Check before production.
+# price_*_per_mtok : USD per 1M tokens, standard tier, as of 2026-10-01 unless the entry has
+#                    prices_checked. Anthropic prices are official; others come from aggregators.
+#                    Check before production.
+# price_cache_*    : Anthropic prompt caching (see routing/pricing.py): cache reads ("hits and
+#                    refreshes") and cache writes with a 5-minute or 1-hour lifetime.
+# long_context_price: higher prices for prompts over above_tokens (all input tokens, cache reads
+#                    and writes included); a request over it pays them on every token.
+# prices_checked / price_source: the date every price of the entry was read from price_source.
 # energy           : Wh per 1K output tokens.
 #                    source "measured": we measure it on the GPU (NVML).
 #                    source "prior": order-of-magnitude estimate by tier; providers do not publish
@@ -91,10 +97,41 @@ models:
     context: 200000
     price_in_per_mtok: 1.00
     price_out_per_mtok: 5.00
+    price_cache_read_per_mtok: 0.10
+    price_cache_write_5m_per_mtok: 1.25
+    price_cache_write_1h_per_mtok: 2.00
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
     energy: {wh_per_1k_out: 0.15, source: prior}
     clearance: internal
     label_source: benchmark_prior
     anchor: {model: claude-3.5-sonnet, shift: 0.0, source: prior}
+
+  - name: claude-haiku-5-5
+    tier: 2
+    provider: anthropic
+    api_id: claude-haiku-5-5
+    context: 1000000
+    price_in_per_mtok: 0.10
+    price_out_per_mtok: 0.50
+    price_cache_read_per_mtok: 0.01
+    price_cache_write_5m_per_mtok: 0.125
+    price_cache_write_1h_per_mtok: 0.20
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
+    long_context_price:
+      above_tokens: 100000
+      price_in_per_mtok: 0.50
+      price_out_per_mtok: 2.50
+      price_cache_read_per_mtok: 0.05
+      price_cache_write_5m_per_mtok: 0.625
+      price_cache_write_1h_per_mtok: 1.00
+    energy: {wh_per_1k_out: 0.15, source: prior}
+    clearance: internal
+    label_source: benchmark_prior
+    anchor: {model: claude-3.5-sonnet, shift: 0.0, source: prior}
+    notes: "Quality score borrowed, not measured: the anchor and shift of claude-haiku-4-5, until
+      Milestone 2 grades this model (label_source benchmark_prior)."
 
   - name: gemini-3.8-flash
     tier: 2
@@ -115,10 +152,34 @@ models:
     context: 1000000
     price_in_per_mtok: 2.00
     price_out_per_mtok: 10.00
+    price_cache_read_per_mtok: 0.10
+    price_cache_write_5m_per_mtok: 2.50
+    price_cache_write_1h_per_mtok: 4.00
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
     energy: {wh_per_1k_out: 0.4, source: prior}
     clearance: internal
     label_source: benchmark_prior
     anchor: {model: gpt-4o, shift: 0.0, source: prior}
+
+  - name: claude-sonnet-5-6
+    tier: 3
+    provider: anthropic
+    api_id: claude-sonnet-5-6
+    context: 1000000
+    price_in_per_mtok: 2.00
+    price_out_per_mtok: 10.00
+    price_cache_read_per_mtok: 0.10
+    price_cache_write_5m_per_mtok: 2.50
+    price_cache_write_1h_per_mtok: 4.00
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
+    energy: {wh_per_1k_out: 0.4, source: prior}
+    clearance: internal
+    label_source: benchmark_prior
+    anchor: {model: gpt-4o, shift: 0.0, source: prior}
+    notes: "Quality score borrowed, not measured: the anchor and shift of claude-sonnet-5-5, until
+      Milestone 2 grades this model (label_source benchmark_prior)."
 
   - name: gemini-3.1-pro
     tier: 3
@@ -140,7 +201,31 @@ models:
     context: 1000000
     price_in_per_mtok: 4.00
     price_out_per_mtok: 20.00
+    price_cache_read_per_mtok: 0.20
+    price_cache_write_5m_per_mtok: 5.00
+    price_cache_write_1h_per_mtok: 8.00
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
     energy: {wh_per_1k_out: 1.0, source: prior}
     clearance: internal
     label_source: benchmark_prior
     anchor: {model: gpt-4o, shift: 0.25, source: prior}
+
+  - name: claude-opus-5-6
+    tier: 4
+    provider: anthropic
+    api_id: claude-opus-5-6
+    context: 1000000
+    price_in_per_mtok: 4.00
+    price_out_per_mtok: 20.00
+    price_cache_read_per_mtok: 0.20
+    price_cache_write_5m_per_mtok: 5.00
+    price_cache_write_1h_per_mtok: 8.00
+    prices_checked: "2026-12-29"
+    price_source: https://platform.claude.com/docs/en/about-claude/pricing
+    energy: {wh_per_1k_out: 1.0, source: prior}
+    clearance: internal
+    label_source: benchmark_prior
+    anchor: {model: gpt-4o, shift: 0.25, source: prior}
+    notes: "Quality score borrowed, not measured: the anchor and shift of claude-opus-5-5, until
+      Milestone 2 grades this model (label_source benchmark_prior)."

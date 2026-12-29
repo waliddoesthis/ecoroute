@@ -93,3 +93,44 @@ def test_route_reports_stage_timings(tmp_path, monkeypatch):
     assert eco.route("mail jane.doe@example.com").level.name == "CONFIDENTIAL"
     assert {"privacy", "embed", "predict", "decide", "explain", "total"} <= set(d.timings_ms)
     assert "total=" in d.headers()["X-EcoRoute-Time-Ms"]
+
+
+ANTHROPIC_PRICE_FIELDS = (
+    "price_in_per_mtok", "price_out_per_mtok", "price_cache_read_per_mtok",
+    "price_cache_write_5m_per_mtok", "price_cache_write_1h_per_mtok",
+)  # fmt: skip
+NEW_CLAUDE = ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
+
+
+def _enabled_catalog():
+    with open("configs/models.yaml") as f:
+        return [m for m in yaml.safe_load(f)["models"] if m.get("enabled", True)]
+
+
+def test_every_enabled_anthropic_entry_has_cache_prices_and_a_check_date():
+    claude = [m for m in _enabled_catalog() if m["provider"] == "anthropic"]
+    assert {m["name"] for m in claude} >= set(NEW_CLAUDE)
+    for m in claude:
+        for field in ANTHROPIC_PRICE_FIELDS:
+            assert isinstance(m.get(field), (int, float)), (m["name"], field)
+        assert m["prices_checked"] == "2026-12-29", m["name"]
+        assert m["price_source"] == "https://platform.claude.com/docs/en/about-claude/pricing"
+        for tier in [m.get("long_context_price")] if m.get("long_context_price") else []:
+            for field in ANTHROPIC_PRICE_FIELDS:
+                assert isinstance(tier.get(field), (int, float)), (m["name"], "tier", field)
+
+
+def test_new_claude_models_load_with_sibling_clearance_and_borrowed_scores():
+    from ecoroute.routing import Router
+
+    loaded = {m["name"]: m for m in Router.from_yaml("configs/models.yaml").catalog}
+    for name in NEW_CLAUDE:
+        m = loaded[name]
+        assert m["api_id"] == name
+        # External API without a ZDR/DPA contract: same clearance as the older Claude models.
+        assert m["clearance"] == "internal"
+        # Scores are borrowed, never presented as measured.
+        assert m["label_source"] == "benchmark_prior"
+        assert m["anchor"]["source"] == "prior"
+        assert "borrowed, not measured" in m["notes"]
+    assert loaded["claude-haiku-5-5"]["long_context_price"]["above_tokens"] == 100_000

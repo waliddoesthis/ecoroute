@@ -169,3 +169,60 @@ def test_router_true_cost_unchanged_for_entries_without_tiers():
     m = {"name": "x", "price_in_per_mtok": 1.0, "price_out_per_mtok": 5.0}
     cost, _wh, _est = Router([m]).true_cost(m, 1_000, 500)
     assert cost == pytest.approx((1_000 * 1.0 + 500 * 5.0) / 1e6)
+
+
+def test_tier_without_cache_prices_names_the_tier_in_its_label():
+    m = {
+        "name": "t",
+        "price_in_per_mtok": 1.0,
+        "price_cache_read_per_mtok": 0.1,
+        "long_context_price": {"above_tokens": 10, "price_in_per_mtok": 2.0},
+    }
+    c = request_cost(m, 5, cache_read=10)
+    # The tier's input price, not the standard tier's cache price.
+    assert c.usd == pytest.approx(15 * 2.0 / 1e6)
+    assert c.estimated
+    assert "over 10 tokens tier" in c.label()
+    assert "in the catalog)" not in c.label()
+
+
+# The four PRODUCT.md prices, costed straight from configs/models.yaml (prices read from
+# the official page on 2026-12-29, recorded in each entry's prices_checked).
+@pytest.mark.parametrize(
+    ("name", "kind", "usd"),
+    [
+        ("claude-opus-5-6", "cache_read", 0.02),  # warm Opus 5.6
+        ("claude-haiku-4-5", "cache_write", 0.125),  # cold Haiku 4.5
+        ("claude-haiku-5-5", "cache_write", 0.0125),  # cold Haiku 5.5, standard tier (D2)
+        ("claude-opus-5-6", "cache_write", 0.50),  # returning to a cold Opus
+    ],
+)
+def test_product_prices_from_the_catalog(name, kind, usd):
+    c = request_cost(_catalog_entry(name), 0, **{kind: 100_000})
+    assert c.usd == pytest.approx(usd)
+    assert c.tier == "standard"
+    assert not c.estimated
+
+
+def test_catalog_haiku_5_5_tier_over_100k_tokens():
+    haiku = _catalog_entry("claude-haiku-5-5")
+    assert request_cost(haiku, 1, cache_write=100_000).usd == pytest.approx(
+        (1 * 0.50 + 100_000 * 0.625) / 1e6
+    )
+    assert request_cost(haiku, 0, cache_read=100_001, out=10).usd == pytest.approx(
+        (100_001 * 0.05 + 10 * 2.50) / 1e6
+    )
+    assert request_cost(haiku, 0, cache_write=100_001, cache_ttl="1h").usd == pytest.approx(
+        100_001 * 1.00 / 1e6
+    )
+
+
+def test_catalog_matches_the_test_fixtures():
+    fields = ("price_in_per_mtok", "price_out_per_mtok", "price_cache_read_per_mtok",
+              "price_cache_write_5m_per_mtok", "price_cache_write_1h_per_mtok")  # fmt: skip
+    for fixture in (OPUS_5_6, HAIKU_4_5, HAIKU_5_5):
+        entry = _catalog_entry(fixture["name"])
+        assert {f: entry[f] for f in fields} == {f: fixture[f] for f in fields}
+    assert _catalog_entry("claude-haiku-5-5")["long_context_price"] == HAIKU_5_5[
+        "long_context_price"
+    ]

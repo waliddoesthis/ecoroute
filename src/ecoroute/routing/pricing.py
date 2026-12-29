@@ -17,7 +17,9 @@ cache writes. Each request is priced on its own: a request over the threshold pa
 higher prices even when part of its prompt is a cache hit".
 
 Older catalog entries have no cache prices. Their cached tokens are priced at the input
-price, as before, and the result is flagged as an estimate saying so.
+price, as before, and the result is flagged as an estimate saying so. The same holds per
+tier: a price tier without its own cache prices prices cached tokens at that tier's input
+price, and the label names the tier.
 """
 
 from __future__ import annotations
@@ -98,12 +100,19 @@ def request_cost(
     p_in = float(prices.get("price_in_per_mtok", m.get("price_in_per_mtok", 0.0)))
     p_out = float(prices.get("price_out_per_mtok", m.get("price_out_per_mtok", 0.0)))
 
+    # A missing cache price falls back to the input price of the same tier (never to the
+    # standard tier's cache price, which would understate a long prompt), flagged as an
+    # estimate that names where the price is missing.
+    where = "catalog entry" if tier == "standard" else f"{tier} tier of the catalog entry"
+
     def cache_price(field: str, tokens: int, what: str) -> float:
         value = prices.get(field)
         if value is not None:
             return float(value)
         if tokens:
-            basis.append(f"{what} priced at the input price (no {field} in the catalog)")
+            basis.append(
+                f"{what} priced at the {tier} tier input price (no {field} in the {where})"
+            )
         return p_in
 
     p_read = cache_price("price_cache_read_per_mtok", cache_read, "cache reads")
