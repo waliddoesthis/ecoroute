@@ -4,9 +4,12 @@
 # Use a hosted EcoRoute API from Claude Code (nothing heavy is installed):
 #   curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh \
 #     | bash -s -- --url https://YOUR-ECOROUTE-HOST --key YOUR_ACCESS_KEY
+# A hosted gateway accepts provider API keys only: set ANTHROPIC_API_KEY to your own
+# Anthropic API key. A Claude.ai login (OAuth token) is refused with HTTP 401.
 #
 # Run your own gateway on this machine and point Claude Code at it:
 #   curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh | bash
+# A local gateway passes Claude Code's own credential through to Anthropic unchanged.
 #
 # Options: --url URL, --key KEY (hosted API), --dir DIR (default ~/.ecoroute),
 #          --docker (run the gateway in Docker instead of a Python venv),

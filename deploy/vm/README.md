@@ -1,8 +1,9 @@
 # Shared EcoRoute API on an Oracle Cloud "Always Free" VM
 
 At no cost, this gives a server that stays on, with HTTPS, running the gateway in hosted
-mode: every caller pays with their own provider key, and only holders of an access key
-get in.
+mode: every caller pays with their own provider API key, and only holders of an access key
+get in. Claude.ai logins (OAuth tokens) are refused with HTTP 401: Claude Code users set
+`ANTHROPIC_API_KEY` to their own Anthropic API key.
 
 ## 1. Create the VM (Oracle Cloud console, about 10 minutes)
 

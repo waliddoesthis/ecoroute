@@ -110,7 +110,10 @@ No new monitoring stack is needed.
 
 ## 7. Choosing a profile per team
 
-| Profile | Accuracy target vs the best model | Measured saving | Typical teams |
+Savings below are the research result on SPROUT benchmark prompts against always using
+GPT-4o, at the benchmark's prices. They are not measured on current models or billed usage.
+
+| Profile | Accuracy target vs the best model | Research saving vs GPT-4o (SPROUT) | Typical teams |
 |---|---|---|---|
 | `quality` | no loss | 34% | Legal drafting, customer-facing answers, code that ships |
 | `balanced` (default) | at most 1 point | 70% | Internal assistants, analytics, knowledge search |

@@ -1,6 +1,10 @@
 # Impact at company scale
 
-This page turns EcoRoute's measured per-request savings into yearly figures at typical
+**Scope.** Comparison A below is a research result on public benchmark prompts with the
+benchmark's prices, against always using GPT-4o. Comparison B is not graded. Neither is
+a measured saving on current models or billed usage, which has not been run yet.
+
+This page turns EcoRoute's research per-request savings into yearly figures at typical
 enterprise volumes. Only the saving rates are measured. Volumes, request sizes and
 prices are assumptions, stated next to each table, so every figure here is an
 **estimate**. To recompute them with your own numbers, run `python scripts/impact.py`.
@@ -19,8 +23,8 @@ prices are assumptions, stated next to each table, so every figure here is an
 - **A** is the headline result. It uses real correctness labels, so its accuracy is
   verified.
 - **B** runs the deployed catalog through the same router. Its model choices come from
-  benchmark anchors, its prices are list prices, and its API energy uses tier priors. It
-  shows the order of magnitude a company would see with today's models.
+  benchmark anchors, its prices are list prices, and its API energy uses tier priors.
+  Its quality is not graded, so it is an estimate, not a measured saving.
 - **B saves less than A** for two reasons. The deployed catalog's cheap models are
   anchored conservatively, and RouterArena prompts are harder on average (about half of
   its hard prompts still go to the top model).
@@ -44,8 +48,8 @@ generates about 10M requests a month.
 
 Spend grows linearly with price, so routing matters more as reference models get more
 expensive. Against the top deployed model (comparison B, $0.0107 per request at 500
-output tokens), the balanced profile saves 53%. At 10M requests a month, that is about
-$680k a year.
+output tokens), the balanced profile's estimated saving is 53% (ungraded, list prices).
+At 10M requests a month, that estimate is about $680k a year.
 
 ## 3. Energy and CO2
 

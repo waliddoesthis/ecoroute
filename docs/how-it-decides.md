@@ -60,7 +60,39 @@ to succeed, or the cheapest one within the profile's fallback margin of it.
   fit within the target minus tau's bound (run 36). Held only to the overall bound
   (run 35), it saved more but pushed balanced's test interval to 1.25 points.
 
-## What it achieves (SPROUT test set, held-out threshold)
+## Claude Code requests: cost of the whole request, cache and switching
+
+On `/v1/messages` (Claude Code and Anthropic SDK apps) the cost side works on the whole
+request, and every figure it produces is an estimate, labelled as one:
+
+- **Whole request.** Tokens are estimated for the system prompt, tools, every message
+  and every tool result (about 4 characters per token, no tokenizer), not just the last
+  thing typed. Output is counted at `max_tokens`, or 500 tokens when no limit is set.
+- **Cache reads, cache writes and tiers.** Each model has its own prompt cache. The
+  model that is probably warm for this conversation (from earlier turns and the
+  provider's billed usage) is priced at cache-read prices; the others pay a cache write
+  of the whole prefix. A price tier over a prompt-length threshold (Claude Haiku 5.5
+  over 100,000 tokens) applies to all of that request's tokens. Prices come from the
+  catalog (`configs/models.yaml`), each entry with its source and the date it was read
+  (`price_source`, `prices_checked`).
+- **Switching.** A conversation warm on one model stays there unless the estimated saving
+  of moving beats the cost of moving, the likely return included, by a margin
+  (`SWITCH_MARGIN` and the other `SWITCH_*` constants in `routing/decision.py`). Those
+  constants are assumptions picked on simulated sessions, not measurements. When the
+  saving is unclear, it stays. Clearance and the quality bar come first.
+- **Model IDs.** A dated ID of a known model (`claude-haiku-4-5-20251001`) stays on that
+  model, never a newer version. A model the catalog does not know is passed through
+  unchanged and unrouted when the content is at most `internal`, and refused (HTTP 403,
+  nothing sent) when it is confidential or restricted.
+
+No saving has been measured on current Claude models or on billed usage yet. That
+comparison is the next milestone, and no savings figure is claimed before it.
+
+## What it achieved in research (SPROUT test set, held-out threshold)
+
+These are research results on public benchmark prompts, with the benchmark's own model
+pool and dataset prices, against always using GPT-4o. They are not a measured saving on
+current models or on anyone's bill.
 
 Graph router v14 (run 36, trained on SPROUT plus BigCodeBench coding tasks), against
 always using GPT-4o (test accuracy 0.845 on SPROUT prompts). Each profile's tau and

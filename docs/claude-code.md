@@ -8,6 +8,10 @@ shows each decision in Claude Code:
 EcoRoute: claude-haiku-4-5 (easy, 75% cheaper than claude-opus-5-5)
 ```
 
+The percentage compares this one request's estimated price on the chosen model with its
+estimated price on the priciest allowed model, at catalog list prices. It is an
+estimate for that request, not a measured saving on your bill.
+
 ## Set up (two commands)
 
 ```bash
@@ -15,10 +19,19 @@ python scripts/serve.py --router artifacts/router.pt      # the gateway, on :808
 python scripts/setup_claude_code.py                       # point Claude Code at it
 ```
 
-Restart Claude Code. Your Anthropic key or Claude login works as before: the gateway passes
-it through to Anthropic and never stores it. For a gateway someone hosts for you:
+Restart Claude Code.
+
+**Local gateway (on your own machine).** Claude Code keeps the credential it already
+uses, and the gateway passes it through to Anthropic unchanged and never stores it.
+EcoRoute is meant for people who pay per token with an API key: it changes which model a
+request is billed on, so a flat-rate subscription plan does not get a smaller bill.
+
+**Hosted gateway (someone runs it for you).** It accepts provider API keys only. Set
+`ANTHROPIC_API_KEY` to your own Anthropic API key (Claude Code sends it as `x-api-key`);
+a Claude.ai login (OAuth token) is refused with HTTP 401 and nothing is forwarded.
 
 ```bash
+export ANTHROPIC_API_KEY=sk-ant-api...   # your own key; the server's keys are never used
 python scripts/setup_claude_code.py --url https://ecoroute.example.com --key YOUR_ACCESS_KEY
 ```
 
@@ -50,16 +63,27 @@ answers every prompt with the name of the model that would have been used.
    value lands on disk. The same value always gets the same placeholder, so Anthropic's
    prompt cache keeps working. `--no-redact` refuses such requests instead (HTTP 403).
    A label you set yourself with `X-EcoRoute-Min-Level` is never redacted away.
-3. **The graph picks the model** from what you typed last. The agent's follow-up turns
-   (tool results only) share that prompt, so a whole task stays on one model.
-4. **Claude Code's background tasks** (titles, summaries) ask for Haiku; a request for the
+3. **The graph picks the model** from what you typed last: the agent's follow-up turns
+   (tool results only) share that prompt's quality score. The cost is estimated for the
+   whole request (system prompt, tools, every message and tool result, at about 4
+   characters per token), with cache reads, cache writes and price tiers. Each model has
+   its own prompt cache, so the model that is probably warm for this conversation is
+   priced at cache-read prices and the others at a cache write. All of these are
+   estimates and are labelled so in the explanation.
+4. **Switching mid-conversation.** A conversation warm on one model stays there unless
+   the estimated saving of moving clearly beats the cost of moving, including the likely
+   return (`SWITCH_MARGIN`, `SWITCH_MIN_RUN` and the other constants in
+   `routing/decision.py`). Those constants are assumptions tuned on simulated sessions,
+   not measurements. When the saving is unclear, it stays. Clearance and the quality bar
+   always come first.
+5. **Claude Code's background tasks** (titles, summaries) ask for Haiku; a request for the
    cheapest model on offer stays on it.
-5. **If the chosen model refuses the request** (HTTP 400, for example a thinking setting a
+6. **If the chosen model refuses the request** (HTTP 400, for example a thinking setting a
    smaller model does not support), it is retried without the optional settings, then on
    the model Claude Code asked for. Rate limits and overload errors go back unchanged so
    Claude Code's own retries work.
-6. **A model the catalog does not know** (a dated ID such as `claude-haiku-4-5-20251001`
-   is known: it matches `claude-haiku-4-5`, never a newer version) is sent unchanged, with
+7. **A model the catalog does not know** (a dated ID such as `claude-haiku-4-5-20251001`
+   is known: it stays on `claude-haiku-4-5`, never a newer version) is sent unchanged, with
    the same model ID and body and no routing, but only when the content is at most
    `internal`. The answer then carries `X-EcoRoute-Reason: passed through unrouted: <model>
    is not in the catalog, sent unchanged; no price known`. Confidential or restricted
