@@ -39,7 +39,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ecoroute.confidentiality import Classification, Detector, Level, NERLayer
 from ecoroute.gateway.redaction import (
@@ -58,6 +58,35 @@ _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 _OPTIONAL_FIELDS = ("thinking", "output_config", "context_management", "effort")
 # Request headers passed on to the provider.
 _FORWARD = ("anthropic-version", "anthropic-beta", "x-api-key", "authorization")
+# Claude.ai subscription (OAuth) access tokens start with this; API keys with sk-ant-api.
+_OAUTH_TOKEN = "sk-ant-oat"
+OAUTH_REFUSED = (
+    "This EcoRoute gateway is hosted and accepts Anthropic API keys only, sent as x-api-key. "
+    "Claude.ai subscription logins (OAuth tokens, Authorization: Bearer) are refused and "
+    "were not forwarded. Use an API key, or run the gateway locally to use your own login."
+)
+
+
+def oauth_credential(headers: Mapping[str, str]) -> bool:
+    """True when a request carries a Claude.ai subscription credential (OAuth) rather than
+    an API key: any Authorization header (Anthropic API keys travel as x-api-key; a Bearer
+    token on the Messages API is an OAuth token), an sk-ant-oat token in any header, or an
+    oauth-* anthropic-beta flag. headers: lower-case names."""
+    if headers.get("authorization"):
+        return True
+    if any(_OAUTH_TOKEN in str(v).lower() for v in headers.values()):
+        return True
+    betas = str(headers.get("anthropic-beta", "")).lower().split(",")
+    return any(b.strip().startswith("oauth-") for b in betas)
+
+
+def refuse_oauth() -> JSONResponse:
+    """401 in the Messages API's error format. The token is never echoed or logged."""
+    log.warning("refused a request with a Claude.ai subscription credential (hosted mode)")
+    return JSONResponse(
+        {"type": "error", "error": {"type": "authentication_error", "message": OAUTH_REFUSED}},
+        status_code=401,
+    )
 
 
 def _blocks(content: Any) -> list[Mapping[str, Any]]:
@@ -197,7 +226,8 @@ class AnthropicBackend:
     The caller's own key (x-api-key or Authorization, as Claude Code sends it) is passed
     through. Without one, the provider's key from the server environment is used, unless
     the gateway is hosted for others (caller_keys_only), where callers always pay with
-    their own key and the server's is never used.
+    their own API key (x-api-key), the server's is never used and Authorization is never
+    forwarded (Claude.ai logins are refused before this, see oauth_credential).
     """
 
     def __init__(
@@ -216,6 +246,8 @@ class AnthropicBackend:
     def _headers(self, provider: Mapping[str, Any], incoming: Mapping[str, str]) -> dict:
         h = {"content-type": "application/json"}
         h.update({k: incoming[k] for k in _FORWARD if k in incoming})
+        if self.caller_keys_only:
+            h.pop("authorization", None)
         h.setdefault("anthropic-version", "2023-06-01")
         if "x-api-key" not in h and "authorization" not in h and not self.caller_keys_only:
             key_env = provider.get("api_key_env")
@@ -321,8 +353,13 @@ def register_messages(
     include_system: bool = False,
     pii_on_tools: bool = False,
     decision_log=None,
+    caller_keys_only: bool = False,
 ):
     """Add /v1/messages and /v1/messages/count_tokens to the gateway app.
+
+    caller_keys_only (hosted for others, also on when the backend is): only API keys are
+    accepted; a request with a Claude.ai subscription credential gets 401 and nothing is
+    sent upstream. A local gateway passes the user's own login through unchanged.
 
     redact: when the request holds text no reachable model is cleared for, replace those
     spans with placeholders and restore them in the answer (see redaction.py) instead of
@@ -344,6 +381,7 @@ def register_messages(
     scans = ScanCache(det, work)
     decisions: OrderedDict[tuple, Any] = OrderedDict()
     reason = "the models that accept Anthropic Messages requests (Claude Code's format)"
+    hosted = caller_keys_only or bool(getattr(backend, "caller_keys_only", False))
 
     def choose(body: dict, request: Request):
         if not pool:
@@ -395,8 +433,10 @@ def register_messages(
 
     @app.post("/v1/messages")
     async def messages(request: Request):
-        body = await request.json()
         incoming = {k.lower(): v for k, v in request.headers.items()}
+        if hosted and oauth_credential(incoming):
+            return refuse_oauth()
+        body = await request.json()
         d, asked, body, mapping, kinds, prompt = await run_in_threadpool(choose, body, request)
         chosen = by_name[d.model]
         headers = d.headers()
@@ -445,11 +485,13 @@ def register_messages(
 
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request):
+        incoming = {k.lower(): v for k, v in request.headers.items()}
+        if hosted and oauth_credential(incoming):
+            return refuse_oauth()
         body = await request.json()
         if not pool:
             raise HTTPException(503, "no model with an anthropic_base_url provider is deployed")
         model = match_requested(str(body.get("model") or ""), pool) or min(pool, key=_price)
-        incoming = {k.lower(): v for k, v in request.headers.items()}
         r = await backend.send(model, body, incoming, path="/v1/messages/count_tokens")
         content = await r.aread()
         await r.aclose()

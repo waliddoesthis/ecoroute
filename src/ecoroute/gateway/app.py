@@ -127,6 +127,7 @@ def create_app(
             redact=redact,
             pii_on_tools=pii_on_tools,
             decision_log=decision_log,
+            caller_keys_only=caller_keys,
         )
 
     @app.get("/health")
