@@ -123,7 +123,9 @@ class SwitchCheck:
     ("clearance" or "quality"). run: earlier turns in a row, newest first, that accepted
     target; away / seen: earlier turns that did not accept target, of those looked at.
     window: turns on target after which a return still finds current warm, from
-    gap_seconds a turn (observed, or SWITCH_TURN_SECONDS assumed) and the cache ttl."""
+    gap_seconds a turn (observed, or SWITCH_TURN_SECONDS assumed), age_seconds since
+    current's cache was last read or written (observed, or one gap assumed) and the
+    cache ttl."""
 
     current: str
     target: str
@@ -144,6 +146,8 @@ class SwitchCheck:
     gap_seconds: float = 0.0
     gap_observed: bool = False
     ttl: str = "5m"
+    age_seconds: float = 0.0
+    age_observed: bool = False
 
 
 @dataclass
@@ -232,6 +236,7 @@ class Router:
         history: Sequence[Collection[str]] | None = None,
         turn_seconds: float | None = None,
         stable_prefix: int | None = None,
+        warm_age: Mapping[str, float] | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
 
@@ -258,7 +263,9 @@ class Router:
         SWITCH_TURN_SECONDS assumption), for whether a return finds the warm model's cache
         still alive. stable_prefix: tokens of the cached prefix through the request's first
         breakpoint (the system prompt in Claude Code), which a return within the cache
-        lifetime still reads; None or 0 prices any return as a cold rewrite.
+        lifetime still reads; None or 0 prices any return as a cold rewrite. warm_age:
+        model name -> seconds since that model last read or wrote this conversation's cache
+        (gateway.sessions); a model left out is assumed refreshed one turn gap ago.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -335,8 +342,9 @@ class Router:
                     f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
                 )
         check = self._switch(
-            best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix
-        )
+            best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix,
+            warm_age,
+        )  # fmt: skip
         if check is not None and check.stayed:
             best = next(c for c in cands if c.name == check.current)
             head = _switch_text(check, best)
@@ -369,6 +377,7 @@ class Router:
         history: Sequence[Collection[str]] | None,
         turn_seconds: float | None = None,
         stable_prefix: int | None = None,
+        warm_age: Mapping[str, float] | None = None,
     ) -> SwitchCheck | None:
         """The switching rule: stay on the model the conversation is warm on, or move.
 
@@ -385,7 +394,8 @@ class Router:
                        SWITCH_HISTORY_TURNS) that accepted B
             q        = 1 / (r + 2)          (chance a turn needs A again; rule of
                                              succession, a uniform prior: r = 0 gives 1/2)
-            W        = ceil(TTL / gap) - 2  (turns on B after which a return still finds
+            W        = ceil((TTL - age) / gap) - 1
+                                            (turns on B after which a return still finds
                                              A's cache alive, clamped to 0..H; see below)
             p_soon   = 1 - (1 - q)^W        (the return comes within A's cache lifetime)
             p_return = 1 - (1 - q)^H        (B is left again within H turns)
@@ -395,10 +405,14 @@ class Router:
                        + (p_return - p_soon) * (a_cold - a_warm)
             move to B only if r >= SWITCH_MIN_RUN and saving > SWITCH_MARGIN * move;
             otherwise stay on A.
-        H = SWITCH_HORIZON_TURNS. A's cache was last refreshed by the previous turn, about
-        one gap ago, and lives TTL seconds (the request's cache TTL), so a return after j
-        turns on B finds it alive when (j + 1) * gap < TTL. gap = turn_seconds (observed by
-        the gateway) or SWITCH_TURN_SECONDS (assumed). Within that lifetime only the stable
+        H = SWITCH_HORIZON_TURNS. A's cache was last read or written age seconds ago and
+        lives TTL seconds (the request's cache TTL), so a return after j turns on B finds it
+        alive when age + j * gap < TTL; with age >= TTL, W = 0 and any return is cold.
+        age = warm_age[A] (observed by the gateway) or, without it, one gap (assumed: the
+        previous turn read A, so W = ceil(TTL / gap) - 2). gap = turn_seconds (observed by
+        the gateway) or SWITCH_TURN_SECONDS (assumed). A pause before this turn thus
+        shortens W: a user who resumes just before A expires finds little of its lifetime
+        left for a return. Within that lifetime only the stable
         prefix is taken as still readable: the breakpoint on the last message looks back
         only 20 positions, which a few turns on B can outgrow, so what follows the first
         breakpoint is priced as rewritten (this errs toward a higher move cost). Tokens the
@@ -446,7 +460,11 @@ class Router:
         observed = turn_seconds is not None and turn_seconds > 0
         gap = float(turn_seconds) if observed else SWITCH_TURN_SECONDS
         ttl = tokens.cache_ttl if tokens.cache_ttl in CACHE_TTL_SECONDS else "5m"
-        window = max(0, min(SWITCH_HORIZON_TURNS, math.ceil(CACHE_TTL_SECONDS[ttl] / gap) - 2))
+        aged = (warm_age or {}).get(cur.name)
+        age_observed = aged is not None and aged >= 0
+        age = float(aged) if age_observed else gap
+        left = CACHE_TTL_SECONDS[ttl] - age
+        window = max(0, min(SWITCH_HORIZON_TURNS, math.ceil(left / gap) - 1)) if left > 0 else 0
         p_soon = 1 - (1 - q) ** window
         p_return = 1 - (1 - q) ** SWITCH_HORIZON_TURNS
         turns = p_return / q
@@ -460,6 +478,7 @@ class Router:
             saving=saving, move=move, write=write, ret=ret, p_return=p_return, turns=turns,
             away=away, seen=len(past), run=run, p_soon=p_soon, ret_soon=ret_soon,
             window=window, gap_seconds=gap, gap_observed=observed, ttl=ttl,
+            age_seconds=age, age_observed=age_observed,
         )  # fmt: skip
 
     def _candidate(
@@ -533,8 +552,11 @@ DEFAULT_OUT_TOKENS = 500
 # billed usage from Milestone 2 is what can replace them.
 # The saving must exceed the cost of moving by this factor before a warm conversation
 # moves: token counts are estimated as characters / 4 (off by tens of percent on code)
-# and the turns and return chance are guesses, so a smaller edge counts as unclear.
-SWITCH_MARGIN = 1.5
+# and the turns and return chance are guesses, so a smaller edge counts as unclear
+# ("when the saving is unclear, stay"). 2.0 was picked on simulated sessions (tests/
+# test_switching.py, estimated prices, not billed usage): against 1.5 it cut moves in
+# mixed easy/hard sessions at about the same estimated total cost. Not measured.
+SWITCH_MARGIN = 2.0
 # At most this many further turns are counted as saving after a move (an agent task runs
 # a handful to tens of requests); fewer are expected when a return is likely.
 SWITCH_HORIZON_TURNS = 10
@@ -543,10 +565,12 @@ SWITCH_HORIZON_TURNS = 10
 # how low it can go: 1 / 52 after 50 turns in a row. Names only, per conversation.
 SWITCH_HISTORY_TURNS = 50
 # Earlier turns in a row that must have accepted the new model before a warm conversation
-# moves by choice. With none (no history, or the last turn needed another model) the
-# return is likely and the saving unclear, so it stays: this is what stops a session that
-# alternates easy and hard turns from moving on every easy one.
-SWITCH_MIN_RUN = 1
+# moves by choice. With fewer (no history, or one of the last two turns needed another
+# model) the return is likely and the saving unclear, so it stays: this is what stops a
+# session that alternates easy and hard turns from moving on every easy one. 2 rather
+# than 1 was picked on the same simulated sessions as SWITCH_MARGIN (an assumption, not
+# measured): a lone easy turn between hard ones no longer triggers a move.
+SWITCH_MIN_RUN = 2
 # Seconds between turns assumed when the conversation has no observed timing yet (an agent
 # loop sends a request every few seconds; a person types for longer). A larger gap means
 # fewer turns inside the cache lifetime, so a dearer return.
@@ -662,7 +686,10 @@ def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
             f"bar, and a warm model is kept only when it does."
         )
     pays = s.saving > 0 and s.saving > SWITCH_MARGIN * s.move
-    gap = f"{s.gap_seconds:.0f} s a turn, {'observed' if s.gap_observed else 'assumed'}"
+    gap = (
+        f"{s.gap_seconds:.0f} s a turn, {'observed' if s.gap_observed else 'assumed'}; "
+        f"last read {s.age_seconds:.0f} s ago, {'observed' if s.age_observed else 'assumed'}"
+    )
     numbers = (
         f"estimated saving ${s.saving:.5f} over {s.turns:.1f} likely turns on {s.target} "
         f"(output counted as at most {SWITCH_OUT_TOKENS:,} tokens) "
@@ -673,10 +700,13 @@ def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
         f"later cold ${s.ret:.5f}; the last {s.run} earlier turns in a row accepted {s.target})"
     )
     if s.run < SWITCH_MIN_RUN:
-        numbers = (
-            f"no earlier turn in a row accepted {s.target}, so a return is likely and the "
-            f"saving unclear ({numbers})"
+        few = (
+            f"no earlier turn in a row accepted {s.target}"
+            if s.run == 0
+            else f"only {s.run} earlier turn{'s' if s.run != 1 else ''} in a row accepted {s.target} "
+            f"(the rule asks for {SWITCH_MIN_RUN})"
         )
+        numbers = f"{few}, so a return is likely and the saving unclear ({numbers})"
     why = f"{numbers}. Baseline: staying on {s.current}."
     if s.stayed:
         return (

@@ -148,6 +148,21 @@ class CacheState:
         mid = len(gaps) // 2
         return gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
 
+    def ages(self, conv: bytes, now: float | None = None) -> dict[str, float]:
+        """Model name -> seconds since that model last read or wrote the conversation's
+        cache (the start of its latest request: each entry expires TTL after it), for
+        the models with a live entry. Names and numbers only."""
+        with self._lock:
+            models = self._convs.get(conv)
+            if models is None:
+                return {}
+            now = self.clock() if now is None else now
+            return {
+                name: now - max(e.expires - TTL_SECONDS[e.ttl] for e in entries.values())
+                for name, entries in models.items()
+                if any(e.expires > now for e in entries.values())
+            }
+
     def remember(
         self,
         conv: bytes,

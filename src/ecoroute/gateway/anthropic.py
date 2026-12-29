@@ -902,11 +902,13 @@ def register_messages(
         warm = caches.warm(conv, prefixes, by_model)
         history = caches.history(conv)
         pace = caches.pace(conv, started)
+        ages = {m: a for m, a in caches.ages(conv, started).items() if m in warm}
         stable = stable_prefix(prefixes)
         out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
             tokens, out_tokens, out_source, tuple(sorted(warm.items())), history, pace, stable,
+            tuple(sorted(ages.items())),
         )  # fmt: skip
         d = decisions.get(key)
         if d is None:
@@ -916,6 +918,7 @@ def register_messages(
                     out_tokens=out_tokens, out_source=out_source, tokens=tokens,
                     classification=conf, models=names, models_reason=why, warm=warm,
                     history=history, turn_seconds=pace, stable_prefix=stable,
+                    warm_age=ages,
                 )  # fmt: skip
             except NoAllowedModel as e:
                 raise HTTPException(403, f"no model reachable here is cleared for this: {e}") from e
