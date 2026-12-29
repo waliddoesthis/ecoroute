@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import zlib
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
@@ -55,6 +56,7 @@ from ecoroute.gateway.redaction import (
     restore_stream,
 )
 from ecoroute.routing import NoAllowedModel
+from ecoroute.routing.decision import output_tokens
 from ecoroute.routing.pricing import RequestTokens
 
 log = logging.getLogger("ecoroute.gateway")
@@ -177,8 +179,20 @@ IMAGE_TOKENS = 1600
 # provider figure): 3,000 text tokens per page, the high end of a dense page, plus one
 # image (IMAGE_TOKENS), so an estimate leans high rather than low.
 PDF_PAGE_TOKENS = 3000 + IMAGE_TOKENS
+# Most pages one PDF is priced at: our own cap (not a provider figure), so a forged page
+# count cannot price a request at trillions of tokens. Every PDF estimate, the size-based
+# fallback included, is at most PDF_MAX_PAGES x PDF_PAGE_TOKENS (2.76M tokens).
+PDF_MAX_PAGES = 600
+# PDF 1.5 files (LaTeX output, for example) keep their page objects in zlib-compressed
+# object streams (/Type /ObjStm). They are inflated to count pages, within these bounds
+# (a decompression bomb stops at the budget): at most PDF_MAX_OBJSTMS streams and
+# PDF_INFLATE_BUDGET bytes of inflated output in total.
+PDF_MAX_OBJSTMS = 256
+PDF_INFLATE_BUDGET = 16 * 1024 * 1024
 _PDF_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
-_PDF_COUNT = re.compile(rb"/Count\s+(\d+)")
+_PDF_COUNT = re.compile(rb"/Count\s+(\d{1,6})(?!\d)")
+_PDF_OBJSTM = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z])")
+_PDF_STREAM = re.compile(rb"stream\r?\n")
 
 
 def _decoded(data: str) -> bytes:
@@ -188,14 +202,47 @@ def _decoded(data: str) -> bytes:
         return b""
 
 
+def _object_streams(raw: bytes) -> list[bytes]:
+    """The inflated contents of raw's /Type /ObjStm streams, within PDF_MAX_OBJSTMS and
+    PDF_INFLATE_BUDGET. A stream that is not zlib data is skipped; never raises."""
+    out, budget, view = [], PDF_INFLATE_BUDGET, memoryview(raw)
+    for i, m in enumerate(_PDF_OBJSTM.finditer(raw)):
+        if i >= PDF_MAX_OBJSTMS or budget <= 0:
+            break
+        start = _PDF_STREAM.search(raw, m.end(), m.end() + 4096)
+        if start is None:
+            continue
+        try:
+            data = zlib.decompressobj().decompress(view[start.end() :], budget)
+        except zlib.error:
+            continue
+        budget -= len(data)
+        out.append(data)
+    return out
+
+
+def _pdf_pages(raw: bytes) -> int:
+    """Pages of a PDF, at most PDF_MAX_PAGES: its /Type /Page objects, in the file or in
+    its object streams, else the largest /Count of a page tree; 0 if neither is found."""
+    try:
+        parts = [raw, *_object_streams(raw)]
+        pages = sum(len(_PDF_PAGE.findall(p)) for p in parts) or max(
+            (int(n) for p in parts for n in _PDF_COUNT.findall(p)), default=0
+        )
+    except (ValueError, MemoryError):
+        return 0
+    return min(pages, PDF_MAX_PAGES)
+
+
 def _document_chars(block: Mapping[str, Any]) -> int:
     """A document block's estimated tokens, as characters (CHARS_PER_TOKEN per token).
 
     Never its base64 length, which overstates it (a 4 MB PDF would count as 1M tokens):
     - text source: the text itself; content source: its blocks.
     - base64 PDF: pages x PDF_PAGE_TOKENS. Pages are the /Type /Page objects in the file
-      or, when those are compressed, the largest /Count of a page tree; if neither is
-      readable, the decoded size / 4 (a high bound: the file holds at least its text).
+      or in its compressed object streams, else the largest /Count of a page tree, capped
+      at PDF_MAX_PAGES; if neither is readable, the decoded size / 4 (a high bound: the
+      file holds at least its text), capped at PDF_MAX_PAGES x PDF_PAGE_TOKENS.
     - other base64 data (plain text): the decoded size.
     - URL source: the URL only, since the file is not fetched here (an underestimate).
     """
@@ -210,11 +257,10 @@ def _document_chars(block: Mapping[str, Any]) -> int:
     if kind == "base64" and isinstance(data, str):
         raw = _decoded(data)
         if src.get("media_type") == "application/pdf":
-            pages = len(_PDF_PAGE.findall(raw)) or max(
-                (int(n) for n in _PDF_COUNT.findall(raw)), default=0
-            )
+            pages = _pdf_pages(raw)
             if pages:
                 return pages * PDF_PAGE_TOKENS * CHARS_PER_TOKEN
+            return min(len(raw), PDF_MAX_PAGES * PDF_PAGE_TOKENS * CHARS_PER_TOKEN)
         return len(raw)
     return len(str(src.get("url") or ""))
 
@@ -225,7 +271,15 @@ def _str_len(value: Any) -> int:
 
 def _block_chars(block: Mapping[str, Any]) -> int:
     """Characters a content block (or tool definition) sends, image tokens as characters.
-    Missing or null fields count 0 (the estimate never fails on a malformed block)."""
+    Missing or null fields count 0 (the estimate never fails on a malformed block: a
+    block it cannot read counts 0)."""
+    try:
+        return _chars(block)
+    except (TypeError, ValueError, AttributeError, RecursionError, OverflowError):
+        return 0
+
+
+def _chars(block: Mapping[str, Any]) -> int:
     kind = block.get("type")
     if kind == "text":
         return _str_len(block.get("text"))
@@ -577,17 +631,17 @@ def register_messages(
         # A growing agent turn misses this decision cache, but eco keeps the prompt's
         # embedding by hash, so only the cost and p_success are computed again.
         tokens = request_tokens(body)
-        out_tokens = int(body.get("max_tokens") or 500)
+        out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
-            tokens, out_tokens,
+            tokens, out_tokens, out_source,
         )  # fmt: skip
         d = decisions.get(key)
         if d is None:
             try:
                 d = eco.route(
                     prompt, context=context, policy=policy,
-                    out_tokens=out_tokens, tokens=tokens,
+                    out_tokens=out_tokens, out_source=out_source, tokens=tokens,
                     classification=conf, models=names, models_reason=why,
                 )  # fmt: skip
             except NoAllowedModel as e:

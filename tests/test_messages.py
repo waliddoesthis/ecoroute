@@ -525,3 +525,123 @@ def test_whole_request_estimate_tolerates_malformed_messages():
     }  # fmt: skip
     t = request_tokens(body)
     assert t.total >= 100 and t.estimated
+
+
+# Output baseline: the reason header says where the output token count came from.
+
+
+def _chat(client, **kw):
+    body = {"model": "ecoroute/auto", "messages": [{"role": "user", "content": "hello"}], **kw}
+    return client.post("/v1/chat/completions", json=body)
+
+
+def test_output_baseline_chat_without_max_tokens_says_default():
+    client, _seen = priced_client(Upstream())
+    r = _chat(client)
+    assert r.status_code == 200
+    reason = r.headers["x-ecoroute-reason"]
+    assert "assumes 500 output tokens (default; no max_tokens given)" in reason
+    assert "(max_tokens, all used)" not in reason
+
+
+def test_output_baseline_chat_with_max_completion_tokens_names_that_field():
+    client, _seen = priced_client(Upstream())
+    r = _chat(client, max_completion_tokens=1_234)
+    reason = r.headers["x-ecoroute-reason"]
+    assert "assumes 1,234 output tokens (max_completion_tokens, all used)" in reason
+    assert "(max_tokens, all used)" not in reason
+
+
+def test_output_baseline_route_without_output_limit_says_default():
+    base = ModelMeanPredictor().fit(np.zeros((2, 2)), np.array([[0.95, 0.97]] * 2), ["b", "c"])
+    eco = EcoRoute(base, "fake", PRICED)
+    eco.embed = lambda texts: np.zeros((len(texts), 3), np.float32)
+    text = eco.route("hello").explain()
+    assert "assumes 500 output tokens (default; no max_tokens given)" in text
+    assert "max_tokens, all used" not in text
+    # An explicit count from a caller is credited to the caller, not to max_tokens.
+    text = eco.route("hello", out_tokens=900).explain()
+    assert "assumes 900 output tokens (given by the caller)" in text
+
+
+def test_output_baseline_messages_with_max_tokens_says_max_tokens():
+    client, _seen = priced_client(Upstream())
+    r = client.post("/v1/messages", json=_claude_code_body(max_tokens=32_000))
+    assert "assumes 32,000 output tokens (max_tokens, all used)" in r.headers["x-ecoroute-reason"]
+
+
+# PDF page estimate: bounded, never a crash, and object streams are read.
+
+
+def _objstm_pdf(pages: int, padding: int = 0) -> bytes:
+    """A PDF 1.5 whose page tree and page objects sit in a zlib-compressed object stream,
+    as LaTeX writes them, padded with incompressible bytes (fonts, images)."""
+    import random
+    import zlib
+
+    objs = b"1 0 obj << /Type /Pages /Kids [] /Count %d >> " % pages
+    objs += b"".join(b"<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >> "
+                     for _ in range(pages))  # fmt: skip
+    packed = zlib.compress(objs)
+    head = b"5 0 obj << /Type /ObjStm /N %d /First 40 /Filter /FlateDecode /Length %d >>"
+    return (b"%PDF-1.5\n" + head % (pages + 1, len(packed)) + b"\nstream\r\n" + packed
+            + b"\r\nendstream\nendobj\n" + random.Random(0).randbytes(padding)
+            + b"%EOF\n")  # fmt: skip
+
+
+def test_pdf_object_streams_are_counted_not_priced_by_size():
+    from ecoroute.gateway.anthropic import PDF_PAGE_TOKENS
+
+    raw = _objstm_pdf(10, padding=800_000)
+    assert b"/Type /Page " not in raw  # only visible after inflating
+    t = request_tokens(_pdf_body(raw))
+    assert t.total == 10 * PDF_PAGE_TOKENS == 46_000
+    assert t.total < 100_000  # stays below a 100k price tier
+
+
+def test_pdf_forged_page_count_is_bounded_and_never_fails():
+    from ecoroute.gateway.anthropic import PDF_MAX_PAGES, PDF_PAGE_TOKENS
+
+    cap = PDF_MAX_PAGES * PDF_PAGE_TOKENS
+    t = request_tokens(_pdf_body(b"%PDF-1.7\n<< /Type /Pages /Count 999999999 >>"))
+    assert 0 < t.total <= cap
+    t = request_tokens(_pdf_body(b"%PDF-1.7\n<< /Type /Pages /Count 999999 >>"))
+    assert t.total == cap
+    t = request_tokens(_pdf_body(b"%PDF-1.7\n<< /Type /Pages /Count " + b"9" * 5_000 + b" >>"))
+    assert 0 < t.total <= cap
+    # No 500 from the endpoint either.
+    client, _seen = priced_client(Upstream())
+    body = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 100,
+        **_pdf_body(b"%PDF-1.7\n<< /Type /Pages /Count " + b"9" * 5_000 + b" >>"),
+    }
+    assert client.post("/v1/messages", json=body).status_code == 200
+    # Nothing readable in a huge file: the fallback is capped too.
+    t = request_tokens(_pdf_body(b"\x02" * (cap * 4 + 100_000)))
+    assert t.total == cap
+
+
+def test_pdf_zlib_bomb_stays_bounded_and_fast():
+    import time
+    import zlib
+
+    from ecoroute.gateway.anthropic import PDF_MAX_PAGES, PDF_PAGE_TOKENS
+
+    bomb = zlib.compress(b"\x00" * 200_000_000, 9)  # 200 MB of zeros, about 200 KB packed
+    stream = b"<< /Type /ObjStm /Filter /FlateDecode >>\nstream\n" + bomb + b"\nendstream\n"
+    raw = b"%PDF-1.5\n" + stream * 3 + b"<< /Type /ObjStm >>\nstream\nnot zlib\nendstream\n"
+    t0 = time.perf_counter()
+    t = request_tokens(_pdf_body(raw))
+    assert time.perf_counter() - t0 < 5
+    assert 0 < t.total <= PDF_MAX_PAGES * PDF_PAGE_TOKENS
+
+
+def test_block_chars_never_fails_on_a_malformed_document():
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "content", "data": 7}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                        "data": "%%%not base64"}},
+        {"type": "text", "text": "ok"},
+    ]}]}  # fmt: skip
+    assert request_tokens(body).total >= 1

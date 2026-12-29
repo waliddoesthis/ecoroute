@@ -30,6 +30,7 @@ from ecoroute.gateway.anthropic import oauth_token, refuse_no_key, refuse_oauth,
 from ecoroute.gateway.backends import Backend
 from ecoroute.gateway.logs import DecisionLog
 from ecoroute.routing import NoAllowedModel
+from ecoroute.routing.decision import output_tokens
 
 log = logging.getLogger("ecoroute.gateway")
 AUTO = "ecoroute/auto"
@@ -176,11 +177,13 @@ def create_app(
                 "models_reason": "the providers whose keys you sent (X-Provider-Key-...)",
             }
         try:
+            out_tokens, out_source = output_tokens(body)
             return eco.route(
                 prompt,
                 context=_context(request),
                 policy=request.headers.get("x-ecoroute-policy"),
-                out_tokens=int(body.get("max_tokens") or body.get("max_completion_tokens") or 500),
+                out_tokens=out_tokens,
+                out_source=out_source,
                 scan_text=conversation,
                 **extra,
             )

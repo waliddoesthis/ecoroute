@@ -141,18 +141,20 @@ class EcoRoute:
         self,
         prompt: str,
         context: Mapping | None = None,
-        out_tokens: int = 500,
+        out_tokens: int | None = None,
         policy: str | Policy | None = None,
         scan_text: str | None = None,
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
         tokens: RequestTokens | None = None,
+        out_source: str | None = None,
     ) -> Decision:
         """classification: a privacy result the caller already computed (the check is
         skipped). models / models_reason: see Router.decide. tokens: the whole request's
         input tokens for the cost (see Router.decide); the quality score still reads only
-        prompt."""
+        prompt. out_tokens / out_source: the output tokens assumed and where they came from
+        (see Router.decide; None uses the default, said so in the explanation)."""
         text = prompt if scan_text is None else scan_text
         t0 = time.perf_counter()
         if classification is not None:
@@ -181,6 +183,7 @@ class EcoRoute:
             models=models,
             models_reason=models_reason,
             tokens=tokens,
+            out_source=out_source,
         )
         t_decide = time.perf_counter()
         graph = self.graph()

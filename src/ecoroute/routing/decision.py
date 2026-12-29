@@ -170,15 +170,21 @@ class Router:
         p_success: Mapping[str, float],
         context: Mapping | None = None,
         in_tokens: int | None = None,
-        out_tokens: int = 500,
+        out_tokens: int | None = None,
         policy: str | Policy | None = None,
         scan_text: str | None = None,
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
         tokens: RequestTokens | None = None,
+        out_source: str | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
+
+        out_tokens: output tokens assumed for the cost; None means DEFAULT_OUT_TOKENS.
+        out_source: where out_tokens came from, for the explanation: the request field it
+        was read from ("max_tokens", "max_completion_tokens", taken as all used), or None
+        (the default when out_tokens is None, else "given by the caller").
 
         tokens: the request's input tokens (whole request, cache split, how counted); it
         replaces in_tokens. Without either, input is estimated as characters / 4 of the
@@ -193,6 +199,7 @@ class Router:
         Raises NoAllowedModel when nothing is cleared for the prompt.
         """
         pol = Policy.parse(policy, self.profiles) if policy is not None else self.policy
+        out_tokens, out_note = output_basis(out_tokens, out_source)
         text = prompt if scan_text is None else scan_text
         if tokens is None:
             if in_tokens is None:  # rough: about 4 characters per token
@@ -233,7 +240,7 @@ class Router:
         steps.append(_cost_step(tokens, out_tokens))
         if qualified:
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
-            steps.append(_choice_step(best, allowed, tokens, out_tokens))
+            steps.append(_choice_step(best, allowed, tokens, out_tokens, out_note))
         else:
             top = max(allowed, key=lambda c: (c.p_success or -1, -c.score(pol)))
             best = top
@@ -248,7 +255,7 @@ class Router:
                 steps.append(
                     f"No allowed model reaches tau, so {best.name} was chosen as the most "
                     f"likely to succeed (P={_fmt_p(best.p_success)}, {_fmt_cost(best.cost_usd)})."
-                    + _basis(best, tokens, out_tokens)
+                    + _basis(best, tokens, out_tokens, out_note)
                 )
             else:
                 steps.append(
@@ -256,7 +263,7 @@ class Router:
                     f"{_fmt_cost(best.cost_usd)}) was chosen as the cheapest within "
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
                     f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
-                    + _basis(best, tokens, out_tokens)
+                    + _basis(best, tokens, out_tokens, out_note)
                 )
 
         known = [p for p in p_success.values() if p is not None]
@@ -326,6 +333,31 @@ class Router:
         return price, wh, not measured
 
 
+# Output tokens assumed when the request sets no limit (max_tokens or the like).
+DEFAULT_OUT_TOKENS = 500
+# Request fields an output count can be read from; each is a ceiling, assumed all used.
+OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
+
+
+def output_basis(out_tokens: int | None, source: str | None = None) -> tuple[int, str]:
+    """(output tokens, where they came from as text) for the price basis (rule 1)."""
+    if out_tokens is None:
+        return DEFAULT_OUT_TOKENS, "default; no max_tokens given"
+    if source in OUTPUT_LIMIT_FIELDS:
+        return out_tokens, f"{source}, all used"
+    return out_tokens, source or "given by the caller"
+
+
+def output_tokens(body: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    """(out_tokens, out_source) read from a request body: the first output limit it sets
+    (as int(), so a bad value raises ValueError as before), or (None, None) for the
+    default."""
+    for name in OUTPUT_LIMIT_FIELDS:
+        if body.get(name):
+            return int(body[name]), name
+    return None, None
+
+
 def _fmt_p(p: float | None) -> str:
     return "unknown" if p is None else f"{p:.2f}"
 
@@ -348,7 +380,7 @@ def _cost_step(tokens: RequestTokens, out_tokens: int) -> str:
     return text
 
 
-def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int) -> str:
+def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int, out_note: str) -> str:
     """What the chosen model's price rests on, short enough for X-EcoRoute-Reason (the
     header carries only this step, so it repeats the main assumptions of _cost_step)."""
     how = "estimated as characters / 4" if tokens.estimated else tokens.method
@@ -358,7 +390,7 @@ def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int) -> str:
     )  # fmt: skip
     parts = [
         f"{tokens.total:,} input tokens {how}",
-        f"assumes {out_tokens:,} output tokens (max_tokens, all used)",
+        f"assumes {out_tokens:,} output tokens ({out_note})",
         cache,
     ]
     if c.cost is not None:
@@ -373,7 +405,11 @@ def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) ->
 
 
 def _choice_step(
-    best: Candidate, allowed: list[Candidate], tokens: RequestTokens, out_tokens: int
+    best: Candidate,
+    allowed: list[Candidate],
+    tokens: RequestTokens,
+    out_tokens: int,
+    out_note: str,
 ) -> str:
     est = " (estimated)" if best.energy_estimated else ""
     text = (
@@ -388,4 +424,4 @@ def _choice_step(
             f"({_fmt_cost(priciest.cost_usd)}), for this same request; an estimate, "
             f"not a measured saving."
         )
-    return text + _basis(best, tokens, out_tokens)
+    return text + _basis(best, tokens, out_tokens, out_note)
