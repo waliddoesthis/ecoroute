@@ -268,8 +268,10 @@ def create_app(
         except Exception as e:
             fallback = _fallback(eco, d, chosen["name"])
             if fallback is None:
-                raise HTTPException(502, f"{chosen['name']} failed: {e}") from e
-            log.warning("%s failed (%s); falling back to %s", chosen["name"], e, fallback["name"])
+                raise HTTPException(502, f"{chosen['name']} failed: {_failure(e)}") from e
+            log.warning(
+                "%s failed (%s); falling back to %s", chosen["name"], _failure(e), fallback["name"]
+            )
             result = await backend.complete(fallback, body, **kw)
             headers["X-EcoRoute-Model"] = fallback["name"]
             headers["X-EcoRoute-Reason"] = (
@@ -278,6 +280,13 @@ def create_app(
         return JSONResponse(result, headers=headers)
 
     return app
+
+
+def _failure(e: Exception) -> str:
+    """What failed, for a log line or an error message: the exception type and the
+    upstream status, never the exception text, which can carry an upstream error body."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    return type(e).__name__ + (f" {status}" if isinstance(status, int) else "")
 
 
 def _fallback(eco, decision, failed: str):

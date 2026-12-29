@@ -223,6 +223,40 @@ def test_refused_setting_is_retried_without_it_then_on_requested_model():
     assert "thinking" in up.calls[-1][1]
 
 
+def test_refused_request_logs_only_the_error_type_never_the_detail(caplog):
+    # An upstream 400 can quote the prompt: the retry log names the type and status only.
+    marker = "prompt-marker-kestrel-7731"
+
+    def refuse_first(request):
+        body = json.loads(request.content)
+        if "thinking" in body:
+            detail = {"type": "invalid_request_error", "message": f"bad input: {marker}"}
+            return httpx.Response(400, json={"type": "error", "error": detail})
+        return httpx.Response(200, json={"id": "m", "type": "message", "content": []})
+
+    with caplog.at_level("DEBUG"):
+        r = send(make_client(refuse_first), f"hi {marker}", thinking={"type": "adaptive"})
+    assert r.status_code == 200
+    assert "refused the request (400 invalid_request_error)" in caplog.text
+    assert marker not in caplog.text and "bad input" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "shown"),
+    [
+        (b'{"type":"error","error":{"type":"invalid_request_error","message":"x"}}',
+         "invalid_request_error"),
+        (b'{"error":{"type":"secret words here"}}', "unknown error type"),
+        (b"not json at all", "unknown error type"),
+        (b'{"error":"flat"}', "unknown error type"),
+    ],
+)  # fmt: skip
+def test_upstream_error_type_never_returns_free_text(content, shown):
+    from ecoroute.gateway.anthropic import upstream_error_type
+
+    assert upstream_error_type(content) == shown
+
+
 def test_other_errors_pass_through_unchanged():
     def down(request):
         return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error"}})

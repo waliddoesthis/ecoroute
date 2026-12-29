@@ -708,6 +708,19 @@ def refuse_unknown_model(requested: str, level: Level) -> JSONResponse:
     )
 
 
+_ERROR_TYPE = re.compile(r"[a-z_]{1,64}")
+
+
+def upstream_error_type(content: bytes) -> str:
+    """The `error.type` of an upstream error body (e.g. "invalid_request_error"), for
+    logs. Never the message or any other text: an error detail can quote the prompt."""
+    try:
+        kind = json.loads(content)["error"]["type"]
+    except (ValueError, KeyError, TypeError):
+        return "unknown error type"
+    return kind if isinstance(kind, str) and _ERROR_TYPE.fullmatch(kind) else "unknown error type"
+
+
 def _is_tool_turn(body: Mapping[str, Any]) -> bool:
     """True when the newest user message carries only tool results (an agent's follow-up
     step, not a new prompt): such turns are not logged again."""
@@ -1062,9 +1075,9 @@ def register_messages(
             r = await backend.send(model, payload, incoming, drop_beta=drop_beta)
             if r.status_code != 400 or i == len(attempts) - 1:
                 break
-            detail = (await r.aread())[:300].decode("utf-8", "replace")
+            kind = upstream_error_type(await r.aread())
             await r.aclose()
-            log.warning("%s refused the request (400 %s); retrying", model["name"], detail)
+            log.warning("%s refused the request (400 %s); retrying", model["name"], kind)
         if model is not chosen or i > 0:
             headers["X-EcoRoute-Model"] = model["name"]
             headers["X-EcoRoute-Reason"] = (
