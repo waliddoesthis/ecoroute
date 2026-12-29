@@ -8,13 +8,16 @@ explanation is the decision itself, not a story told afterwards:
 3. Cost and energy: among those, take the lowest cost + lambda_energy * energy.
    If none reaches tau, take the allowed model most likely to succeed, or the cheapest
    one within the profile's fallback margin of it.
+4. Switching (a conversation already warm on a model): stay on the warm model unless the
+   expected saving of moving beats the cost of moving (see Router._switch). Staying only
+   picks among the models step 2 or 3 accepted, after the clearance rule.
 
 P(correct) per model comes from a predictor; this module does not care which one.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -106,6 +109,31 @@ class Candidate:
         return self.cost_usd + policy.lambda_energy * self.energy_wh
 
 
+@dataclass(frozen=True)
+class SwitchCheck:
+    """The switching rule's numbers for one turn (USD, estimates; see Router._switch).
+
+    current: the model whose cache is probably warm for this conversation; target: the
+    model the choice would move to. saving: expected saving over `turns` turns on target;
+    move: cost of moving, target's cache write (write) plus p_return times the cold
+    rewrite of current on the likely return (ret). stayed: the rule kept current.
+    forced: why the move was made whatever it costs ("clearance" or "quality").
+    away / seen: earlier turns that did not accept target, of those looked at."""
+
+    current: str
+    target: str
+    stayed: bool
+    forced: str | None = None
+    saving: float = 0.0
+    move: float = 0.0
+    write: float = 0.0
+    ret: float = 0.0
+    p_return: float = 0.0
+    turns: float = 0.0
+    away: int = 0
+    seen: int = 0
+
+
 @dataclass
 class Decision:
     model: str
@@ -118,6 +146,11 @@ class Decision:
     below_floor: bool = False
     # Milliseconds per stage of the decision, filled in by EcoRoute.route().
     timings_ms: dict[str, float] = field(default_factory=dict)
+    # The models this request accepted (cleared, and meeting the quality bar or in the
+    # below-floor fallback set): names only, kept as the conversation's history.
+    acceptable: tuple[str, ...] = ()
+    # The switching rule's numbers, when the conversation was warm on another model.
+    switch: SwitchCheck | None = None
 
     @property
     def chosen(self) -> Candidate:
@@ -184,6 +217,7 @@ class Router:
         tokens: RequestTokens | None = None,
         out_source: str | None = None,
         warm: Mapping[str, int] | None = None,
+        history: Sequence[Collection[str]] | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
 
@@ -202,6 +236,10 @@ class Router:
         (a cold cache). None means the cache state is not tracked (all assumed cold); {}
         means it is tracked and no model is warm. It changes prices only: clearance and
         the quality floor are applied exactly as without it.
+
+        history: the models each earlier turn of this conversation accepted
+        (Decision.acceptable, oldest first), for the switching rule's chance of a return.
+        None or empty means no history: a return is then taken as likely, so the rule stays.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -252,32 +290,38 @@ class Router:
 
         steps.append(_cost_step(tokens, out_tokens, warm, cands))
         if qualified:
+            acceptable = qualified
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
-            steps.append(_choice_step(best, allowed, tokens, out_tokens, out_note))
+            head = _choice_step(best, allowed)
         else:
             top = max(allowed, key=lambda c: (c.p_success or -1, -c.score(pol)))
-            best = top
+            best, acceptable = top, [top]
             if top.p_success is not None and pol.fallback_margin > 0:
-                near = [
+                acceptable = [
                     c for c in allowed
                     if c.p_success is not None
                     and c.p_success >= top.p_success - pol.fallback_margin - 1e-12
                 ]  # fmt: skip
-                best = min(near, key=lambda c: (c.score(pol), -(c.p_success or 0)))
+                best = min(acceptable, key=lambda c: (c.score(pol), -(c.p_success or 0)))
             if best is top:
-                steps.append(
+                head = (
                     f"No allowed model reaches tau, so {best.name} was chosen as the most "
                     f"likely to succeed (P={_fmt_p(best.p_success)}, {_fmt_cost(best.cost_usd)})."
-                    + _basis(best, tokens, out_tokens, out_note)
                 )
             else:
-                steps.append(
+                head = (
                     f"No allowed model reaches tau. {best.name} (P={_fmt_p(best.p_success)}, "
                     f"{_fmt_cost(best.cost_usd)}) was chosen as the cheapest within "
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
                     f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
-                    + _basis(best, tokens, out_tokens, out_note)
                 )
+        check = self._switch(best, acceptable, cands, tokens, out_tokens, history)
+        if check is not None and check.stayed:
+            best = next(c for c in cands if c.name == check.current)
+            head = _switch_text(check, best)
+        elif check is not None:
+            head += " " + _switch_text(check, best)
+        steps.append(head + _basis(best, tokens, out_tokens, out_note))
 
         known = [p for p in p_success.values() if p is not None]
         difficulty = 1 - sum(known) / len(known) if known else None
@@ -290,7 +334,77 @@ class Router:
             confidentiality=conf,
             steps=steps,
             below_floor=not qualified,
+            acceptable=tuple(c.name for c in acceptable),
+            switch=check,
         )
+
+    def _switch(
+        self,
+        target: Candidate,
+        acceptable: list[Candidate],
+        cands: list[Candidate],
+        tokens: RequestTokens,
+        out_tokens: int,
+        history: Sequence[Collection[str]] | None,
+    ) -> SwitchCheck | None:
+        """The switching rule: stay on the model the conversation is warm on, or move.
+
+        current (A) = the candidate with the most cache reads assumed warm. None (no rule,
+        the normal choice stands) when no candidate is warm or A is already the choice
+        (target, B). Forced moves, whatever they cost: A is not cleared for this request
+        (rule 2), or A is not among the acceptable models (the quality bar, or the
+        below-floor fallback set). Otherwise, per-turn USD costs, output capped at
+        SWITCH_OUT_TOKENS:
+            a_warm, a_cold: A with its warm reads / with the cached prefix written cold
+            b_now: B this turn (its cache as it is); b_warm: B warm on A's prefix
+            q        = (earlier turns, of the last SWITCH_HISTORY_TURNS, that did not
+                        accept B, + 1) / (those turns + 2)   (Laplace: no history, 1/2)
+            p_return = 1 - (1 - q)^H        (B is left again within H turns)
+            turns    = (1 - (1 - q)^H) / q  (expected turns on B before that)
+            saving   = turns * (a_warm - b_warm)
+            move     = (b_now - b_warm) + p_return * (a_cold - a_warm)
+            move to B only if saving > SWITCH_MARGIN * move; otherwise stay on A.
+        H = SWITCH_HORIZON_TURNS. The return is priced as a cold rewrite of this request's
+        prefix on A (its cache may have expired by then). Every number is an estimate."""
+        hot = [c for c in cands if c.warm_reads > 0]
+        if not hot:
+            return None
+        cur = max(hot, key=lambda c: (c.warm_reads, -c.cost_usd))
+        if cur.name == target.name:
+            return None
+        if not cur.allowed:
+            return SwitchCheck(cur.name, target.name, stayed=False, forced="clearance")
+        if cur.name not in {c.name for c in acceptable}:
+            return SwitchCheck(cur.name, target.name, stayed=False, forced="quality")
+        entries = {m["name"]: m for m in self.catalog}
+        out = min(out_tokens, SWITCH_OUT_TOKENS)
+
+        def usd(c: Candidate, t: RequestTokens) -> float:
+            m = entries[c.name]
+            price = request_cost(
+                m, t.uncached_in, t.cache_read, t.cache_write, out, cache_ttl=t.cache_ttl
+            ).usd
+            return self._full_cost(m, price, out)[0]
+
+        reads = min(cur.warm_reads, tokens.cache_write)
+        b_warm_tokens = replace(
+            tokens, cache_read=tokens.cache_read + reads, cache_write=tokens.cache_write - reads
+        )
+        a_warm, a_cold = usd(cur, cur.tokens or tokens), usd(cur, tokens)
+        b_now, b_warm = usd(target, target.tokens or tokens), usd(target, b_warm_tokens)
+        past = list(history or [])[-SWITCH_HISTORY_TURNS:]
+        away = sum(1 for names in past if target.name not in names)
+        q = (away + 1) / (len(past) + 2)
+        kept = (1 - q) ** SWITCH_HORIZON_TURNS
+        turns, p_return = (1 - kept) / q, 1 - kept
+        write, ret = max(0.0, b_now - b_warm), max(0.0, a_cold - a_warm)
+        saving = turns * (a_warm - b_warm)
+        move = write + p_return * ret
+        stayed = not (saving > 0 and saving > SWITCH_MARGIN * move)
+        return SwitchCheck(
+            cur.name, target.name, stayed=stayed, saving=saving, move=move, write=write,
+            ret=ret, p_return=p_return, turns=turns, away=away, seen=len(past),
+        )  # fmt: skip
 
     def _candidate(
         self, m, level, p_success, tokens: RequestTokens, out_tokens, warm=None
@@ -358,6 +472,22 @@ class Router:
 
 # Output tokens assumed when the request sets no limit (max_tokens or the like).
 DEFAULT_OUT_TOKENS = 500
+
+# The switching rule (Router._switch). Each value is an assumption, not a measurement;
+# billed usage from Milestone 2 is what can replace them.
+# The saving must exceed the cost of moving by this factor before a warm conversation
+# moves: token counts are estimated as characters / 4 (off by tens of percent on code)
+# and the turns and return chance are guesses, so a smaller edge counts as unclear.
+SWITCH_MARGIN = 1.5
+# At most this many further turns are counted as saving after a move (an agent task runs
+# a handful to tens of requests); fewer are expected when a return is likely.
+SWITCH_HORIZON_TURNS = 10
+# Earlier turns of the conversation looked at for the chance of a return: a turn that
+# did not accept the new model would have sent the conversation away from it again.
+SWITCH_HISTORY_TURNS = 10
+# Output tokens counted in the saving: max_tokens is a ceiling, not what an answer uses,
+# and a saving that needs the whole ceiling would be overstated. The default is used.
+SWITCH_OUT_TOKENS = DEFAULT_OUT_TOKENS
 # Request fields an output count can be read from; each is a ceiling, assumed all used.
 OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
 
@@ -453,13 +583,35 @@ def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) ->
     return f"Confidentiality: {conf.level} ({why}). {n_allowed} of {n_total} models are cleared."
 
 
-def _choice_step(
-    best: Candidate,
-    allowed: list[Candidate],
-    tokens: RequestTokens,
-    out_tokens: int,
-    out_note: str,
-) -> str:
+def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
+    """The switching rule's outcome as text (estimates, with their baseline)."""
+    if s.forced == "clearance":
+        return (
+            f"Moved off {s.current} (cache probably warm): it is not cleared for this "
+            f"content, and clearance is absolute, so the move is made whatever it costs."
+        )
+    if s.forced == "quality":
+        return (
+            f"Moved off {s.current} (cache probably warm): it does not meet the quality "
+            f"bar, and a warm model is kept only when it does."
+        )
+    why = (
+        f"estimated saving ${s.saving:.5f} over {s.turns:.1f} likely turns on {s.target} "
+        f"(output counted as at most {SWITCH_OUT_TOKENS:,} tokens) "
+        f"{'is not above' if s.stayed else 'exceeds'} {SWITCH_MARGIN:g} x the estimated "
+        f"move cost ${s.move:.5f} ({s.target} cache write ${s.write:.5f} + return to a cold "
+        f"{s.current} at p={s.p_return:.2f}, ${s.ret:.5f}; {s.away} of the last {s.seen} "
+        f"turns needed another model). Baseline: staying on {s.current}."
+    )
+    if s.stayed:
+        return (
+            f"Stayed on {s.current}, cache warm (estimated; P={_fmt_p(chosen.p_success)}, "
+            f"{_fmt_cost(chosen.cost_usd)}), rather than move to {s.target}: {why}"
+        )
+    return f"Moved from warm {s.current}: {why}"
+
+
+def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
     est = " (estimated)" if best.energy_estimated else ""
     text = (
         f"Chose {best.name}: cheapest qualifying model "
@@ -473,4 +625,4 @@ def _choice_step(
             f"({_fmt_cost(priciest.cost_usd)}), for this same request; an estimate, "
             f"not a measured saving."
         )
-    return text + _basis(best, tokens, out_tokens, out_note)
+    return text

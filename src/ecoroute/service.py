@@ -13,7 +13,7 @@ import hashlib
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -150,13 +150,15 @@ class EcoRoute:
         tokens: RequestTokens | None = None,
         out_source: str | None = None,
         warm: Mapping[str, int] | None = None,
+        history: Sequence[Collection[str]] | None = None,
     ) -> Decision:
         """classification: a privacy result the caller already computed (the check is
         skipped). models / models_reason: see Router.decide. tokens: the whole request's
         input tokens for the cost (see Router.decide); the quality score still reads only
         prompt. out_tokens / out_source: the output tokens assumed and where they came from
         (see Router.decide; None uses the default, said so in the explanation). warm: the
-        models whose prompt cache is probably warm for this request (see Router.decide)."""
+        models whose prompt cache is probably warm for this request (see Router.decide).
+        history: what earlier turns of the conversation accepted (see Router.decide)."""
         text = prompt if scan_text is None else scan_text
         t0 = time.perf_counter()
         if classification is not None:
@@ -187,6 +189,7 @@ class EcoRoute:
             tokens=tokens,
             out_source=out_source,
             warm=warm,
+            history=history,
         )
         t_decide = time.perf_counter()
         graph = self.graph()

@@ -32,6 +32,10 @@ read 2026-12-29):
 - "If cache_creation_input_tokens and cache_read_input_tokens are both 0, the prompt
   wasn't cached": the model then holds nothing for the conversation.
 Billed usage, when the provider reports it, wins over the guess.
+
+For the switching rule (routing.decision.Router._switch) it also keeps, per conversation,
+the names of the models each of the last SWITCH_HISTORY_TURNS turns accepted: catalog
+model names only, never text, bounded and dropped with the conversation.
 """
 
 from __future__ import annotations
@@ -41,10 +45,12 @@ import hmac
 import os
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from ecoroute.routing.decision import SWITCH_HISTORY_TURNS
 
 TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
 # Positions each breakpoint checks for a prior write, the breakpoint itself included.
@@ -91,6 +97,8 @@ class CacheState:
         self._lock = threading.Lock()
         # conversation hash -> model name -> prefix hash -> entry
         self._convs: OrderedDict[bytes, dict[str, OrderedDict[bytes, _Entry]]] = OrderedDict()
+        # conversation hash -> the model names each recent turn accepted, oldest first
+        self._accepted: OrderedDict[bytes, deque[frozenset[str]]] = OrderedDict()
 
     def hasher(self) -> hmac.HMAC:
         """A keyed SHA-256 to feed bytes into; .copy().digest() gives running prefix keys."""
@@ -116,6 +124,23 @@ class CacheState:
                     for m, es in models.items()}
                 for c, models in self._convs.items()
             }  # fmt: skip
+
+    def history(self, conv: bytes) -> tuple[frozenset[str], ...]:
+        """The model names each recent turn of the conversation accepted, oldest first."""
+        with self._lock:
+            return tuple(self._accepted.get(conv, ()))
+
+    def remember(self, conv: bytes, accepted: Iterable[str]) -> None:
+        """Add one turn's accepted model names (Decision.acceptable) to the history."""
+        names = frozenset(str(n) for n in accepted)
+        with self._lock:
+            turns = self._accepted.get(conv)
+            if turns is None:
+                turns = self._accepted[conv] = deque(maxlen=SWITCH_HISTORY_TURNS)
+            turns.append(names)
+            self._accepted.move_to_end(conv)
+            while len(self._accepted) > self.max_conversations:
+                self._accepted.popitem(last=False)
 
     def _purge(self, entries: OrderedDict[bytes, _Entry], now: float) -> None:
         for k in [k for k, e in entries.items() if e.expires <= now]:

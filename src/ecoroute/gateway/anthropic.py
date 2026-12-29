@@ -21,8 +21,9 @@ Per request:
    (system, tools, every message and tool result), as an estimate (request_tokens). The
    cached prefix is priced as cache reads on a model whose prompt cache is probably warm
    for this conversation and as a cache write on the others (sessions.CacheState, from
-   earlier turns and the provider's billed usage). There is no rule yet that keeps a task
-   on one model (task 7): the warm model only wins when it is the cheapest.
+   earlier turns and the provider's billed usage). A conversation warm on one model stays
+   there unless the expected saving of moving beats the cost of moving, the likely return
+   included (routing.decision.Router._switch); clearance and the quality bar come first.
 3. When the client asked for the cheapest model on offer (Claude Code's background tasks
    ask for Haiku), that request is kept on it; otherwise the graph chooses freely.
 4. If the chosen model rejects the request (400, for example a thinking setting it does
@@ -887,10 +888,11 @@ def register_messages(
             by_model = {m["name"]: sp for m in pool if strips_thinking(m)}
         conv = conversation_key(body, incoming, caches)
         warm = caches.warm(conv, prefixes, by_model)
+        history = caches.history(conv)
         out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
-            tokens, out_tokens, out_source, tuple(sorted(warm.items())),
+            tokens, out_tokens, out_source, tuple(sorted(warm.items())), history,
         )  # fmt: skip
         d = decisions.get(key)
         if d is None:
@@ -899,6 +901,7 @@ def register_messages(
                     prompt, context=context, policy=policy,
                     out_tokens=out_tokens, out_source=out_source, tokens=tokens,
                     classification=conf, models=names, models_reason=why, warm=warm,
+                    history=history,
                 )  # fmt: skip
             except NoAllowedModel as e:
                 raise HTTPException(403, f"no model reachable here is cleared for this: {e}") from e
@@ -909,6 +912,7 @@ def register_messages(
                 decisions.popitem(last=False)
         else:
             decisions.move_to_end(key)
+        caches.remember(conv, d.acceptable)
         allowed = {c.name for c in d.candidates if c.allowed}
         asked = asked if asked is not None and asked["name"] in allowed else None
 
