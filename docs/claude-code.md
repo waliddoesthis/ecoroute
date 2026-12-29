@@ -58,6 +58,13 @@ answers every prompt with the name of the model that would have been used.
    smaller model does not support), it is retried without the optional settings, then on
    the model Claude Code asked for. Rate limits and overload errors go back unchanged so
    Claude Code's own retries work.
+6. **A model the catalog does not know** (a dated ID such as `claude-haiku-4-5-20251001`
+   is known: it matches `claude-haiku-4-5`, never a newer version) is sent unchanged, with
+   the same model ID and body and no routing, but only when the content is at most
+   `internal`. The answer then carries `X-EcoRoute-Reason: passed through unrouted: <model>
+   is not in the catalog, sent unchanged; no price known`. Confidential or restricted
+   content for an unknown model is refused (HTTP 403) and nothing is sent. Token counts
+   (`count_tokens`) follow the same rule.
 
 Response headers (`X-EcoRoute-Model`, `-Reason`, `-Difficulty`, `-Redacted`) carry the
 decision; `POST /route` with `X-EcoRoute-Api: messages` returns the full explanation.

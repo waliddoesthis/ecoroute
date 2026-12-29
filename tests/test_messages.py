@@ -1,10 +1,12 @@
 """Anthropic Messages endpoint (/v1/messages), the path Claude Code uses."""
 
 import json
+from pathlib import Path
 
 import httpx
 import numpy as np
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from ecoroute.gateway import AnthropicBackend, EchoBackend, EchoMessagesBackend, create_app
@@ -1111,15 +1113,17 @@ def test_session_state_retry_without_optional_settings_records_what_was_sent():
     # hold that payload's prefixes, not the refused request's.
     up = Upstream(refuse={"claude-opus-5-6": lambda body, h: "thinking" in body})
     client, seen, clock = cached_client(up)
+    # ecoroute/auto asks for no catalog model, so the only retry is without optional
+    # settings (an unknown model would be passed through unrouted, task 8).
     think = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
-    turn1 = {**_turn(1), "model": "a-model-not-served-here", **think}
+    turn1 = {**_turn(1), "model": "ecoroute/auto", **think}
     r = client.post("/v1/messages", json=turn1)
     assert r.status_code == 200 and "thinking" not in up.calls[-1][1]
     clock[0] += 10
-    client.post("/v1/messages", json={**_turn(2), "model": "a-model-not-served-here"})
+    client.post("/v1/messages", json={**_turn(2), "model": "ecoroute/auto"})
     assert _opus_reads(seen) >= 100_000  # what was sent is warm
     clock[0] += 10
-    client.post("/v1/messages", json={**_turn(2), "model": "a-model-not-served-here", **think})
+    client.post("/v1/messages", json={**_turn(2), "model": "ecoroute/auto", **think})
     assert _opus_reads(seen) == 0  # with thinking, it was never sent: priced cold
 
 
@@ -1307,3 +1311,168 @@ def test_session_state_streamed_message_delta_usage_updates_the_state():
     assert r.status_code == 200 and b"message_delta" in r.content
     client.post("/v1/messages", json=_turn(2))
     assert _opus_reads(seen) == 30_000  # message_start alone said 0 and 0: cold
+
+
+# Known and unknown models (task 8), against the real configs/models.yaml.
+REAL_PROVIDERS = {"anthropic": PROVIDERS["anthropic"]}
+FABLE = "claude-fable-5-2"
+
+
+def _real_messages_catalog():
+    path = Path(__file__).resolve().parents[1] / "configs" / "models.yaml"
+    models = yaml.safe_load(path.read_text(encoding="utf-8"))["models"]
+    return [m for m in models if m["provider"] == "anthropic"]
+
+
+def real_client(upstream, caller_keys_only=False):
+    catalog = _real_messages_catalog()
+    anchors = sorted({m["anchor"]["model"] for m in catalog})
+    base = ModelMeanPredictor().fit(np.zeros((2, 3)), np.full((2, len(anchors)), 0.99), anchors)
+    eco = EcoRoute(base, "fake", catalog)
+    eco.embed = lambda texts: np.zeros((len(texts), 3), np.float32)
+    backend = AnthropicBackend(
+        REAL_PROVIDERS, env={"ANTHROPIC_KEY": "server-key"}, caller_keys_only=caller_keys_only,
+        transport=httpx.MockTransport(upstream),
+    )  # fmt: skip
+    app = create_app(eco, EchoBackend(), messages_backend=backend, providers=REAL_PROVIDERS)
+    return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    ("requested", "entry"),
+    [
+        ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+        ("claude-haiku-4-5", "claude-haiku-4-5"),
+        ("claude-haiku-5-5-20261001", "claude-haiku-5-5"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-5-5-20261101", "claude-opus-5-5"),
+        ("claude-sonnet-5-5-20261101", "claude-sonnet-5-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+    ],
+)
+def test_match_requested_real_catalog_keeps_the_version_asked_for(requested, entry):
+    assert match_requested(requested, _real_messages_catalog())["name"] == entry
+
+
+@pytest.mark.parametrize("requested", [FABLE, "claude-sonnet-4-6", "claude-haiku-4", "opus"])
+def test_match_requested_real_catalog_unknown_version_is_none(requested):
+    assert match_requested(requested, _real_messages_catalog()) is None
+
+
+def test_match_requested_longest_prefix_wins():
+    pool = [{"name": "m-1", "api_id": "m-1"}, {"name": "m-1-5", "api_id": None}]
+    assert match_requested("m-1-5-2026", pool)["name"] == "m-1-5"
+    assert match_requested("m-1-2026", pool)["name"] == "m-1"
+    assert match_requested("m-10", pool) is None
+
+
+@pytest.mark.parametrize(
+    ("requested", "api_id"),
+    [
+        ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+        ("claude-opus-5-5-20261101", "claude-opus-5-5"),
+        ("claude-sonnet-5-5-20261101", "claude-sonnet-5-5"),
+    ],
+)
+def test_known_dated_id_stays_on_its_own_entry_messages_and_count_tokens(requested, api_id):
+    # Every other model refuses the request, so the gateway falls back to the one asked
+    # for: that must be the requested version, not a newer one of the same family.
+    others = [m["api_id"] for m in _real_messages_catalog() if m["api_id"] != api_id]
+    up = Upstream(refuse={a: (lambda b, h: True) for a in others})
+    client = real_client(up)
+    r = send(client, "hi", model=requested)
+    assert r.status_code == 200 and up.calls[-1][1]["model"] == api_id
+    assert {c[1]["model"] for c in up.calls} <= {api_id, *others}
+    up.calls.clear()
+    body = {"model": requested, "messages": [{"role": "user", "content": "hi"}]}
+    r = client.post("/v1/messages/count_tokens", json=body)
+    assert r.status_code == 200 and [c[1]["model"] for c in up.calls] == [api_id]
+
+
+def test_known_model_routing_is_unchanged():
+    up = Upstream()
+    r = send(real_client(up), "hi", model="claude-opus-5-5")
+    assert r.status_code == 200 and len(up.calls) == 1
+    assert up.calls[0][1]["model"] == r.headers["x-ecoroute-model"] == "claude-haiku-5-5"
+    assert "passed through" not in r.headers["x-ecoroute-reason"]
+
+
+@pytest.mark.parametrize("level", [None, "public", "internal"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_unknown_model_passes_through_unchanged(level, stream):
+    up = Upstream()
+    headers = {"x-ecoroute-min-level": level} if level else {}
+    body = {"model": FABLE, "max_tokens": 100, "temperature": 0.3, "stream": stream,
+            "thinking": {"type": "enabled", "budget_tokens": 64},
+            "messages": [{"role": "user", "content": "write a fable about a fox"}]}  # fmt: skip
+    r = real_client(up).post("/v1/messages", json=body, headers=headers)
+    assert r.status_code == 200
+    assert len(up.calls) == 1 and up.calls[0][0] == "/v1/messages"
+    assert up.calls[0][1] == body  # same model ID, same body, no routing
+    assert r.headers["x-ecoroute-model"] == FABLE
+    assert r.headers["x-ecoroute-reason"] == (
+        f"passed through unrouted: {FABLE} is not in the catalog, sent unchanged; no price known"
+    )
+    assert "$" not in r.headers["x-ecoroute-reason"]
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "some-other-model"])
+def test_unknown_model_any_id_passes_through_as_itself(model):
+    up = Upstream()
+    r = send(real_client(up), "hi", model=model)
+    assert r.status_code == 200 and up.calls[0][1]["model"] == model
+
+
+def test_unknown_model_count_tokens_passes_through_unchanged():
+    up = Upstream()
+    body = {"model": FABLE, "messages": [{"role": "user", "content": "hi"}]}
+    r = real_client(up).post("/v1/messages/count_tokens", json=body)
+    assert r.json() == {"input_tokens": 7}
+    assert up.calls[0][0] == "/v1/messages/count_tokens" and up.calls[0][1] == body
+    assert r.headers["x-ecoroute-model"] == FABLE
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(
+    ("level", "text"),
+    [("confidential", "merger plan zebra-quartz"), ("restricted", f"deploy key {AWS}")],
+)
+def test_unknown_model_confidential_content_is_refused(path, level, text, caplog):
+    up = Upstream()
+    body = {"model": FABLE, "max_tokens": 100, "messages": [{"role": "user", "content": text}]}
+    with caplog.at_level("DEBUG"):
+        r = real_client(up).post(path, json=body, headers={"x-ecoroute-min-level": level})
+    assert r.status_code == 403 and up.calls == []
+    err = r.json()
+    assert err["type"] == "error" and FABLE in err["error"]["message"]
+    assert level in err["error"]["message"]
+    for secret in (text, "zebra-quartz", AWS):
+        assert secret not in r.text and secret not in caplog.text
+
+
+def test_unknown_model_secret_found_in_text_is_refused_not_redacted(caplog):
+    up = Upstream()
+    with caplog.at_level("DEBUG"):
+        r = send(real_client(up), f"my key is {AWS}", model=FABLE)
+    assert r.status_code == 403 and up.calls == [] and FABLE in r.text
+    assert AWS not in r.text and AWS not in caplog.text
+
+
+def test_unknown_model_hosted_still_refuses_oauth_and_no_key_first():
+    up = Upstream()
+    client = real_client(up, caller_keys_only=True)
+    body = {"model": FABLE, "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        r = client.post(path, json=body, headers={"authorization": "Bearer sk-ant-oat01-x"})
+        assert r.status_code == 401 and "authentication_error" in r.text
+        assert client.post(path, json=body).status_code == 401
+    assert up.calls == []
+    r = client.post("/v1/messages", json=body, headers={"x-api-key": "caller-key"})
+    assert r.status_code == 200 and up.calls[0][1]["model"] == FABLE
+    assert up.calls[0][2]["x-api-key"] == "caller-key"
+
+
+def test_auto_model_is_still_routed():
+    up = Upstream()
+    r = send(real_client(up), "hi", model="ecoroute/auto")
+    assert r.status_code == 200 and up.calls[0][1]["model"] == "claude-haiku-5-5"

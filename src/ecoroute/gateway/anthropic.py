@@ -644,19 +644,68 @@ def messages_models(
 
 
 def match_requested(requested: str, models: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
-    """The catalog model a client asked for, by name, provider ID, or family
-    (claude-haiku-4-5-20251001 -> the catalog's haiku)."""
+    """The catalog model a client asked for: an exact name or provider ID first, then the
+    entry whose name or ID plus "-" starts the requested ID, longest first (a dated ID such
+    as claude-haiku-4-5-20251001 -> claude-haiku-4-5, never a newer version of the family).
+    None when no entry matches: the model is unknown here (see UNKNOWN_MODEL_REASON)."""
     if not requested:
         return None
     for m in models:
         if requested in (m["name"], m.get("api_id")):
             return m
-    for family in ("haiku", "sonnet", "opus"):
-        if family in requested:
-            same = [m for m in models if family in m["name"]]
-            if same:
-                return max(same, key=lambda m: m["name"])
-    return None
+    best, length = None, 0
+    for m in models:
+        for key in (m["name"], m.get("api_id")):
+            if key and len(key) > length and requested.startswith(key + "-"):
+                best, length = m, len(key)
+    return best
+
+
+# Requests that let EcoRoute choose (no model, or the OpenAI-style name): routed as usual.
+AUTO_MODELS = ("", "ecoroute/auto")
+# The X-EcoRoute-Reason value for a model the catalog does not know (D1): sent unchanged,
+# not routed, and nothing is said about its cost.
+UNKNOWN_MODEL_REASON = (
+    "passed through unrouted: {model} is not in the catalog, sent unchanged; no price known"
+)
+# Highest content level an unknown model may receive: its clearance is not on record.
+UNKNOWN_MODEL_CLEARANCE = Level.INTERNAL
+
+
+def unknown_model(requested: str, models: list[Mapping[str, Any]]) -> bool:
+    """True when the client named a model that no catalog entry matches."""
+    return requested not in AUTO_MODELS and match_requested(requested, models) is None
+
+
+def passthrough_model(requested: str, models: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """A stand-in entry that sends `requested` unchanged, to the Messages provider whose
+    model IDs share the longest start with it (the first provider on a tie)."""
+
+    def shared(m: Mapping[str, Any]) -> int:
+        key = str(m.get("api_id") or m["name"])
+        n = 0
+        while n < min(len(key), len(requested)) and key[n] == requested[n]:
+            n += 1
+        return n
+
+    best = max(models, key=shared)
+    return {"name": requested, "api_id": requested, "provider": best["provider"]}
+
+
+def refuse_unknown_model(requested: str, level: Level) -> JSONResponse:
+    """403 in the Messages API's error format. Names the model and the level, never the
+    prompt: nothing is sent upstream."""
+    name = requested[:200]
+    message = (
+        f"EcoRoute does not know the model {name!r}: an unknown model is passed through "
+        f"only for content up to {UNKNOWN_MODEL_CLEARANCE}, and this request holds "
+        f"{level} content. Ask for a model in the catalog so the clearance check can apply."
+    )
+    log.warning("refused unknown model %r for %s content", name, level)
+    return JSONResponse(
+        {"type": "error", "error": {"type": "permission_error", "message": message}},
+        status_code=403,
+    )
 
 
 def _is_tool_turn(body: Mapping[str, Any]) -> bool:
@@ -859,6 +908,39 @@ def register_messages(
             return refuse_no_key()
         return None
 
+    def unknown_target(body: Mapping[str, Any], request: Request):
+        """For a model the catalog does not know (D1): (stand-in entry, level) when the
+        content may be passed through unchanged, else (None, level). Not routed, not
+        redacted, no cost estimate."""
+        requested = str(body.get("model") or "")
+        conf = scans.classify(scan_blocks(body, include_system), context_of(request))
+        if conf.level > UNKNOWN_MODEL_CLEARANCE:
+            return None, conf.level
+        return passthrough_model(requested, pool), conf.level
+
+    async def pass_through(body: dict, request: Request, incoming: Mapping[str, str], path: str):
+        requested = str(body.get("model") or "")
+        model, level = await run_in_threadpool(unknown_target, body, request)
+        if model is None:
+            return refuse_unknown_model(requested, level)
+        r = await backend.send(model, body, incoming, path=path)
+        shown = re.sub(r"[^ -~]", "?", requested)[:200]  # a header-safe model ID
+        headers = {
+            "X-EcoRoute-Model": shown,
+            "X-EcoRoute-Level": str(level),
+            "X-EcoRoute-Reason": UNKNOWN_MODEL_REASON.format(model=shown),
+        }
+        log.info("%s passed through unrouted (unknown model) level=%s", path, level)
+        out = {**headers, **passthrough_headers(r)}
+        ctype = r.headers.get("content-type", "application/json")
+        if body.get("stream") and r.status_code == 200 and not path.endswith("count_tokens"):
+            return StreamingResponse(
+                relay(r), status_code=200, media_type="text/event-stream", headers=out
+            )
+        content = await r.aread()
+        await r.aclose()
+        return Response(content, status_code=r.status_code, media_type=ctype, headers=out)
+
     def choose(body: dict, request: Request, incoming: Mapping[str, str]):
         if not pool:
             raise HTTPException(503, "no model with an anthropic_base_url provider is deployed")
@@ -957,6 +1039,8 @@ def register_messages(
         if (refused := hosted_refusal(incoming)) is not None:
             return refused
         body = await request.json()
+        if pool and unknown_model(str(body.get("model") or ""), pool):
+            return await pass_through(body, request, incoming, "/v1/messages")
         d, asked, body, mapping, kinds, prompt, seen = await run_in_threadpool(
             choose, body, request, incoming
         )
@@ -1029,6 +1113,8 @@ def register_messages(
         body = await request.json()
         if not pool:
             raise HTTPException(503, "no model with an anthropic_base_url provider is deployed")
+        if unknown_model(str(body.get("model") or ""), pool):
+            return await pass_through(body, request, incoming, "/v1/messages/count_tokens")
         model = match_requested(str(body.get("model") or ""), pool) or min(pool, key=_price)
         r = await backend.send(model, body, incoming, path="/v1/messages/count_tokens")
         content = await r.aread()
