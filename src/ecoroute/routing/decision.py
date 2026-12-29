@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 
 from ecoroute.confidentiality import Classification, Detector, Level
+from ecoroute.routing.pricing import request_cost
 
 
 class NoAllowedModel(RuntimeError):
@@ -273,7 +274,8 @@ class Router:
     def true_cost(self, m: Mapping[str, Any], in_tokens: int, out_tokens: int):
         """(USD, Wh, energy_is_estimate) for one answer from model m.
 
-        No model is free. An API model costs its token price. A self-hosted model (one with
+        No model is free. An API model costs its token price (pricing.request_cost, all
+        input uncached, with its price tier for long prompts). A self-hosted model (one with
         a `hosting` block) costs the electricity its GPU draws while generating, plus the
         hardware's hourly cost spread over that time:
             seconds = out_tokens / tokens_per_second
@@ -281,10 +283,7 @@ class Router:
             USD     = Wh / 1000 * usd_per_kwh + gpu_usd_per_hour * seconds / 3600
         Measured Wh per 1K tokens, when present, replaces the wattage estimate.
         """
-        price = (
-            in_tokens * m.get("price_in_per_mtok", 0.0)
-            + out_tokens * m.get("price_out_per_mtok", 0.0)
-        ) / 1e6
+        price = request_cost(m, in_tokens, out=out_tokens).usd
         energy_cfg = m.get("energy") or {}
         wh_per_1k = energy_cfg.get("wh_per_1k_out")
         measured = wh_per_1k is not None and energy_cfg.get("source") == "measured"
