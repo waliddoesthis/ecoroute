@@ -9,7 +9,10 @@ The gateway and the Python SDK both sit on top of this.
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,6 +59,11 @@ class EcoRoute:
             self.catalog, policy=policy, profiles=tuned_profiles(self.taus, self.margins)
         )
         self._encoder = None
+        # Prompt embeddings by SHA-256 of the prompt (the text is not kept): an agent's
+        # turns share one human prompt while the request around it grows, so the prompt
+        # is embedded once; p_success is still predicted on every call (it is cheap).
+        self._embeddings: OrderedDict[bytes, np.ndarray] = OrderedDict()
+        self._embeddings_lock = threading.Lock()
         # Run the privacy check beside the embedding. It only pays when the two models sit
         # on different devices (e.g. PII model on CPU, encoder on GPU): sharing one GPU,
         # they slow each other down and the total got longer than doing them in turn
@@ -102,6 +110,21 @@ class EcoRoute:
             np.float32
         )
 
+    EMBEDDING_CACHE_SIZE = 2000
+
+    def _prompt_embedding(self, prompt: str) -> np.ndarray:
+        key = hashlib.sha256(prompt.encode()).digest()
+        with self._embeddings_lock:
+            if (x := self._embeddings.get(key)) is not None:
+                self._embeddings.move_to_end(key)
+                return x
+        x = self.embed([prompt])[0]
+        with self._embeddings_lock:
+            self._embeddings[key] = x
+            while len(self._embeddings) > self.EMBEDDING_CACHE_SIZE:
+                self._embeddings.popitem(last=False)
+        return x
+
     def predict(self, prompt: str) -> dict[str, float]:
         return self.predictor.predict_one(self.embed([prompt])[0])
 
@@ -139,7 +162,7 @@ class EcoRoute:
         else:
             conf = _Done(_timed(self.router.detector.classify, text, context))
         t_privacy = time.perf_counter()
-        x = self.embed([prompt])[0]
+        x = self._prompt_embedding(prompt)
         t_embed = time.perf_counter()
         p_success = self.predictor.predict_one(x)
         if self.local is not None:

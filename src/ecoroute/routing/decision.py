@@ -233,7 +233,7 @@ class Router:
         steps.append(_cost_step(tokens, out_tokens))
         if qualified:
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
-            steps.append(_choice_step(best, allowed))
+            steps.append(_choice_step(best, allowed, tokens, out_tokens))
         else:
             top = max(allowed, key=lambda c: (c.p_success or -1, -c.score(pol)))
             best = top
@@ -248,14 +248,15 @@ class Router:
                 steps.append(
                     f"No allowed model reaches tau, so {best.name} was chosen as the most "
                     f"likely to succeed (P={_fmt_p(best.p_success)}, {_fmt_cost(best.cost_usd)})."
-                    + _basis(best)
+                    + _basis(best, tokens, out_tokens)
                 )
             else:
                 steps.append(
                     f"No allowed model reaches tau. {best.name} (P={_fmt_p(best.p_success)}, "
                     f"{_fmt_cost(best.cost_usd)}) was chosen as the cheapest within "
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
-                    f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})." + _basis(best)
+                    f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
+                    + _basis(best, tokens, out_tokens)
                 )
 
         known = [p for p in p_success.values() if p is not None]
@@ -347,12 +348,23 @@ def _cost_step(tokens: RequestTokens, out_tokens: int) -> str:
     return text
 
 
-def _basis(c: Candidate) -> str:
-    """What the chosen model's price rests on (from pricing.RequestCost)."""
-    if c.cost is None:
-        return ""
-    kind = "estimate" if c.cost.estimated else "estimate (output tokens assumed)"
-    return f" Price basis ({kind}): {'; '.join(c.cost.basis)}."
+def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int) -> str:
+    """What the chosen model's price rests on, short enough for X-EcoRoute-Reason (the
+    header carries only this step, so it repeats the main assumptions of _cost_step)."""
+    how = "estimated as characters / 4" if tokens.estimated else tokens.method
+    cache = (
+        f"{tokens.cache_read:,} cache reads assumed" if tokens.cache_read
+        else "cache assumed cold"
+    )  # fmt: skip
+    parts = [
+        f"{tokens.total:,} input tokens {how}",
+        f"assumes {out_tokens:,} output tokens (max_tokens, all used)",
+        cache,
+    ]
+    if c.cost is not None:
+        parts += c.cost.basis
+    # Output tokens are always assumed, so the price is always an estimate.
+    return f" Price basis (estimate): {'; '.join(parts)}."
 
 
 def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) -> str:
@@ -360,7 +372,9 @@ def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) ->
     return f"Confidentiality: {conf.level} ({why}). {n_allowed} of {n_total} models are cleared."
 
 
-def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
+def _choice_step(
+    best: Candidate, allowed: list[Candidate], tokens: RequestTokens, out_tokens: int
+) -> str:
     est = " (estimated)" if best.energy_estimated else ""
     text = (
         f"Chose {best.name}: cheapest qualifying model "
@@ -374,4 +388,4 @@ def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
             f"({_fmt_cost(priciest.cost_usd)}), for this same request; an estimate, "
             f"not a measured saving."
         )
-    return text + _basis(best)
+    return text + _basis(best, tokens, out_tokens)

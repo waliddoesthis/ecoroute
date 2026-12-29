@@ -16,10 +16,12 @@ Per request:
    is scanned once, not on every turn. Spans no reachable model is cleared for are
    redacted and restored in the answer (redaction.py).
 2. The graph scores the last thing the human typed (Claude Code's own reminders are
-   removed first). An agent's follow-up turns (tool results only) share that prompt, so
-   the whole task stays on one model and its prompt cache keeps working. The cost, by
-   contrast, covers the whole request (system, tools, every message and tool result), as
-   an estimate (request_tokens).
+   removed first), so an agent's follow-up turns (tool results only) share that prompt's
+   quality score, and its embedding is computed once. The cost covers the whole request
+   (system, tools, every message and tool result), as an estimate (request_tokens), and
+   it grows with the history, so a later turn of the same task can go to another model,
+   which then starts with a cold prompt cache. Nothing keeps a task on one model yet:
+   cache state and the rule for when to switch come later (tasks 6 and 7).
 3. When the client asked for the cheapest model on offer (Claude Code's background tasks
    ask for Haiku), that request is kept on it; otherwise the graph chooses freely.
 4. If the chosen model rejects the request (400, for example a thinking setting it does
@@ -29,6 +31,7 @@ Per request:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -170,24 +173,85 @@ def scan_blocks(body: Mapping[str, Any], include_system: bool = False) -> list[t
 # little about what the provider bills for it.
 CHARS_PER_TOKEN = 4
 IMAGE_TOKENS = 1600
+# A PDF is billed per page, as the page's text plus an image of the page. Estimate (not a
+# provider figure): 3,000 text tokens per page, the high end of a dense page, plus one
+# image (IMAGE_TOKENS), so an estimate leans high rather than low.
+PDF_PAGE_TOKENS = 3000 + IMAGE_TOKENS
+_PDF_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
+_PDF_COUNT = re.compile(rb"/Count\s+(\d+)")
+
+
+def _decoded(data: str) -> bytes:
+    try:
+        return base64.b64decode(data, validate=False)
+    except (ValueError, TypeError):
+        return b""
+
+
+def _document_chars(block: Mapping[str, Any]) -> int:
+    """A document block's estimated tokens, as characters (CHARS_PER_TOKEN per token).
+
+    Never its base64 length, which overstates it (a 4 MB PDF would count as 1M tokens):
+    - text source: the text itself; content source: its blocks.
+    - base64 PDF: pages x PDF_PAGE_TOKENS. Pages are the /Type /Page objects in the file
+      or, when those are compressed, the largest /Count of a page tree; if neither is
+      readable, the decoded size / 4 (a high bound: the file holds at least its text).
+    - other base64 data (plain text): the decoded size.
+    - URL source: the URL only, since the file is not fetched here (an underestimate).
+    """
+    src = block.get("source")
+    if not isinstance(src, Mapping):
+        return 0
+    kind, data = src.get("type"), src.get("data")
+    if kind == "text":
+        return len(data) if isinstance(data, str) else 0
+    if kind == "content":
+        return sum(_block_chars(b) for b in _blocks(data))
+    if kind == "base64" and isinstance(data, str):
+        raw = _decoded(data)
+        if src.get("media_type") == "application/pdf":
+            pages = len(_PDF_PAGE.findall(raw)) or max(
+                (int(n) for n in _PDF_COUNT.findall(raw)), default=0
+            )
+            if pages:
+                return pages * PDF_PAGE_TOKENS * CHARS_PER_TOKEN
+        return len(raw)
+    return len(str(src.get("url") or ""))
+
+
+def _str_len(value: Any) -> int:
+    return len(value) if isinstance(value, str) else 0
 
 
 def _block_chars(block: Mapping[str, Any]) -> int:
-    """Characters a content block (or tool definition) sends, image tokens as characters."""
+    """Characters a content block (or tool definition) sends, image tokens as characters.
+    Missing or null fields count 0 (the estimate never fails on a malformed block)."""
     kind = block.get("type")
     if kind == "text":
-        return len(block.get("text", ""))
+        return _str_len(block.get("text"))
     if kind == "image":
         return IMAGE_TOKENS * CHARS_PER_TOKEN
+    if kind == "document":
+        return _document_chars(block)
     if kind == "tool_result":
         return sum(_block_chars(b) for b in _blocks(block.get("content")))
     if kind == "tool_use":
-        return len(block.get("name", "")) + len(json.dumps(block.get("input", {})))
+        return _str_len(block.get("name")) + len(json.dumps(block.get("input") or {}))
     if kind == "thinking":
-        return len(block.get("thinking", ""))
-    # Tool definitions, documents, redacted thinking, server tool blocks: their JSON size
-    # (base64 attachments are overstated this way).
-    return len(json.dumps({k: v for k, v in block.items() if k != "cache_control"}))
+        return _str_len(block.get("thinking"))
+    # Tool definitions, redacted thinking, server tool blocks: their JSON size.
+    return len(json.dumps({k: v for k, v in block.items() if k != "cache_control"}, default=str))
+
+
+def _leaves(parts: list[Mapping[str, Any]]):
+    """Each part, with a tool_result's content blocks walked one by one (each can carry
+    its own cache_control breakpoint), the tool_result itself after them."""
+    for part in parts:
+        if part.get("type") == "tool_result" and isinstance(part.get("content"), list):
+            yield from ((b, _block_chars(b)) for b in _blocks(part["content"]))
+            yield part, 0
+        else:
+            yield part, _block_chars(part)
 
 
 def request_tokens(body: Mapping[str, Any]) -> RequestTokens:
@@ -195,17 +259,19 @@ def request_tokens(body: Mapping[str, Any]) -> RequestTokens:
     every message (tool calls, tool results, files read), as characters / 4.
 
     Tokens up to the last cache_control breakpoint (in the API's order: tools, system,
-    messages) are the cached prefix, given as cache writes: without the model's cache state
-    (not tracked here) a cold cache is assumed. A 1h breakpoint makes the writes 1h.
-    Only lengths are kept, never the text."""
+    messages, including blocks inside a tool_result) are the cached prefix, given as cache
+    writes: without the model's cache state (not tracked here) a cold cache is assumed. A
+    1h breakpoint makes the writes 1h. Messages that are not objects are skipped. Only
+    lengths are kept, never the text."""
     parts: list[Mapping[str, Any]] = [t for t in body.get("tools") or [] if isinstance(t, Mapping)]
     parts += _blocks(body.get("system"))
     for msg in body.get("messages") or []:
-        parts += _blocks(msg.get("content"))
+        if isinstance(msg, Mapping):
+            parts += _blocks(msg.get("content"))
     total = prefix = 0
     ttl = "5m"
-    for part in parts:
-        total += _block_chars(part)
+    for part, chars in _leaves(parts):
+        total += chars
         mark = part.get("cache_control")
         if isinstance(mark, Mapping):
             prefix = total
@@ -508,6 +574,8 @@ def register_messages(
             mapping, kinds = r.mapping, r.kinds
         policy = request.headers.get("x-ecoroute-policy")
         # Cost covers the whole request (after redaction); the quality score reads prompt.
+        # A growing agent turn misses this decision cache, but eco keeps the prompt's
+        # embedding by hash, so only the cost and p_success are computed again.
         tokens = request_tokens(body)
         out_tokens = int(body.get("max_tokens") or 500)
         key = (

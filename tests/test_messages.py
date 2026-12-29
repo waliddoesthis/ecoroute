@@ -345,8 +345,8 @@ def test_whole_request_tool_result_adds_its_tokens_to_the_cost():
     assert 99_000 <= extra <= 101_000  # 400k characters / 4
     # Haiku 4.5 input at $1 per million tokens: about $0.10 more.
     assert d_big.chosen.cost_usd - d_small.chosen.cost_usd == pytest.approx(0.1, rel=0.02)
-    # The quality score still reads only what the human typed.
-    assert seen["embedded"] == ["fix the bug", "fix the bug"]
+    # The quality score still reads only what the human typed, embedded once (cached).
+    assert seen["embedded"] == ["fix the bug"]
 
 
 def test_whole_request_one_token_message_after_50k_tokens_of_history_costs_the_50k():
@@ -417,3 +417,111 @@ def test_whole_request_explanation_says_estimate_with_its_baseline(caplog):
     assert "Price basis (estimate)" in reason and "token counts estimated" in reason
     # Rule 3: neither the prompt nor the history is logged.
     assert "zebra-quartz" not in caplog.text and "fix the bug" not in caplog.text
+
+
+def _claude_code_body(max_tokens=32_000):
+    """A Claude Code-shaped request: cached system prompt, large max_tokens."""
+    return {
+        "model": "claude-opus-5-5", "max_tokens": max_tokens,
+        "system": [{"type": "text", "text": "s" * 20_000, "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "fix the bug"}],
+    }  # fmt: skip
+
+
+def _assert_reason_states_its_baseline(reason, out_tokens):
+    assert f"assumes {out_tokens:,} output tokens (max_tokens" in reason
+    assert "cache assumed cold" in reason
+    assert "input tokens estimated as characters / 4" in reason
+    assert "Price basis (estimate)" in reason
+    assert reason.isascii() and "\n" not in reason and "\r" not in reason
+    assert len(reason) < 800
+
+
+def test_whole_request_reason_header_states_output_and_cache_assumptions():
+    client, _seen = priced_client(Upstream())
+    r = client.post("/v1/messages", json=_claude_code_body())
+    assert r.status_code == 200
+    _assert_reason_states_its_baseline(r.headers["x-ecoroute-reason"], 32_000)
+
+
+def test_whole_request_reason_header_states_baseline_when_no_model_reaches_tau():
+    up = Upstream()
+    client = make_client(up, p=(0.1, 0.1, 0.2))
+    r = client.post("/v1/messages", json=_claude_code_body(max_tokens=4_000))
+    reason = r.headers["x-ecoroute-reason"]
+    assert "No allowed model reaches tau" in reason
+    _assert_reason_states_its_baseline(reason, 4_000)
+
+
+def test_whole_request_growing_agent_turns_embed_the_prompt_once():
+    client, seen = priced_client(Upstream())
+    messages = [{"role": "user", "content": "fix the bug"}]
+    for i in range(5):
+        body = {"model": "claude-opus-5-5", "max_tokens": 100, "messages": list(messages)}
+        assert client.post("/v1/messages", json=body).status_code == 200
+        messages += [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"t{i}", "name": "Read", "input": {"n": i}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"t{i}", "content": "z" * 4_000}]},
+        ]  # fmt: skip
+    assert seen["embedded"] == ["fix the bug"]
+    costs = [d.chosen.cost.prompt_tokens for d in seen["decisions"]]
+    assert len(costs) == 5 and costs == sorted(costs) and costs[-1] > costs[0] + 3_900
+
+
+def _pdf_body(raw: bytes, media_type="application/pdf"):
+    import base64
+
+    doc = {"type": "document",
+           "source": {"type": "base64", "media_type": media_type,
+                      "data": base64.b64encode(raw).decode()}}  # fmt: skip
+    return {"messages": [{"role": "user", "content": [doc]}]}
+
+
+def test_whole_request_pdf_is_priced_per_page_not_by_base64_size():
+    from ecoroute.gateway.anthropic import PDF_PAGE_TOKENS
+
+    pages = b"".join(b"%d 0 obj << /Type /Page /Parent 1 0 R >> endobj\n" % i for i in range(3))
+    raw = b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 3 >> endobj\n" + pages + b"\x00" * 3_000_000
+    t = request_tokens(_pdf_body(raw))
+    # Base64 of ~3 MB would be ~1M tokens; 3 pages are a few thousand each.
+    assert t.total == 3 * PDF_PAGE_TOKENS and t.estimated
+    assert t.total < 100_000  # stays below a 100k price tier
+    # Page objects compressed away: the page tree's /Count is used.
+    t = request_tokens(_pdf_body(b"%PDF-1.7\n<< /Type /Pages /Count 7 >>" + b"\x01" * 500_000))
+    assert t.total == 7 * PDF_PAGE_TOKENS
+    # Nothing readable: decoded size / 4, never the base64 length / 4.
+    t = request_tokens(_pdf_body(b"\x02" * 400_000))
+    assert t.total == 100_000
+    # A base64 text document: its decoded size.
+    t = request_tokens(_pdf_body(b"w" * 40_000, media_type="text/plain"))
+    assert t.total == 10_000
+
+
+def test_whole_request_cache_control_inside_tool_result_content_is_a_breakpoint():
+    body = {"messages": [
+        {"role": "user", "content": "q" * 4_000},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "text", "text": "a" * 8_000, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "b" * 400}]}]},
+    ]}  # fmt: skip
+    t = request_tokens(body)
+    assert t.cache_write == 3_000 and t.uncached_in == 100
+
+
+def test_whole_request_estimate_tolerates_malformed_messages():
+    body = {
+        "system": [{"type": "text", "text": None}],
+        "messages": [
+            "not an object", None, 7,
+            {"role": "user", "content": [
+                {"type": "text", "text": None}, {"type": "text"}, "loose string",
+                {"type": "thinking", "thinking": None},
+                {"type": "tool_use", "name": None, "input": None},
+                {"type": "document", "source": None},
+                {"type": "text", "text": "q" * 400}]},
+        ],
+    }  # fmt: skip
+    t = request_tokens(body)
+    assert t.total >= 100 and t.estimated
