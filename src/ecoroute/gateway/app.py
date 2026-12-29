@@ -238,7 +238,7 @@ def create_app(
             )
         try:
             result = await backend.complete(chosen, body, **kw)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             fallback = _fallback(eco, d, chosen["name"])
             if fallback is None:
                 raise HTTPException(502, f"{chosen['name']} failed: {e}") from e

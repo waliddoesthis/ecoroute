@@ -34,7 +34,7 @@ class Predictor(ABC):
         self.models: list[str] = []
 
     @abstractmethod
-    def fit(self, X: np.ndarray, Y: np.ndarray, models: list[str]) -> "Predictor":
+    def fit(self, X: np.ndarray, Y: np.ndarray, models: list[str]) -> Predictor:
         """X: (n, d) embeddings. Y: (n, m) correctness in [0, 1], NaN when unobserved."""
 
     @abstractmethod

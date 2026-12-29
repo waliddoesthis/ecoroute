@@ -51,7 +51,8 @@ def test_catalog_anchors_point_at_sprout_models():
         "llama-3.1-8b-instruct", "llama-3.2-1b-instruct", "llama-3.2-3b-instruct",
         "llama-3.3-70b-instruct", "mixtral-8x7b-instruct", "titan-text-premier",
     }  # fmt: skip
-    catalog = yaml.safe_load(open("configs/models.yaml"))["models"]
+    with open("configs/models.yaml") as f:
+        catalog = yaml.safe_load(f)["models"]
     assert all(m["anchor"]["model"] in sprout for m in catalog)
 
 

@@ -80,7 +80,7 @@ class Rule:
 
 R = Level.RESTRICTED
 C = Level.CONFIDENTIAL
-I = Level.INTERNAL  # noqa: E741
+I = Level.INTERNAL
 
 RULES: list[Rule] = [
     # Secrets (patterns follow gitleaks / detect-secrets).

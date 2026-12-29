@@ -9,9 +9,9 @@ The gateway and the Python SDK both sit on top of this.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
-import time
 from pathlib import Path
 
 import numpy as np
@@ -168,7 +168,7 @@ class EcoRoute:
         if self.local is not None and (note := self.local.explain(x, decision.model)):
             decision.steps.insert(len(decision.steps) - 1, note)
         t_end = time.perf_counter()
-        ms = lambda a, b: 1000 * (b - a)  # noqa: E731
+        ms = lambda a, b: 1000 * (b - a)
         decision.timings_ms = {
             "privacy": privacy_ms,  # overlaps embed and predict when parallel_privacy
             "embed": ms(t_privacy, t_embed),

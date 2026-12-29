@@ -28,14 +28,14 @@ class CalibratedPredictor(Predictor):
         return self
 
     @classmethod
-    def wrap(cls, fitted: Predictor, **kw) -> "CalibratedPredictor":
+    def wrap(cls, fitted: Predictor, **kw) -> CalibratedPredictor:
         """Wrap an already-fitted predictor without training it again."""
         cal = cls(fitted, **kw)
         cal.models = fitted.models
         cal.calibrators_ = [None] * len(cal.models)
         return cal
 
-    def calibrate(self, X_val: np.ndarray, Y_val: np.ndarray) -> "CalibratedPredictor":
+    def calibrate(self, X_val: np.ndarray, Y_val: np.ndarray) -> CalibratedPredictor:
         """Fit one isotonic map per model on validation predictions vs. observed scores."""
         raw = self.base.predict_proba(X_val)
         for j in range(len(self.models)):

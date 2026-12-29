@@ -35,6 +35,7 @@ from ecoroute.predictors.base import Predictor
 from ecoroute.predictors.knn import KNNPredictor
 
 LEVELS = ("easy", "medium", "hard")
+_BETA_GRID = np.linspace(0, 1, 11)
 
 
 def level_of(share_correct: np.ndarray) -> np.ndarray:
@@ -147,7 +148,7 @@ class SkillGraph(Predictor):
             return np.full(len(X), self.beta)
         return self.beta * np.clip(self._similarity(X) / self.ref_similarity_, 0, 1)
 
-    def tune_beta(self, X_val, Y_val, grid=np.linspace(0, 1, 11)) -> float:
+    def tune_beta(self, X_val, Y_val, grid=_BETA_GRID) -> float:
         """Pick beta (the similar-prompt edge weight for a typical prompt) that minimises
         Brier score on validation data."""
         self.ref_similarity_ = float(np.median(self._similarity(X_val)))

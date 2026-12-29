@@ -27,7 +27,7 @@ class EnsemblePredictor(Predictor):
         return self
 
     @classmethod
-    def of_fitted(cls, members: list[Predictor], **kw) -> "EnsemblePredictor":
+    def of_fitted(cls, members: list[Predictor], **kw) -> EnsemblePredictor:
         ens = cls(members, **kw)
         ens.models = members[0].models
         if any(m.models != ens.models for m in members):

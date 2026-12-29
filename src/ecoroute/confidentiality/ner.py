@@ -71,7 +71,6 @@ def hf_tagger(
         if device is None:
             raise ValueError("fp16 needs a GPU device")
         import torch
-
         import transformers
         from packaging.version import Version
 

@@ -53,7 +53,7 @@ from ecoroute.routing import NoAllowedModel
 
 log = logging.getLogger("ecoroute.gateway")
 
-_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 # Settings some models refuse; dropped on the retry after a 400.
 _OPTIONAL_FIELDS = ("thinking", "output_config", "context_management", "effort")
 # Request headers passed on to the provider.

@@ -107,7 +107,7 @@ def routing_curve(
         }
     )
     df = pd.DataFrame(out)
-    df.attrs["n_prompts"] = int(len(Y))
+    df.attrs["n_prompts"] = len(Y)
     return df
 
 
