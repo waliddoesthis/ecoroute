@@ -19,7 +19,11 @@ read 2026-12-29):
   cost each time the cached content is used. The lifetime is measured from the start of
   the request that writes or reads the cache entry." A 1h breakpoint lives one hour.
 - Each breakpoint looks for a prior write at its own position and the earlier ones: "The
-  system checks at most 20 positions for each breakpoint, counting the breakpoint itself".
+  system checks at most 20 positions for each breakpoint, counting the breakpoint itself
+  as the first. [...] On the Claude API, a run of consecutive `tool_use` blocks counts as
+  one position, and so does a run of consecutive `tool_result` blocks".
+- "A request that reads an entry cached with a 5-minute TTL restarts its 5-minute
+  lifetime, even if the request now sets "ttl": "1h"." An entry read keeps its own TTL.
 - "If cache_creation_input_tokens and cache_read_input_tokens are both 0, the prompt
   wasn't cached": the model then holds nothing for the conversation.
 Billed usage, when the provider reports it, wins over the guess.
@@ -49,10 +53,14 @@ class Prefixes:
 
     points[i]: (hash of the request from its start through block i, estimated tokens
     through block i), blocks in the API's cache order (tools, system, messages).
-    marks: (index into points, ttl) of each cache breakpoint."""
+    marks: (index into points, ttl) of each cache breakpoint.
+    positions[i]: the lookback position of block i (a run of consecutive tool_use blocks
+    shares one, so does a run of tool_result blocks with their content); empty means one
+    position per block."""
 
     points: tuple[tuple[bytes, int], ...] = ()
     marks: tuple[tuple[int, str], ...] = ()
+    positions: tuple[int, ...] = ()
 
 
 @dataclass
@@ -110,10 +118,13 @@ class CacheState:
 
     def _match(self, entries, prefixes: Prefixes) -> tuple[int, list[bytes]]:
         """(tokens readable from entries, the entries hit), the longest hit over all
-        breakpoints, each looking back LOOKBACK_BLOCKS positions."""
+        breakpoints, each looking back LOOKBACK_BLOCKS positions (not blocks)."""
         best, hit = 0, []
+        pos = prefixes.positions or range(len(prefixes.points))
         for idx, _ttl in prefixes.marks:
-            for j in range(idx, max(-1, idx - LOOKBACK_BLOCKS), -1):
+            for j in range(idx, -1, -1):
+                if pos[idx] - pos[j] >= LOOKBACK_BLOCKS:
+                    break
                 k, tokens = prefixes.points[j]
                 e = entries.get(k)
                 if e is not None:
@@ -189,7 +200,11 @@ class CacheState:
             billed = None if read is None else read + created
             for idx, ttl in prefixes.marks:
                 k = prefixes.points[idx][0]
-                entries[k] = _Entry(started + TTL_SECONDS[ttl], ttl, billed)
+                e = entries.get(k)
+                if e is not None:  # read just now (refreshed above): it keeps its own TTL
+                    e.billed = e.billed if billed is None else billed
+                else:
+                    entries[k] = _Entry(started + TTL_SECONDS[ttl], ttl, billed)
                 entries.move_to_end(k)
             while len(entries) > self.max_prefixes:
                 entries.popitem(last=False)

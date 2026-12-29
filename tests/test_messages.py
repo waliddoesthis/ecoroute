@@ -910,3 +910,249 @@ def test_session_state_never_lets_a_warm_model_skip_clearance():
     )  # fmt: skip
     assert d.model == "claude-haiku-4-5"
     assert not _by_name(d)["claude-opus-5-6"].allowed
+
+
+# Lookback positions (prompt-caching docs, read 2026-12-29): "a run of consecutive
+# `tool_use` blocks counts as one position, and so does a run of consecutive
+# `tool_result` blocks".
+EPH = {"type": "ephemeral"}
+
+
+def _warm_after(body1, body2):
+    """What CacheState thinks is warm for body2 right after body1 was served."""
+    from ecoroute.gateway.anthropic import cache_prefixes
+    from ecoroute.gateway.sessions import CacheState
+
+    state = CacheState(clock=lambda: 0.0)
+    conv = state.key(b"conversation")
+    state.record(conv, "m", cache_prefixes(body1, state), None, 0.0)
+    return state.warm(conv, cache_prefixes(body2, state))
+
+
+def _uncached(body):
+    """A copy of a request without cache_control in its messages (it moves each turn)."""
+    out = json.loads(json.dumps(body))
+    for msg in out["messages"]:
+        for b in msg["content"] if isinstance(msg["content"], list) else []:
+            b.pop("cache_control", None)
+            for inner in b.get("content") if isinstance(b.get("content"), list) else []:
+                inner.pop("cache_control", None)
+    return out
+
+
+def _first_turn():
+    """System (1,000 tokens) and a 100,000-token user block, a breakpoint on each."""
+    return {
+        "model": "claude-opus-5-6", "max_tokens": 100,
+        "system": [{"type": "text", "text": "s" * 4_000, "cache_control": EPH}],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "u" * 400_000, "cache_control": EPH}]}],
+    }  # fmt: skip
+
+
+def _with_tool_round(body, n, text=False, inner=1):
+    """body plus an assistant turn with n parallel tool calls (a text block first when
+    text) and a user turn with their n results (inner content blocks each)."""
+    out = _uncached(body)
+    calls = [{"type": "text", "text": "let me look"}] if text else []
+    k = len(out["messages"])
+    calls += [{"type": "tool_use", "id": f"t{k}_{i}", "name": "Read", "input": {"path": f"f{i}"}}
+              for i in range(n)]  # fmt: skip
+    results = [{"type": "tool_result", "tool_use_id": f"t{k}_{i}",
+                "content": [{"type": "text", "text": f"line {i} {j}"} for j in range(inner)]}
+               for i in range(n)]  # fmt: skip
+    out["messages"] += [{"role": "assistant", "content": calls},
+                        {"role": "user", "content": results}]  # fmt: skip
+    return out
+
+
+def _mark_last(body):
+    body["messages"][-1]["content"][-1]["cache_control"] = EPH
+    return body
+
+
+def test_session_state_parallel_tool_calls_count_as_one_position_each_run():
+    # 12 tool_use + 12 tool_result blocks (24 inner blocks too): 2 positions, not 36.
+    one = _first_turn()
+    two = _mark_last(_with_tool_round(one, 12, inner=2))
+    assert 101_000 <= _warm_after(one, two)["m"] <= 101_010  # system + the user block
+
+
+def test_session_state_parallel_tool_calls_keep_the_warm_model_cheap():
+    # Same scenario through the gateway: Opus 5.6 reads about 101,000 tokens (~$0.02)
+    # instead of writing them again (~$0.50).
+    client, seen, _clock = cached_client(Upstream())
+    one = _first_turn()
+    client.post("/v1/messages", json=one)
+    client.post("/v1/messages", json=_mark_last(_with_tool_round(one, 12)))
+    opus = _by_name(seen[-1])["claude-opus-5-6"]
+    assert 101_000 <= opus.warm_reads <= 101_010
+    assert opus.cost.cache_read_usd == pytest.approx(0.0202, rel=0.001)
+    assert opus.cost.cache_write_usd < 0.01  # only the tool round is written
+
+
+def test_session_state_mixed_text_and_tool_use_rounds_count_positions():
+    # Each round: a text block, a run of 3 tool_use, a run of 3 tool_result (6 inner
+    # blocks): 3 positions over 13 blocks. 6 rounds = 18 positions behind the turn-1
+    # entry (78 blocks): that entry is the 19th position, in the window.
+    one = _first_turn()
+    body = one
+    for _ in range(6):
+        body = _with_tool_round(body, 3, text=True, inner=2)
+    assert _warm_after(one, _mark_last(body))["m"] >= 101_000
+    # 7 rounds = 21 positions: the turn-1 entry is the 22nd, outside the window; only
+    # the system prompt's own breakpoint still finds its entry.
+    body = _with_tool_round(body, 3, text=True, inner=2)
+    assert _warm_after(one, _mark_last(body)) == {"m": 1_000}
+
+
+def test_session_state_more_than_20_positions_behind_is_cold():
+    one = _first_turn()
+    body = _uncached(one)
+    for i in range(10):  # 20 text blocks after the turn-1 breakpoint
+        body["messages"] += [
+            {"role": "assistant", "content": [{"type": "text", "text": f"a{i}"}]},
+            {"role": "user", "content": [{"type": "text", "text": f"u{i}"}]},
+        ]
+    # The breakpoint is the 1st position, the turn-1 entry the 21st: outside the window.
+    assert _warm_after(one, _mark_last(json.loads(json.dumps(body)))) == {"m": 1_000}
+    # One block fewer: the turn-1 entry is the 20th position, a hit.
+    body["messages"] = body["messages"][:-1]
+    assert _warm_after(one, _mark_last(body))["m"] >= 101_000
+
+
+def test_session_state_one_hour_breakpoint_reading_a_5m_entry_keeps_5_minutes():
+    # Docs: "A request that reads an entry cached with a 5-minute TTL restarts its
+    # 5-minute lifetime, even if the request now sets "ttl": "1h"."
+    client, seen, clock = cached_client(Upstream())
+    client.post("/v1/messages", json=_turn(1))  # 5m entries at t=1000
+    clock[0] += 200
+    client.post("/v1/messages", json=_turn(2, ttl="1h"))  # reads them with ttl 1h
+    assert _opus_reads(seen) >= 100_000
+    snap = client.app.state.prompt_cache.snapshot()
+    (entries,) = (models["claude-opus-5-6"] for models in snap.values())
+    # The two entries read stay 5m, restarted at t=1200; turn 2's new write is 1h.
+    assert [v[:2] for v in sorted(entries.values())] == [
+        (1500.0, "5m"), (1500.0, "5m"), (4800.0, "1h"),
+    ]  # fmt: skip
+    clock[0] += 301
+    client.post("/v1/messages", json=_turn(1, ttl="1h"))  # only those entries match: expired
+    assert _opus_reads(seen) == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "left"),
+    [
+        ({"thinking": {"type": "enabled", "budget_tokens": 2048}}, 0),  # treated as all
+        ({"output_config": {"effort": "low"}}, 0),  # treated as all
+        ({"speed": "fast"}, 0),  # system and messages (tools: none here)
+        ({"tool_choice": {"type": "any"}}, 1_000),  # messages only
+        ("image", 1_000),  # messages only
+    ],
+)
+def test_session_state_settings_that_invalidate_the_cache_make_it_cold(change, left):
+    one = _first_turn()
+    two = _mark_last(_with_tool_round(one, 1))
+    assert _warm_after(one, two)["m"] >= 101_000  # same settings: warm
+    if change == "image":
+        img = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                           "data": "iVBORw0KGgo="}}  # fmt: skip
+        two["messages"][-1]["content"].append(img)  # after the breakpoint
+        changed = two
+    else:
+        changed = {**two, **change}
+    assert _warm_after(one, changed).get("m", 0) == left
+
+
+def test_session_state_tools_change_invalidates_everything_speed_keeps_tools():
+    tools = [{"name": "Read", "description": "d" * 4_000, "input_schema": {"type": "object"},
+              "cache_control": EPH}]  # fmt: skip
+    one = {**_first_turn(), "tools": tools}
+    two = _mark_last(_with_tool_round(one, 1))
+    assert _warm_after(one, two)["m"] >= 102_000
+    other = [{**tools[0], "description": "e" * 4_000}]
+    assert _warm_after(one, {**two, "tools": other}) == {}
+    fast = _warm_after(one, {**two, "speed": "fast"})["m"]
+    assert 1_000 < fast < 1_100  # only the tools' entry
+
+
+def test_session_state_thinking_budget_change_is_cold_display_change_is_not():
+    one = {**_first_turn(), "thinking": {"type": "enabled", "budget_tokens": 2048}}
+    two = _mark_last(_with_tool_round(one, 1))
+    assert _warm_after(one, {**two, "thinking": {"type": "enabled", "budget_tokens": 4096}}) == {}
+    shown = {"type": "enabled", "budget_tokens": 2048, "display": "omitted"}
+    assert _warm_after(one, {**two, "thinking": shown})["m"] >= 101_000
+    assert _warm_after(one, {**two, "max_tokens": 999})["m"] >= 101_000  # not an invalidator
+
+
+def test_session_state_tap_applies_the_cumulative_message_delta_usage():
+    import asyncio
+
+    from ecoroute.gateway.anthropic import tap_usage
+
+    start = {"input_tokens": 5, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 0, "output_tokens": 1}  # fmt: skip
+    final = {"input_tokens": 5, "cache_read_input_tokens": 90_000,
+             "cache_creation_input_tokens": 1_200, "output_tokens": 50}  # fmt: skip
+    big = {"type": "content_block_delta", "delta": {"type": "text_delta",
+                                                    "text": "message_start" * 9000}}  # fmt: skip
+    events = [
+        ("message_start", {"type": "message_start", "message": {"usage": start}}),
+        ("content_block_delta", big),  # larger than the scan limit: skipped
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                           "usage": {"output_tokens": 20}}),
+        ("message_delta", {"type": "message_delta", "delta": {}, "usage": final}),
+        ("message_stop", {"type": "message_stop"}),
+    ]  # fmt: skip
+    sse = b"".join(
+        b"event: " + n.encode() + b"\r\ndata: " + json.dumps(d).encode() + b"\r\n\r\n"
+        for n, d in events
+    )
+    chunks = [sse[i : i + 7] for i in range(0, len(sse), 7)]
+    got = []
+
+    async def source():
+        for c in chunks:
+            yield c
+
+    async def run():
+        return [c async for c in tap_usage(source(), got.append)]
+
+    assert b"".join(asyncio.run(run())) == sse  # passed through unchanged
+    assert got == [final]  # reported once, with the final cumulative counts
+
+
+class DeltaUpstream(UsageUpstream):
+    """A streaming upstream whose final message_delta carries other cache counts."""
+
+    def __init__(self, usage, delta_usage):
+        super().__init__(usage)
+        self.delta_usage = delta_usage
+
+    def __call__(self, request):
+        r = super().__call__(request)
+        if not json.loads(request.content).get("stream"):
+            return r
+        delta = {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                 "usage": self.delta_usage}  # fmt: skip
+        sse = r.content.replace(
+            b"event: message_stop",
+            b"event: message_delta\ndata: "
+            + json.dumps(delta).encode()
+            + b"\n\nevent: message_stop",
+        )
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+
+def test_session_state_streamed_message_delta_usage_updates_the_state():
+    # message_start says nothing was cached; the final message_delta bills 30,000 cache
+    # writes: the state follows the final values.
+    up = DeltaUpstream(
+        {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 30_000, "output_tokens": 3},
+    )
+    client, seen, _clock = cached_client(up)
+    r = client.post("/v1/messages", json={**_turn(1), "stream": True})
+    assert r.status_code == 200 and b"message_delta" in r.content
+    client.post("/v1/messages", json=_turn(2))
+    assert _opus_reads(seen) == 30_000  # message_start alone said 0 and 0: cold

@@ -365,12 +365,68 @@ def _canonical(part: Mapping[str, Any], drop: tuple[str, ...] = ("cache_control"
     return text.encode("utf-8", "surrogatepass")
 
 
+def _cache_settings(body: Mapping[str, Any], leaves) -> list[tuple[int, bytes]]:
+    """(section, bytes) of the request settings that invalidate the prompt cache from that
+    section on (0 tools, 1 system, 2 messages), from "What invalidates the cache" in the
+    prompt-caching docs (read 2026-12-29):
+    - thinking (its type, and budget_tokens in extended mode; display is kept) and
+      output_config.effort: "Plan as if any change to the thinking type, the budget, or the
+      top-level effort invalidates the whole cache" (thinking context-and-caching docs);
+    - speed: "invalidates system and message caches";
+    - tool_choice, and whether the prompt has images anywhere: message blocks.
+    Tool definitions are hashed as blocks already. An omitted value is not equated with the
+    model's default (defaults differ per model), so this can only under-count warmth."""
+    thinking = body.get("thinking")
+    think = None
+    if isinstance(thinking, Mapping):
+        think = {"type": thinking.get("type")}
+        if thinking.get("type") == "enabled":
+            think["budget_tokens"] = thinking.get("budget_tokens")
+    config = body.get("output_config")
+    effort = config.get("effort") if isinstance(config, Mapping) else None
+    images = any(part.get("type") == "image" for _tag, part, _chars in leaves)
+
+    def dump(value: Any) -> bytes:
+        return json.dumps(value, sort_keys=True, default=str).encode("utf-8", "surrogatepass")
+
+    return [
+        (0, dump({"thinking": think, "effort": effort})),
+        (1, dump({"speed": body.get("speed")})),
+        (2, dump({"tool_choice": body.get("tool_choice"), "images": images})),
+    ]
+
+
+def _section(tag: str) -> int:
+    return 0 if tag == "tools" else 1 if tag == "system" else 2
+
+
+def _run_kind(tag: str, part: Mapping[str, Any]) -> str | None:
+    """tool_use or tool_result when the block belongs to such a run (a tool_result's own
+    content blocks belong to its run), else None."""
+    if part.get("type") == "tool_result" or tag.endswith(":in"):
+        return "tool_result"
+    return "tool_use" if part.get("type") == "tool_use" else None
+
+
 def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> Prefixes:
     """The request's prefixes as keyed hashes (sessions.Prefixes): one running hash per
-    block, with the estimated tokens through it, and the positions of its breakpoints (a
-    top-level cache_control marks the last block). No text is kept."""
-    h, points, marks, total = state.hasher(), [], [], 0
-    for tag, part, chars in _leaves(body) if leaves is None else leaves:
+    block, with the estimated tokens through it, the lookback position of each block (a
+    run of consecutive tool_use blocks counts as one, so does a run of tool_result blocks)
+    and the indexes of its breakpoints (a top-level cache_control marks the last block).
+    The settings that invalidate the cache (_cache_settings) enter the hash ahead of the
+    section they invalidate. No text is kept."""
+    leaves = _leaves(body) if leaves is None else leaves
+    pending = _cache_settings(body, leaves)
+    h, points, marks, positions, total = state.hasher(), [], [], [], 0
+    run, pos = None, -1
+    for tag, part, chars in leaves:
+        while pending and pending[0][0] <= _section(tag):
+            h.update(b"\1" + pending.pop(0)[1] + b"\0")
+        kind = _run_kind(tag, part)
+        if kind is None or kind != run:
+            pos += 1
+        run = kind
+        positions.append(pos)
         total += chars
         drop = ("cache_control", "content") if _nested(part) else ("cache_control",)
         h.update(tag.encode() + b"\0" + _canonical(part, drop) + b"\0")
@@ -381,7 +437,7 @@ def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> P
     top = body.get("cache_control")
     if isinstance(top, Mapping) and points:
         marks.append((len(points) - 1, "1h" if top.get("ttl") == "1h" else "5m"))
-    return Prefixes(tuple(points), tuple(marks))
+    return Prefixes(tuple(points), tuple(marks), tuple(positions))
 
 
 def conversation_key(
@@ -403,44 +459,63 @@ def conversation_key(
     )
 
 
-# A stream's usage is in its first event (message_start); stop looking after this much.
+# Usage comes in message_start and message_delta events, which are small; a larger event
+# (a long text delta, say) is skipped rather than buffered.
 _USAGE_SCAN_BYTES = 64 * 1024
-_NEED_MORE = object()
 
 
-def _stream_usage(buf: bytes):
-    """The usage of message_start at the start of an SSE stream ({} when it has none), or
-    _NEED_MORE while that event has not fully arrived."""
-    events = buf.replace(b"\r\n", b"\n").split(b"\n\n")
-    for event in events[:-1]:  # the last piece may be incomplete
-        for line in event.split(b"\n"):
-            if not line.startswith(b"data:"):
-                continue
-            try:
-                data = json.loads(line[5:])
-            except ValueError:
-                continue
-            if isinstance(data, Mapping) and data.get("type") == "message_start":
-                message = data.get("message")
-                usage = message.get("usage") if isinstance(message, Mapping) else None
-                return usage if isinstance(usage, Mapping) else {}
-    return _NEED_MORE
+def _event_usage(event: bytes) -> tuple[str, Mapping[str, Any]] | None:
+    """(type, usage) of a message_start or message_delta SSE event ({} when it has no
+    usage), else None."""
+    if b"message_start" not in event and b"message_delta" not in event:
+        return None
+    for line in event.split(b"\n"):
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            data = json.loads(line[5:])
+        except ValueError:
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        kind = data.get("type")
+        if kind == "message_start":
+            message = data.get("message")
+            usage = message.get("usage") if isinstance(message, Mapping) else None
+        elif kind == "message_delta":
+            usage = data.get("usage")
+        else:
+            continue
+        return kind, usage if isinstance(usage, Mapping) else {}
+    return None
 
 
 async def tap_usage(chunks: AsyncIterator[bytes], on_usage) -> AsyncIterator[bytes]:
-    """Pass a stream on unchanged and call on_usage(usage) once its message_start has
-    arrived. Only the first bytes are looked at, then dropped; if no message_start comes
-    within _USAGE_SCAN_BYTES, on_usage is never called."""
-    buf, looking = b"", True
-    async for chunk in chunks:
-        if looking:
+    """Pass a stream on unchanged and call on_usage(usage) once, when it ends (or is
+    closed), with message_start's usage updated by each message_delta's: "The token counts
+    shown in the usage field of the message_delta event are cumulative" (streaming docs,
+    read 2026-12-29), and a final message_delta can carry the input and cache counts. Only
+    the current event is buffered; one over _USAGE_SCAN_BYTES is skipped. If neither
+    event came, on_usage is never called."""
+    buf, skipping, seen, usage = b"", False, False, {}
+    try:
+        async for chunk in chunks:
             buf += chunk
-            usage = _stream_usage(buf)
-            if usage is not _NEED_MORE:
-                on_usage(usage)
-            if usage is not _NEED_MORE or len(buf) > _USAGE_SCAN_BYTES:
-                buf, looking = b"", False
-        yield chunk
+            *events, buf = buf.replace(b"\r\n", b"\n").split(b"\n\n")
+            if skipping and events:  # the rest of an event too large to read
+                events, skipping = events[1:], False
+            for event in events:
+                found = _event_usage(event)
+                if found is not None:
+                    kind, values = found
+                    seen = seen or kind == "message_start" or bool(values)
+                    usage.update({k: v for k, v in values.items() if v is not None})
+            if len(buf) > _USAGE_SCAN_BYTES:
+                buf, skipping = buf[-3:], True
+            yield chunk
+    finally:
+        if seen:
+            on_usage(usage)
 
 
 class ScanCache:
