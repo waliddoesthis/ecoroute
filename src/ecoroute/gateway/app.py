@@ -26,7 +26,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ecoroute.gateway.anthropic import register_messages
+from ecoroute.gateway.anthropic import oauth_token, refuse_no_key, refuse_oauth, register_messages
 from ecoroute.gateway.backends import Backend
 from ecoroute.gateway.logs import DecisionLog
 from ecoroute.routing import NoAllowedModel
@@ -80,8 +80,22 @@ def create_app(
     keys as X-Provider-Key-<provider> headers (X-Provider-Key-OpenAI: sk-...), and only
     those providers' models are routed to. access_keys: when set,
     every request but /health must carry one, as X-EcoRoute-Key or, for OpenAI-format
-    endpoints, as the Authorization bearer token (an OpenAI SDK's api_key)."""
+    endpoints, as the Authorization bearer token (an OpenAI SDK's api_key).
+
+    Hosted mode is on when caller_keys is set or either backend has caller_keys_only, and
+    then applies everywhere: both backends are switched to caller_keys_only (the server's
+    keys are never used), Claude.ai subscription tokens are refused with 401, and so is a
+    request with no caller key at all, before its prompt is classified or forwarded."""
     app = FastAPI(title="EcoRoute gateway")
+    caller_keys = (
+        caller_keys
+        or bool(getattr(backend, "caller_keys_only", False))
+        or bool(getattr(messages_backend, "caller_keys_only", False))
+    )
+    if caller_keys:
+        for b in (backend, messages_backend):
+            if hasattr(b, "caller_keys_only"):
+                b.caller_keys_only = True
     providers = providers or {}
     allowed_keys = [k for k in access_keys if k]
 
@@ -106,7 +120,9 @@ def create_app(
     def caller_provider_keys(request: Request) -> dict[str, str]:
         prefix = "x-provider-key-"
         return {
-            k[len(prefix) :]: v for k, v in request.headers.items() if k.lower().startswith(prefix)
+            k[len(prefix) :]: v
+            for k, v in request.headers.items()
+            if k.lower().startswith(prefix) and v.strip()
         }
 
     def keyed_models(request: Request) -> list[str]:
@@ -209,6 +225,13 @@ def create_app(
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
+        if caller_keys:
+            # Before the prompt is read: no Claude.ai login, and the caller's own key only.
+            incoming = {k.lower(): v for k, v in request.headers.items()}
+            if oauth_token(incoming):
+                return refuse_oauth()
+            if not caller_provider_keys(request):
+                return refuse_no_key()
         body = await request.json()
         d = decide(body, request)
         headers = d.headers()

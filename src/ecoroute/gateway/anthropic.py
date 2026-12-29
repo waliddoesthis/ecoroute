@@ -67,26 +67,47 @@ OAUTH_REFUSED = (
 )
 
 
-def oauth_credential(headers: Mapping[str, str]) -> bool:
-    """True when a request carries a Claude.ai subscription credential (OAuth) rather than
-    an API key: any Authorization header (Anthropic API keys travel as x-api-key; a Bearer
-    token on the Messages API is an OAuth token), an sk-ant-oat token in any header, or an
-    oauth-* anthropic-beta flag. headers: lower-case names."""
-    if headers.get("authorization"):
-        return True
+NO_CALLER_KEY = (
+    "This EcoRoute gateway is hosted: send your own provider API key (x-api-key for "
+    "/v1/messages, X-Provider-Key-<provider> for /v1/chat/completions). The server's keys "
+    "are never used for callers."
+)
+
+
+def oauth_token(headers: Mapping[str, str]) -> bool:
+    """True when any header holds an sk-ant-oat token or anthropic-beta has an oauth-*
+    flag. Unlike oauth_credential, a plain Authorization header is not enough: OpenAI-format
+    callers send their EcoRoute access key or SDK api_key there. headers: lower-case names."""
     if any(_OAUTH_TOKEN in str(v).lower() for v in headers.values()):
         return True
     betas = str(headers.get("anthropic-beta", "")).lower().split(",")
     return any(b.strip().startswith("oauth-") for b in betas)
 
 
-def refuse_oauth() -> JSONResponse:
-    """401 in the Messages API's error format. The token is never echoed or logged."""
-    log.warning("refused a request with a Claude.ai subscription credential (hosted mode)")
+def oauth_credential(headers: Mapping[str, str]) -> bool:
+    """True when a request carries a Claude.ai subscription credential (OAuth) rather than
+    an API key: any Authorization header (Anthropic API keys travel as x-api-key; a Bearer
+    token on the Messages API is an OAuth token), an sk-ant-oat token in any header, or an
+    oauth-* anthropic-beta flag. headers: lower-case names."""
+    return bool(headers.get("authorization")) or oauth_token(headers)
+
+
+def _refuse(message: str, why: str) -> JSONResponse:
+    log.warning("refused a request (hosted mode): %s", why)
     return JSONResponse(
-        {"type": "error", "error": {"type": "authentication_error", "message": OAUTH_REFUSED}},
+        {"type": "error", "error": {"type": "authentication_error", "message": message}},
         status_code=401,
     )
+
+
+def refuse_oauth() -> JSONResponse:
+    """401 in the Messages API's error format. The token is never echoed or logged."""
+    return _refuse(OAUTH_REFUSED, "Claude.ai subscription credential")
+
+
+def refuse_no_key() -> JSONResponse:
+    """401 when a hosted gateway gets no caller key: the server's key is never used."""
+    return _refuse(NO_CALLER_KEY, "no caller API key")
 
 
 def _blocks(content: Any) -> list[Mapping[str, Any]]:
@@ -382,6 +403,21 @@ def register_messages(
     decisions: OrderedDict[tuple, Any] = OrderedDict()
     reason = "the models that accept Anthropic Messages requests (Claude Code's format)"
     hosted = caller_keys_only or bool(getattr(backend, "caller_keys_only", False))
+    if hosted and hasattr(backend, "caller_keys_only"):
+        # One source of truth: a hosted app makes its backend hosted too, so the server's
+        # key is never used and Authorization is never forwarded.
+        backend.caller_keys_only = True
+
+    def hosted_refusal(incoming: Mapping[str, str]) -> Response | None:
+        """In hosted mode: 401 for a Claude.ai login or for no API key at all, before the
+        prompt is read, classified or forwarded."""
+        if not hosted:
+            return None
+        if oauth_credential(incoming):
+            return refuse_oauth()
+        if not incoming.get("x-api-key", "").strip():
+            return refuse_no_key()
+        return None
 
     def choose(body: dict, request: Request):
         if not pool:
@@ -434,8 +470,8 @@ def register_messages(
     @app.post("/v1/messages")
     async def messages(request: Request):
         incoming = {k.lower(): v for k, v in request.headers.items()}
-        if hosted and oauth_credential(incoming):
-            return refuse_oauth()
+        if (refused := hosted_refusal(incoming)) is not None:
+            return refused
         body = await request.json()
         d, asked, body, mapping, kinds, prompt = await run_in_threadpool(choose, body, request)
         chosen = by_name[d.model]
@@ -486,8 +522,8 @@ def register_messages(
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request):
         incoming = {k.lower(): v for k, v in request.headers.items()}
-        if hosted and oauth_credential(incoming):
-            return refuse_oauth()
+        if (refused := hosted_refusal(incoming)) is not None:
+            return refused
         body = await request.json()
         if not pool:
             raise HTTPException(503, "no model with an anthropic_base_url provider is deployed")

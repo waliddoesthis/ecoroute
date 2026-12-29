@@ -104,9 +104,12 @@ def test_server_key_used_only_when_not_hosted():
     up = Upstream()
     send(make_client(up), "hi")
     assert up.calls[0][2]["x-api-key"] == "server-key"
+    # Hosted: a request with no caller key is refused locally (401) instead of being
+    # forwarded keyless, so the server key is never used and nothing is sent upstream.
     up = Upstream()
-    send(make_client(up, caller_keys_only=True), "hi")
-    assert "x-api-key" not in up.calls[0][2]
+    r = send(make_client(up, caller_keys_only=True), "hi")
+    assert r.status_code == 401 and up.calls == []
+    assert "server-key" not in r.text
 
 
 def _secret_conversation():
