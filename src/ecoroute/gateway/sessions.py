@@ -34,8 +34,10 @@ read 2026-12-29):
 Billed usage, when the provider reports it, wins over the guess.
 
 For the switching rule (routing.decision.Router._switch) it also keeps, per conversation,
-the names of the models each of the last SWITCH_HISTORY_TURNS turns accepted: catalog
-model names only, never text, bounded and dropped with the conversation.
+the names of the models each of the last SWITCH_HISTORY_TURNS turns accepted, when each
+turn started (for the conversation's pace) and a keyed hash of the last turn's request
+(so a retry of the same request is not counted twice): catalog model names, times and
+hashes only, never text, bounded and dropped with the conversation.
 """
 
 from __future__ import annotations
@@ -48,11 +50,13 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 from ecoroute.routing.decision import SWITCH_HISTORY_TURNS
+from ecoroute.routing.pricing import CACHE_TTL_SECONDS
 
-TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
+TTL_SECONDS = CACHE_TTL_SECONDS
 # Positions each breakpoint checks for a prior write, the breakpoint itself included.
 LOOKBACK_BLOCKS = 20
 DIGEST_BYTES = 16
@@ -99,6 +103,8 @@ class CacheState:
         self._convs: OrderedDict[bytes, dict[str, OrderedDict[bytes, _Entry]]] = OrderedDict()
         # conversation hash -> the model names each recent turn accepted, oldest first
         self._accepted: OrderedDict[bytes, deque[frozenset[str]]] = OrderedDict()
+        # conversation hash -> (start time of each of those turns, hash of the last request)
+        self._turns: dict[bytes, tuple[deque[float], bytes | None]] = {}
 
     def hasher(self) -> hmac.HMAC:
         """A keyed SHA-256 to feed bytes into; .copy().digest() gives running prefix keys."""
@@ -130,17 +136,48 @@ class CacheState:
         with self._lock:
             return tuple(self._accepted.get(conv, ()))
 
-    def remember(self, conv: bytes, accepted: Iterable[str]) -> None:
-        """Add one turn's accepted model names (Decision.acceptable) to the history."""
+    def pace(self, conv: bytes, now: float | None = None) -> float | None:
+        """Median seconds between the conversation's recent turns, the gap from the last
+        one to `now` included; None before any turn was remembered."""
+        with self._lock:
+            times = list(self._turns.get(conv, ((), None))[0])
+        if not times:
+            return None
+        times.append(self.clock() if now is None else now)
+        gaps = sorted(b - a for a, b in pairwise(times))
+        mid = len(gaps) // 2
+        return gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+
+    def remember(
+        self,
+        conv: bytes,
+        accepted: Iterable[str],
+        turn: bytes | None = None,
+        at: float | None = None,
+    ) -> None:
+        """Add one turn's accepted model names (Decision.acceptable) to the history.
+
+        turn: a keyed hash of the request (no text); the same hash as the last remembered
+        turn is a retry of it and is not counted again. at: when the turn started (the
+        clock by default), for pace()."""
         names = frozenset(str(n) for n in accepted)
+        at = self.clock() if at is None else at
         with self._lock:
             turns = self._accepted.get(conv)
+            times, last = self._turns.get(conv, (None, None))
+            if turns is not None and turn is not None and turn == last:
+                return
             if turns is None:
                 turns = self._accepted[conv] = deque(maxlen=SWITCH_HISTORY_TURNS)
+            if times is None:
+                times = deque(maxlen=SWITCH_HISTORY_TURNS)
             turns.append(names)
+            times.append(at)
+            self._turns[conv] = (times, turn)
             self._accepted.move_to_end(conv)
             while len(self._accepted) > self.max_conversations:
-                self._accepted.popitem(last=False)
+                old, _ = self._accepted.popitem(last=False)
+                self._turns.pop(old, None)
 
     def _purge(self, entries: OrderedDict[bytes, _Entry], now: float) -> None:
         for k in [k for k, e in entries.items() if e.expires <= now]:

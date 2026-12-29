@@ -17,6 +17,7 @@ P(correct) per model comes from a predictor; this module does not care which one
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Any
 import yaml
 
 from ecoroute.confidentiality import Classification, Detector, Level
-from ecoroute.routing.pricing import RequestCost, RequestTokens, request_cost
+from ecoroute.routing.pricing import CACHE_TTL_SECONDS, RequestCost, RequestTokens, request_cost
 
 
 class NoAllowedModel(RuntimeError):
@@ -115,10 +116,14 @@ class SwitchCheck:
 
     current: the model whose cache is probably warm for this conversation; target: the
     model the choice would move to. saving: expected saving over `turns` turns on target;
-    move: cost of moving, target's cache write (write) plus p_return times the cold
-    rewrite of current on the likely return (ret). stayed: the rule kept current.
-    forced: why the move was made whatever it costs ("clearance" or "quality").
-    away / seen: earlier turns that did not accept target, of those looked at."""
+    move: cost of moving, target's cache write (write) plus the expected cost of the
+    return to current: at p_soon, within current's cache lifetime, rewriting what follows
+    its first breakpoint (ret_soon); at p_return - p_soon, later, a cold rewrite (ret).
+    stayed: the rule kept current. forced: why the move was made whatever it costs
+    ("clearance" or "quality"). run: earlier turns in a row, newest first, that accepted
+    target; away / seen: earlier turns that did not accept target, of those looked at.
+    window: turns on target after which a return still finds current warm, from
+    gap_seconds a turn (observed, or SWITCH_TURN_SECONDS assumed) and the cache ttl."""
 
     current: str
     target: str
@@ -132,6 +137,13 @@ class SwitchCheck:
     turns: float = 0.0
     away: int = 0
     seen: int = 0
+    run: int = 0
+    p_soon: float = 0.0
+    ret_soon: float = 0.0
+    window: int = 0
+    gap_seconds: float = 0.0
+    gap_observed: bool = False
+    ttl: str = "5m"
 
 
 @dataclass
@@ -218,6 +230,8 @@ class Router:
         out_source: str | None = None,
         warm: Mapping[str, int] | None = None,
         history: Sequence[Collection[str]] | None = None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
 
@@ -240,6 +254,11 @@ class Router:
         history: the models each earlier turn of this conversation accepted
         (Decision.acceptable, oldest first), for the switching rule's chance of a return.
         None or empty means no history: a return is then taken as likely, so the rule stays.
+        turn_seconds: the conversation's observed seconds between turns (None: the
+        SWITCH_TURN_SECONDS assumption), for whether a return finds the warm model's cache
+        still alive. stable_prefix: tokens of the cached prefix through the request's first
+        breakpoint (the system prompt in Claude Code), which a return within the cache
+        lifetime still reads; None or 0 prices any return as a cold rewrite.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -315,7 +334,9 @@ class Router:
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
                     f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
                 )
-        check = self._switch(best, acceptable, cands, tokens, out_tokens, history)
+        check = self._switch(
+            best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix
+        )
         if check is not None and check.stayed:
             best = next(c for c in cands if c.name == check.current)
             head = _switch_text(check, best)
@@ -346,6 +367,8 @@ class Router:
         tokens: RequestTokens,
         out_tokens: int,
         history: Sequence[Collection[str]] | None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
     ) -> SwitchCheck | None:
         """The switching rule: stay on the model the conversation is warm on, or move.
 
@@ -356,16 +379,32 @@ class Router:
         below-floor fallback set). Otherwise, per-turn USD costs, output capped at
         SWITCH_OUT_TOKENS:
             a_warm, a_cold: A with its warm reads / with the cached prefix written cold
+            a_soon: A reading only the stable prefix (through its first breakpoint)
             b_now: B this turn (its cache as it is); b_warm: B warm on A's prefix
-            q        = (earlier turns, of the last SWITCH_HISTORY_TURNS, that did not
-                        accept B, + 1) / (those turns + 2)   (Laplace: no history, 1/2)
+            r        = earlier turns in a row (newest first, of the last
+                       SWITCH_HISTORY_TURNS) that accepted B
+            q        = 1 / (r + 2)          (chance a turn needs A again; rule of
+                                             succession, a uniform prior: r = 0 gives 1/2)
+            W        = ceil(TTL / gap) - 2  (turns on B after which a return still finds
+                                             A's cache alive, clamped to 0..H; see below)
+            p_soon   = 1 - (1 - q)^W        (the return comes within A's cache lifetime)
             p_return = 1 - (1 - q)^H        (B is left again within H turns)
-            turns    = (1 - (1 - q)^H) / q  (expected turns on B before that)
+            turns    = (1 - (1 - q)^H) / q  (expected turns on B, this one included)
             saving   = turns * (a_warm - b_warm)
-            move     = (b_now - b_warm) + p_return * (a_cold - a_warm)
-            move to B only if saving > SWITCH_MARGIN * move; otherwise stay on A.
-        H = SWITCH_HORIZON_TURNS. The return is priced as a cold rewrite of this request's
-        prefix on A (its cache may have expired by then). Every number is an estimate."""
+            move     = (b_now - b_warm) + p_soon * (a_soon - a_warm)
+                       + (p_return - p_soon) * (a_cold - a_warm)
+            move to B only if r >= SWITCH_MIN_RUN and saving > SWITCH_MARGIN * move;
+            otherwise stay on A.
+        H = SWITCH_HORIZON_TURNS. A's cache was last refreshed by the previous turn, about
+        one gap ago, and lives TTL seconds (the request's cache TTL), so a return after j
+        turns on B finds it alive when (j + 1) * gap < TTL. gap = turn_seconds (observed by
+        the gateway) or SWITCH_TURN_SECONDS (assumed). Within that lifetime only the stable
+        prefix is taken as still readable: the breakpoint on the last message looks back
+        only 20 positions, which a few turns on B can outgrow, so what follows the first
+        breakpoint is priced as rewritten (this errs toward a higher move cost). Tokens the
+        turns on B add are written on A whether it stays or returns, so they are not part of
+        the move. Later than the lifetime, the return is a cold rewrite. Every number is
+        an estimate."""
         hot = [c for c in cands if c.warm_reads > 0]
         if not hot:
             return None
@@ -386,24 +425,41 @@ class Router:
             ).usd
             return self._full_cost(m, price, out)[0]
 
+        def reading(n: int) -> RequestTokens:
+            n = max(0, min(n, tokens.cache_write))
+            return replace(
+                tokens, cache_read=tokens.cache_read + n, cache_write=tokens.cache_write - n
+            )
+
         reads = min(cur.warm_reads, tokens.cache_write)
-        b_warm_tokens = replace(
-            tokens, cache_read=tokens.cache_read + reads, cache_write=tokens.cache_write - reads
-        )
         a_warm, a_cold = usd(cur, cur.tokens or tokens), usd(cur, tokens)
-        b_now, b_warm = usd(target, target.tokens or tokens), usd(target, b_warm_tokens)
+        a_soon = usd(cur, reading(min(stable_prefix or 0, reads)))
+        b_now, b_warm = usd(target, target.tokens or tokens), usd(target, reading(reads))
         past = list(history or [])[-SWITCH_HISTORY_TURNS:]
         away = sum(1 for names in past if target.name not in names)
-        q = (away + 1) / (len(past) + 2)
-        kept = (1 - q) ** SWITCH_HORIZON_TURNS
-        turns, p_return = (1 - kept) / q, 1 - kept
-        write, ret = max(0.0, b_now - b_warm), max(0.0, a_cold - a_warm)
+        run = 0
+        for names in reversed(past):
+            if target.name not in names:
+                break
+            run += 1
+        q = 1 / (run + 2)
+        observed = turn_seconds is not None and turn_seconds > 0
+        gap = float(turn_seconds) if observed else SWITCH_TURN_SECONDS
+        ttl = tokens.cache_ttl if tokens.cache_ttl in CACHE_TTL_SECONDS else "5m"
+        window = max(0, min(SWITCH_HORIZON_TURNS, math.ceil(CACHE_TTL_SECONDS[ttl] / gap) - 2))
+        p_soon = 1 - (1 - q) ** window
+        p_return = 1 - (1 - q) ** SWITCH_HORIZON_TURNS
+        turns = p_return / q
+        write = max(0.0, b_now - b_warm)
+        ret, ret_soon = max(0.0, a_cold - a_warm), max(0.0, a_soon - a_warm)
         saving = turns * (a_warm - b_warm)
-        move = write + p_return * ret
-        stayed = not (saving > 0 and saving > SWITCH_MARGIN * move)
+        move = write + p_soon * ret_soon + (p_return - p_soon) * ret
+        pays = saving > 0 and saving > SWITCH_MARGIN * move
         return SwitchCheck(
-            cur.name, target.name, stayed=stayed, saving=saving, move=move, write=write,
-            ret=ret, p_return=p_return, turns=turns, away=away, seen=len(past),
+            cur.name, target.name, stayed=not (pays and run >= SWITCH_MIN_RUN),
+            saving=saving, move=move, write=write, ret=ret, p_return=p_return, turns=turns,
+            away=away, seen=len(past), run=run, p_soon=p_soon, ret_soon=ret_soon,
+            window=window, gap_seconds=gap, gap_observed=observed, ttl=ttl,
         )  # fmt: skip
 
     def _candidate(
@@ -482,9 +538,19 @@ SWITCH_MARGIN = 1.5
 # At most this many further turns are counted as saving after a move (an agent task runs
 # a handful to tens of requests); fewer are expected when a return is likely.
 SWITCH_HORIZON_TURNS = 10
-# Earlier turns of the conversation looked at for the chance of a return: a turn that
-# did not accept the new model would have sent the conversation away from it again.
-SWITCH_HISTORY_TURNS = 10
+# Earlier turns of the conversation kept for the chance of a return. The chance falls with
+# the run of recent turns that accepted the new model (q = 1 / (run + 2)), so this bounds
+# how low it can go: 1 / 52 after 50 turns in a row. Names only, per conversation.
+SWITCH_HISTORY_TURNS = 50
+# Earlier turns in a row that must have accepted the new model before a warm conversation
+# moves by choice. With none (no history, or the last turn needed another model) the
+# return is likely and the saving unclear, so it stays: this is what stops a session that
+# alternates easy and hard turns from moving on every easy one.
+SWITCH_MIN_RUN = 1
+# Seconds between turns assumed when the conversation has no observed timing yet (an agent
+# loop sends a request every few seconds; a person types for longer). A larger gap means
+# fewer turns inside the cache lifetime, so a dearer return.
+SWITCH_TURN_SECONDS = 60.0
 # Output tokens counted in the saving: max_tokens is a ceiling, not what an answer uses,
 # and a saving that needs the whole ceiling would be overstated. The default is used.
 SWITCH_OUT_TOKENS = DEFAULT_OUT_TOKENS
@@ -595,14 +661,23 @@ def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
             f"Moved off {s.current} (cache probably warm): it does not meet the quality "
             f"bar, and a warm model is kept only when it does."
         )
-    why = (
+    pays = s.saving > 0 and s.saving > SWITCH_MARGIN * s.move
+    gap = f"{s.gap_seconds:.0f} s a turn, {'observed' if s.gap_observed else 'assumed'}"
+    numbers = (
         f"estimated saving ${s.saving:.5f} over {s.turns:.1f} likely turns on {s.target} "
         f"(output counted as at most {SWITCH_OUT_TOKENS:,} tokens) "
-        f"{'is not above' if s.stayed else 'exceeds'} {SWITCH_MARGIN:g} x the estimated "
-        f"move cost ${s.move:.5f} ({s.target} cache write ${s.write:.5f} + return to a cold "
-        f"{s.current} at p={s.p_return:.2f}, ${s.ret:.5f}; {s.away} of the last {s.seen} "
-        f"turns needed another model). Baseline: staying on {s.current}."
+        f"{'exceeds' if pays else 'is not above'} {SWITCH_MARGIN:g} x the estimated "
+        f"move cost ${s.move:.5f} ({s.target} cache write ${s.write:.5f} + return to "
+        f"{s.current} at p={s.p_return:.2f}: within its {s.ttl} cache lifetime, p={s.p_soon:.2f} "
+        f"({s.window} turns at {gap}), rewriting past its first breakpoint ${s.ret_soon:.5f}, "
+        f"later cold ${s.ret:.5f}; the last {s.run} earlier turns in a row accepted {s.target})"
     )
+    if s.run < SWITCH_MIN_RUN:
+        numbers = (
+            f"no earlier turn in a row accepted {s.target}, so a return is likely and the "
+            f"saving unclear ({numbers})"
+        )
+    why = f"{numbers}. Baseline: staying on {s.current}."
     if s.stayed:
         return (
             f"Stayed on {s.current}, cache warm (estimated; P={_fmt_p(chosen.p_success)}, "

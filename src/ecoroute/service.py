@@ -151,6 +151,8 @@ class EcoRoute:
         out_source: str | None = None,
         warm: Mapping[str, int] | None = None,
         history: Sequence[Collection[str]] | None = None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
     ) -> Decision:
         """classification: a privacy result the caller already computed (the check is
         skipped). models / models_reason: see Router.decide. tokens: the whole request's
@@ -158,7 +160,8 @@ class EcoRoute:
         prompt. out_tokens / out_source: the output tokens assumed and where they came from
         (see Router.decide; None uses the default, said so in the explanation). warm: the
         models whose prompt cache is probably warm for this request (see Router.decide).
-        history: what earlier turns of the conversation accepted (see Router.decide)."""
+        history, turn_seconds, stable_prefix: what earlier turns of the conversation
+        accepted, their pace and the stable cached prefix, for switching (Router.decide)."""
         text = prompt if scan_text is None else scan_text
         t0 = time.perf_counter()
         if classification is not None:
@@ -190,6 +193,8 @@ class EcoRoute:
             out_source=out_source,
             warm=warm,
             history=history,
+            turn_seconds=turn_seconds,
+            stable_prefix=stable_prefix,
         )
         t_decide = time.perf_counter()
         graph = self.graph()

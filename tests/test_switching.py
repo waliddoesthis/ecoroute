@@ -7,6 +7,7 @@ called: the upstream is a fake transport.
 
 import copy
 import json
+import random
 from pathlib import Path
 
 import httpx
@@ -19,14 +20,15 @@ from ecoroute.confidentiality import Classification, Level
 from ecoroute.gateway import AnthropicBackend, EchoBackend, create_app
 from ecoroute.gateway.sessions import CacheState
 from ecoroute.predictors import ModelMeanPredictor
-from ecoroute.routing import Router
+from ecoroute.routing import Router, decision
 from ecoroute.routing.decision import (
     SWITCH_HISTORY_TURNS,
     SWITCH_HORIZON_TURNS,
     SWITCH_MARGIN,
+    SWITCH_MIN_RUN,
     SWITCH_OUT_TOKENS,
 )
-from ecoroute.routing.pricing import RequestTokens
+from ecoroute.routing.pricing import RequestTokens, request_cost
 from ecoroute.service import EcoRoute
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,12 +93,14 @@ def prompt(t):
     return f"step {t}: " + ("HARD redesign the scheduler" if t % 2 == 0 else "rename a variable")
 
 
-def session_body(n, ask=prompt):
+def session_body(n, ask=prompt, system_chars=80_000, tool_chars=8000, first=None):
     """Request n of a Claude Code style session: a 20,000-token system prompt (80,000
     characters) behind a breakpoint, then per turn a tool run (tool_use, an 8,000-character
     tool_result) and the human's next prompt, ask(t), with the breakpoint on the last
-    block. The first user message (part of the conversation's identity) never changes."""
-    messages = [{"role": "user", "content": [{"type": "text", "text": f"{SECRET} {prompt(1)}"}]}]
+    block. The first user message (part of the conversation's identity) never changes:
+    prompt(1), or `first`."""
+    head = prompt(1) if first is None else first
+    messages = [{"role": "user", "content": [{"type": "text", "text": f"{SECRET} {head}"}]}]
     for t in range(2, n + 1):
         messages += [
             {"role": "assistant", "content": [
@@ -104,14 +108,14 @@ def session_body(n, ask=prompt):
                 {"type": "tool_use", "id": f"t{t}", "name": "Read", "input": {"path": f"{t}.py"}},
             ]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": f"t{t}", "content": f"{t} " + "x" * 8000},
+                {"type": "tool_result", "tool_use_id": f"t{t}", "content": f"{t} " + "x" * tool_chars},
                 {"type": "text", "text": ask(t)},
             ]},
         ]  # fmt: skip
     messages[-1]["content"][-1]["cache_control"] = EPH
     return {
         "model": OPUS, "max_tokens": 32000,
-        "system": [{"type": "text", "text": "s" * 80_000, "cache_control": EPH}],
+        "system": [{"type": "text", "text": "s" * system_chars, "cache_control": EPH}],
         "messages": messages,
     }  # fmt: skip
 
@@ -156,9 +160,10 @@ def test_switch_50_turn_session_alternating_easy_hard_switches_at_most_once():
 
 
 def test_switch_never_flips_when_every_prompt_is_easy_after_a_hard_start():
-    # Hard first (Opus), then easy turns only. While the hard turn is in the recent
-    # history a return is likely and the conversation stays; once the last 10 turns all
-    # accepted Haiku 5.5, the saving beats the move and it moves once, never back.
+    # Hard first (Opus), then easy turns only. On the first easy turn the last turn needed
+    # Opus, so a return is likely and the saving unclear: it stays. One easy turn later the
+    # saving beats the move (a return within Opus's cache lifetime rewrites only what
+    # follows the system prompt), so it moves once, at turn 4, and never back.
     client, seen, clock, _up = real_client()
     served = []
     ask = lambda t: "HARD design the cache" if t == 2 else f"step {t}: rename a variable"
@@ -167,12 +172,15 @@ def test_switch_never_flips_when_every_prompt_is_easy_after_a_hard_start():
         r = client.post("/v1/messages", json=session_body(n, ask))
         served.append(r.headers["x-ecoroute-model"])
     switches = [i for i in range(1, len(served)) if served[i] != served[i - 1]]
-    assert served[0] == OPUS and len(switches) == 1
+    assert served[0] == OPUS and switches == [2]  # served[2] is turn 4
     moved = switches[0]
     assert set(served[moved:]) == {HAIKU55}
     assert all(d.switch.stayed for d in seen[1:moved])
-    assert seen[moved].switch.away == 0 and seen[moved].switch.seen == SWITCH_HISTORY_TURNS
-    assert seen[moved].switch.saving > SWITCH_MARGIN * seen[moved].switch.move
+    assert seen[1].switch.run == 0 < SWITCH_MIN_RUN
+    s = seen[moved].switch
+    assert s.run == 1 and s.away == 1 and s.seen == 2 and not s.stayed and s.forced is None
+    assert s.saving > SWITCH_MARGIN * s.move
+    assert s.gap_observed and s.gap_seconds == 30 and s.window == 8
 
 
 def _catalog(names):
@@ -229,18 +237,50 @@ def test_switch_product_example_stays_on_warm_opus_against_cold_haiku_5_5():
     assert s.saving == pytest.approx(s.turns * (a_warm - b_warm))  # ~$0.038
     assert s.move == pytest.approx(s.write + s.p_return * s.ret)  # ~$0.491
     assert s.saving < SWITCH_MARGIN * s.move
-    # Even when every recent turn accepted Haiku 5.5 it stays: about 7 turns of $0.019
-    # do not pay for a 58% chance of the $0.48 cold return.
+    reason = d.headers()["X-EcoRoute-Reason"]
+    assert reason.startswith(f"Stayed on {OPUS}, cache warm (estimated")
+    assert f"no earlier turn in a row accepted {HAIKU55}" in reason and "unclear" in reason
+    # No first-breakpoint size is given, so a return inside the cache lifetime is priced
+    # as cold as a later one; no timing is given, so SWITCH_TURN_SECONDS (60 s) is assumed.
+    assert s.ret_soon == pytest.approx(s.ret) and not s.gap_observed and s.window == 3
+    # 10 easy turns in a row: q = 1/12, a 58% chance of the $0.48 return within 10 turns,
+    # about 7 turns of $0.019 saved. Still not enough: it stays.
+    ten = [frozenset({OPUS, HAIKU55})] * 10
+    d10 = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000}, history=ten)
+    s10 = d10.switch
+    assert d10.model == OPUS and s10.stayed and s10.run == 10
+    assert s10.p_return == pytest.approx(1 - (11 / 12) ** SWITCH_HORIZON_TURNS)
+    assert s10.saving < SWITCH_MARGIN * s10.move
+    assert "is not above 1.5 x" in d10.headers()["X-EcoRoute-Reason"]
+    # A long all-easy history (50 turns in a row accepted Haiku 5.5): q = 1/52, so the
+    # return is unlikely (p 0.18) and about 9.2 turns of $0.019 are saved: it moves.
     full = [frozenset({OPUS, HAIKU55})] * SWITCH_HISTORY_TURNS
     d2 = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000}, history=full)
-    assert d2.model == OPUS and d2.switch.stayed
-    assert d2.switch.p_return == pytest.approx(1 - (11 / 12) ** SWITCH_HORIZON_TURNS)
-    assert d2.switch.saving == pytest.approx(d2.switch.turns * 0.019)
+    s2 = d2.switch
+    assert SWITCH_HISTORY_TURNS == 50 and s2.run == 50
+    q = 1 / 52
+    p_return = 1 - (1 - q) ** SWITCH_HORIZON_TURNS
+    p_soon = 1 - (1 - q) ** 3
+    assert s2.p_return == pytest.approx(p_return) and s2.p_soon == pytest.approx(p_soon)
+    assert s2.turns == pytest.approx(p_return / q)
+    assert s2.saving == pytest.approx(s2.turns * (a_warm - b_warm))  # ~$0.174
+    assert s2.move == pytest.approx((b_now - b_warm) + p_return * (a_cold - a_warm))  # ~$0.096
+    assert s2.saving > SWITCH_MARGIN * s2.move
+    assert d2.model == HAIKU55 and not s2.stayed and s2.forced is None
     reason = d2.headers()["X-EcoRoute-Reason"]
-    assert reason.startswith(f"Stayed on {OPUS}, cache warm (estimated")
-    assert f"rather than move to {HAIKU55}" in reason and "is not above 1.5 x" in reason
+    assert f"Moved from warm {OPUS}: estimated saving" in reason and "exceeds 1.5 x" in reason
+    assert f"the last 50 earlier turns in a row accepted {HAIKU55}" in reason
     assert f"Baseline: staying on {OPUS}." in reason and "Price basis (estimate)" in reason
     assert reason.isascii() and "\n" not in reason
+    # When the 100,000 tokens are all system prompt (the first breakpoint) and turns come
+    # every 30 s, a return within the 5-minute lifetime rewrites nothing: cheaper still.
+    d3 = router.decide(
+        "q", p_easy([OPUS, HAIKU55]), tokens=tokens, out_tokens=0, warm={OPUS: 100_000},
+        history=full, classification=_cls(), turn_seconds=30, stable_prefix=100_000,
+    )  # fmt: skip
+    s3 = d3.switch
+    assert d3.model == HAIKU55 and s3.ret_soon == 0 and s3.window == 8 and s3.gap_observed
+    assert s3.move == pytest.approx((b_now - b_warm) + (s3.p_return - s3.p_soon) * s3.ret)
 
 
 def test_switch_moves_when_the_saving_clearly_beats_the_move():
@@ -256,9 +296,12 @@ def test_switch_moves_when_the_saving_clearly_beats_the_move():
     reason = d.headers()["X-EcoRoute-Reason"]
     assert f"Moved from warm {OPUS}: estimated saving" in reason and "exceeds 1.5 x" in reason
     assert f"Baseline: staying on {OPUS}." in reason
-    # No history: a return is taken as likely, and fewer turns are counted.
+    # No history: a return is taken as likely, fewer turns are counted, and the saving is
+    # unclear, so it stays whatever the numbers say.
     d0 = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 10_000}, out=500)
     assert d0.switch.p_return > s.p_return and d0.switch.turns < s.turns
+    assert d0.model == OPUS and d0.switch.stayed and d0.switch.seen == 0
+    assert "no earlier turn in a row accepted" in d0.headers()["X-EcoRoute-Reason"]
 
 
 def test_switch_output_counted_at_most_the_default_not_the_max_tokens_ceiling():
@@ -355,3 +398,174 @@ def test_switch_history_holds_names_only_and_is_bounded():
     state.remember(b"c2", [OPUS])
     state.remember(b"c3", [OPUS])
     assert state.history(b"c1") == () and len(state._accepted) == 2
+
+
+# Switch counting for the session tests below. A discretionary switch is a move the rule
+# chose away from a warm model (d.switch set, not stayed, not forced). A discretionary
+# flip-back is a discretionary switch back to the model the previous discretionary switch
+# left, with no other move in between. Not counted: a move after the cache expired
+# (everything cold, d.switch is None: moving is free) and a move forced by the quality bar
+# or by clearance (required, whatever it costs). Those are not flips.
+def switch_counts(served, seen):
+    disc, flips, left = [], [], None
+    for i in range(1, len(served)):
+        if served[i] == served[i - 1]:
+            continue
+        s = seen[i].switch
+        if s is not None and not s.stayed and s.forced is None:
+            disc.append(i + 1)  # turn number
+            if served[i] == left:
+                flips.append(i + 1)
+            left = served[i - 1]
+        else:
+            left = None
+    return disc, flips
+
+
+def est_cost(seen):
+    """The session's estimated cost: each turn's served model priced on its own cache
+    state (Candidate.tokens), with 500 output tokens a turn (max_tokens is a ceiling)."""
+    by = {m["name"]: m for m in MODELS}
+    total = 0.0
+    for d in seen:
+        t = d.chosen.tokens
+        total += request_cost(
+            by[d.model], t.uncached_in, t.cache_read, t.cache_write, 500, cache_ttl=t.cache_ttl
+        ).usd
+    return total
+
+
+def run_session(turns, ask, gap=30, pause=None, **body):
+    client, seen, clock, up = real_client()
+    served = []
+    for n in range(1, turns + 1):
+        clock[0] += pause(n) if pause else gap
+        r = client.post("/v1/messages", json=session_body(n, ask, first=ask(1), **body))
+        assert r.status_code == 200
+        served.append(r.headers["x-ecoroute-model"])
+        reason = r.headers["x-ecoroute-reason"]
+        assert reason.isascii() and "\n" not in reason and "estimate" in reason
+        assert SECRET not in reason
+    assert served == up.models
+    return served, seen
+
+
+def test_switch_50_turn_session_counts_no_discretionary_switch():
+    # The original alternating session: the move at turn 2 is forced (quality bar).
+    served, seen = run_session(50, prompt, pause=lambda n: 400 if n == 26 else 60)
+    disc, flips = switch_counts(served, seen)
+    assert disc == [] and flips == []
+    assert seen[1].switch.forced == "quality"
+
+
+def test_switch_50_turn_session_with_ttl_pauses_before_easy_turns():
+    # 400 s (past the 5-minute TTL) before turns 11, 21, 31 and 41 (easy): every cache has
+    # expired, so the cheapest acceptable model is chosen freely (a free move, no rule),
+    # and the next hard turn moves back to Opus by the quality bar (required).
+    pauses = {11, 21, 31, 41}
+    served, seen = run_session(50, prompt, pause=lambda n: 400 if n in pauses else 60)
+    for n in pauses:
+        assert served[n - 1] == HAIKU55 and seen[n - 1].switch is None, n
+        assert served[n] == OPUS and seen[n].switch.forced == "quality", n
+    disc, flips = switch_counts(served, seen)
+    assert len(disc) <= 1 and flips == []
+    # The pace is the median gap, so a few long pauses do not change it.
+    assert all(d.switch.gap_seconds == 60 for d in seen[2:] if d.switch and d.switch.seen > 2)
+
+
+def test_switch_50k_system_one_hard_then_58_easy_moves_once():
+    # A 50,000-token system prompt, one hard turn (Opus), then 58 easy turns, 30 s apart.
+    # Turn 2 stays (the last turn needed Opus: a return is likely, the saving unclear).
+    # Turn 3 moves to Haiku 5.5: a return inside Opus's 5-minute cache lifetime would still
+    # read the system prompt and rewrite only the ~4,000 tokens after it. It never returns.
+    # Before this rule (q never below 1/12, return always cold) it stayed on Opus for all
+    # 59 turns: about $2.67 estimated against about $0.63 now (500 output tokens a turn).
+    ask = lambda t: "HARD design the cache" if t == 1 else f"step {t}: rename a variable"
+    served, seen = run_session(59, ask, system_chars=200_000)
+    assert served[:2] == [OPUS, OPUS] and set(served[2:]) == {HAIKU55}
+    disc, flips = switch_counts(served, seen)
+    assert disc == [3] and flips == []
+    assert seen[1].switch.stayed and seen[1].switch.run == 0
+    s = seen[2].switch
+    assert s.run == 1 and s.window == 8 and s.gap_observed
+    assert s.ret_soon < s.ret / 10 and s.saving > SWITCH_MARGIN * s.move
+    assert "within its 5m cache lifetime" in seen[2].steps[-1]
+    assert est_cost(seen) < 0.7
+
+
+def test_switch_100k_session_85_percent_easy_moves_when_it_pays_never_flips(monkeypatch):
+    # About 80,000 to 130,000 tokens (an 80,000-token system prompt, 500 tokens a turn),
+    # 100 turns 30 s apart, each easy with probability 0.85 (turn 1 hard). In every seed
+    # the rule moves to Haiku 5.5 at least once, each time because the estimated saving
+    # beats 1.5 x the move; a hard turn then moves back by the quality bar (required, not
+    # a flip). Before this rule it never left Opus. Over the seeds the session costs less
+    # (estimated) than staying on Opus throughout; a single seed can lose when a long easy
+    # run outlasts Opus's cache and the next hard turn pays the cold return.
+    sizes = {"system_chars": 320_000, "tool_chars": 2000}
+    total = 0.0
+    for seed in range(5):
+        rng = random.Random(seed)
+        hard = {t for t in range(1, 101) if t == 1 or rng.random() >= 0.85}
+        ask = lambda t, h=hard: f"step {t}: " + ("HARD fix it" if t in h else "rename it")
+        served, seen = run_session(100, ask, **sizes)
+        disc, flips = switch_counts(served, seen)
+        assert disc and flips == [], seed
+        for n in disc:
+            s = seen[n - 1].switch
+            assert s.run >= SWITCH_MIN_RUN and s.saving > SWITCH_MARGIN * s.move
+        assert seen[-1].chosen.tokens.total > 100_000
+        total += est_cost(seen)
+    monkeypatch.setattr(decision, "SWITCH_MIN_RUN", 10**9)  # the rule never moves by choice
+    served, seen = run_session(100, lambda t: "HARD fix it" if t == 1 else "rename it", **sizes)
+    assert set(served) == {OPUS}
+    assert total < 5 * est_cost(seen)
+
+
+def test_switch_window_follows_the_observed_pace_and_the_ttl():
+    router = Router(_catalog({OPUS, HAIKU55}))
+    full = [frozenset({OPUS, HAIKU55})] * 5
+    for ttl, gap, window in [
+        ("5m", 30, 8), ("5m", 45, 5), ("5m", 60, 3), ("5m", 150, 0), ("5m", 400, 0),
+        ("1h", 60, SWITCH_HORIZON_TURNS),
+    ]:  # fmt: skip
+        tokens = RequestTokens(0, cache_write=100_000, cache_ttl=ttl)
+        d = router.decide(
+            "q", p_easy([OPUS, HAIKU55]), tokens=tokens, out_tokens=0,
+            warm={OPUS: 100_000}, history=full, classification=_cls(), turn_seconds=gap,
+        )  # fmt: skip
+        # A return after j turns on B starts about (j + 1) gaps after Opus's last refresh,
+        # so it finds Opus warm only when (j + 1) * gap < TTL.
+        assert d.switch.window == window, (ttl, gap)
+        if ttl == "5m":
+            assert (window + 1) * gap < 300 or window == 0
+            assert (window + 2) * gap >= 300
+
+
+def test_switch_pace_is_the_median_gap():
+    clock = [0.0]
+    state = CacheState(clock=lambda: clock[0])
+    assert state.pace(b"c") is None
+    for t in (0, 30, 60, 500, 530):
+        state.remember(b"c", [OPUS], at=t)
+    # gaps 30, 30, 440, 30 and, to now (560), 30: median 30.
+    assert state.pace(b"c", now=560) == 30
+
+
+def test_switch_history_skips_client_pinned_turns_and_retries():
+    client, _seen, clock, _up = real_client()
+    state = client.app.state.prompt_cache
+    ask = lambda t: f"step {t}: rename a variable"
+    client.post("/v1/messages", json=session_body(2, ask))
+    (conv,) = state._accepted
+    assert len(state.history(conv)) == 1
+    clock[0] += 5
+    client.post("/v1/messages", json=session_body(2, ask))  # the same request again
+    assert len(state.history(conv)) == 1
+    clock[0] += 5
+    pinned = {**session_body(3, ask), "model": HAIKU55}  # the cheapest: the client keeps it
+    r = client.post("/v1/messages", json=pinned)
+    assert r.headers["x-ecoroute-model"] == HAIKU55
+    assert len(state.history(conv)) == 1
+    clock[0] += 5
+    client.post("/v1/messages", json=session_body(4, ask))
+    assert len(state.history(conv)) == 2

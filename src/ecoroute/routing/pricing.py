@@ -29,6 +29,9 @@ from dataclasses import dataclass
 from typing import Any
 
 CACHE_TTLS = ("5m", "1h")
+# Lifetime of a cache entry, by TTL, from the start of the request that wrote or last read
+# it (https://platform.claude.com/docs/en/build-with-claude/prompt-caching, read 2026-12-29).
+CACHE_TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
 _WRITE_FIELD = {
     "5m": "price_cache_write_5m_per_mtok",
     "1h": "price_cache_write_1h_per_mtok",

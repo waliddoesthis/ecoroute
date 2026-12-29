@@ -508,6 +508,18 @@ def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> P
     return Prefixes(tuple(points), tuple(marks), tuple(positions))
 
 
+def stable_prefix(prefixes: Prefixes) -> int:
+    """Estimated tokens through the request's first cache breakpoint (in Claude Code the
+    tools and system prompt), which a model that served the conversation still reads within
+    its cache lifetime however many turns came since: that breakpoint does not move, so its
+    lookback always finds it. 0, so a return is priced cold (the dearer case), when there
+    is only one breakpoint (it may be the one that moves to the last message each turn) or
+    when breakpoints mix TTLs (a 5m hit can then not count, see sessions._match)."""
+    if len(prefixes.marks) < 2 or len({ttl for _, ttl in prefixes.marks}) > 1:
+        return 0
+    return prefixes.points[prefixes.marks[0][0]][1]
+
+
 def conversation_key(
     body: Mapping[str, Any], incoming: Mapping[str, str], state: CacheState
 ) -> bytes:
@@ -889,10 +901,12 @@ def register_messages(
         conv = conversation_key(body, incoming, caches)
         warm = caches.warm(conv, prefixes, by_model)
         history = caches.history(conv)
+        pace = caches.pace(conv, started)
+        stable = stable_prefix(prefixes)
         out_tokens, out_source = output_tokens(body)
         key = (
             hashlib.sha256(prompt.encode()).digest(), conf.level, tuple(names), policy,
-            tokens, out_tokens, out_source, tuple(sorted(warm.items())), history,
+            tokens, out_tokens, out_source, tuple(sorted(warm.items())), history, pace, stable,
         )  # fmt: skip
         d = decisions.get(key)
         if d is None:
@@ -901,7 +915,7 @@ def register_messages(
                     prompt, context=context, policy=policy,
                     out_tokens=out_tokens, out_source=out_source, tokens=tokens,
                     classification=conf, models=names, models_reason=why, warm=warm,
-                    history=history,
+                    history=history, turn_seconds=pace, stable_prefix=stable,
                 )  # fmt: skip
             except NoAllowedModel as e:
                 raise HTTPException(403, f"no model reachable here is cleared for this: {e}") from e
@@ -912,7 +926,12 @@ def register_messages(
                 decisions.popitem(last=False)
         else:
             decisions.move_to_end(key)
-        caches.remember(conv, d.acceptable)
+        if len(names) > 1:
+            # A turn the client pinned to one model says nothing about which models the
+            # conversation accepts; a retry of the same request (same hash of every block)
+            # is not counted twice. Either would skew the switching rule's return chance.
+            last = prefixes.points[-1][0] if prefixes.points else None
+            caches.remember(conv, d.acceptable, turn=last, at=started)
         allowed = {c.name for c in d.candidates if c.allowed}
         asked = asked if asked is not None and asked["name"] in allowed else None
 
