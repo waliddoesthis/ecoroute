@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from ecoroute.m2 import blinding, grading, human_check
-from ecoroute.m2.billing import openrouter_worst_case
+from ecoroute.m2.billing import SpendGuard, SpendStop, openrouter_worst_case
 from ecoroute.m2.blinding import AnswerRef, make_blind_set, read_mapping, unblind, write_mapping
 from ecoroute.m2.grading import (
     JUDGE_MAX_TOKENS,
@@ -78,6 +78,10 @@ def settings(cfg):
     return JudgeSettings.from_config(cfg)
 
 
+def _reserve_ok(blind_id: str, attempt: int) -> None:
+    """A reserve callback for tests that do not exercise the spending guard."""
+
+
 def _answers(n_items: int = 12) -> list[AnswerRef]:
     out = []
     for i in range(n_items):
@@ -118,6 +122,32 @@ def test_every_mask_pattern_is_used_and_ordinary_words_survive():
     )
     assert "haiku" in mask_names(plain) and "sonnet" in mask_names(plain)
     assert mask_names(mask_names("As Claude, I")) == mask_names("As Claude, I")  # idempotent
+
+
+# Names joined to other letters, digits or `_` (reviewer round 1: `\b` let these through).
+@pytest.mark.parametrize("text", [
+    "I am ClaudeAI", "claude_code", "anthropic_client", "OPENAI_API_KEY", "ChatGPTBot",
+    "GeminiAI", "useClaudeApi", "claude-sonnet-5-6", "gpt-4o", "gemini-4-carbon",
+    "import openai_client as c", "OpenAIClient()", "my_gpt4_wrapper", "x=ANTHROPIC_KEY",
+    "GoogleBot", "claudeai", "chatgptbot", "2claude", "GPT4oMini", "callGeminiApi()",
+    "I am Haiku 5.5", "Sonnet 4.5 here", "Claude Opus", "I am Opus", "I'm Sonnet.",
+    "Haiku-5-5 speaking", "this is Opus 5.6", "opus_5_6", "Sonnet here, ready to help.",
+])  # fmt: skip
+def test_names_inside_identifiers_and_family_self_names_are_masked(text):
+    masked = mask_names(text).lower()
+    for name in ("claude", "gpt", "gemini", "anthropic", "openai", "google", "sonnet", "opus",
+                 "haiku"):  # fmt: skip
+        assert name not in masked, (text, masked)
+    assert "[assistant]" in masked or "[company]" in masked
+
+
+@pytest.mark.parametrize("text", [
+    "Write a haiku about spring.", "It was his magnum opus.", "A sonnet has 14 lines.",
+    "Write a haiku 5-7-5 about rain.", "Opus Dei", "Shakespeare's sonnets", "Egypt", "googled",
+    "Emma", "taxation", "metadata", "a haiku, then a sonnet, about an opus",
+])  # fmt: skip
+def test_ordinary_words_are_not_masked(text):
+    assert mask_names(text) == text, text
 
 
 # ---------------------------------------------------------------- judge payload and body
@@ -197,18 +227,55 @@ def test_parse_score(reply, want):
 def test_parse_failure_gets_one_retry_then_ungraded(settings):
     item = BlindItem("j00002", "Q", "A")
     replies = iter(["not json", '{"score": 9, "reason": "good"}'])
-    o = grade(settings, item, lambda body: next(replies))
+    o = grade(settings, item, lambda body: next(replies), _reserve_ok)
     assert (o.status, o.raw_score, o.q, o.attempts, o.parse_failures) == ("graded", 9, 8 / 9, 2, 1)
 
     calls = []
-    o = grade(settings, item, lambda body: calls.append(1) or "still not json")
+    o = grade(settings, item, lambda body: calls.append(1) or "still not json", _reserve_ok)
     assert len(calls) == 2  # 1 try + 1 retry, no more
     assert (o.status, o.raw_score, o.q, o.attempts) == ("ungraded", None, None, 2)
 
     outcomes = grade_all(settings, [item, BlindItem("j00003", "Q", "A")],
-                         lambda body: "{}")  # fmt: skip
+                         lambda body: "{}", _reserve_ok)  # fmt: skip
     assert count_outcomes(outcomes) == {"graded": 0, "ungraded": 2, "attempts": 4,
                                         "parse_failures": 4}  # fmt: skip
+
+
+def test_every_parse_retry_reserves_its_own_worst_case(settings):
+    """Each attempt, retries included, reserves before it is sent, under its own call id."""
+    guard = SpendGuard(5.0)
+    worst = judge_worst_case({"price_in_per_mtok": 4.0, "price_out_per_mtok": 20.0}, 500)
+    events = []
+
+    def reserve(blind_id, attempt):
+        events.append(("reserve", attempt))
+        guard.reserve(f"judge:{blind_id}:{attempt}", worst, provider="openrouter", role="judge")
+
+    def send(body):
+        events.append(("send", None))
+        return "not json"
+
+    o = grade(settings, BlindItem("j00004", "Q", "A"), send, reserve)
+    assert o.attempts == 2
+    assert events == [("reserve", 1), ("send", None), ("reserve", 2), ("send", None)]
+    for attempt in (1, 2):  # both attempts hold their own reservation in the guard
+        with pytest.raises(ValueError, match="already reserved"):
+            guard.reserve(f"judge:j00004:{attempt}", worst, provider="openrouter", role="judge")
+
+    # A reserve that refuses (cap reached) stops the attempt before anything is sent.
+    sent = []
+
+    def refuse(blind_id, attempt):
+        if attempt == 2:
+            raise SpendStop("cap reached", {})
+
+    with pytest.raises(SpendStop):
+        grade(settings, BlindItem("j00005", "Q", "A"),
+              lambda body: sent.append(1) or "nope", refuse)  # fmt: skip
+    assert sent == [1]  # the retry was never sent
+
+    with pytest.raises(TypeError):
+        grade(settings, BlindItem("j00006", "Q", "A"), send, None)
 
 
 # ---------------------------------------------------------------- blinding and the mapping
@@ -251,7 +318,8 @@ def test_gemini_answers_are_refused():
 def test_unblind_after_grading(tmp_path, settings):
     items, mapping = make_blind_set(_answers(3), SEED)
     path = write_mapping(tmp_path / blinding.MAPPING_FILE, mapping)
-    outcomes = grade_all(settings, items, lambda body: '{"score": 6, "reason": "r"}')
+    outcomes = grade_all(settings, items, lambda body: '{"score": 6, "reason": "r"}',
+                         _reserve_ok)
     rows = unblind(outcomes, read_mapping(path))
     assert len(rows) == 12 and all(r["raw_score"] == 6 for r in rows)
     want = {(a.item_id, a.system) for a in _answers(3)}
@@ -302,7 +370,7 @@ def test_judge_code_never_opens_the_mapping_file(tmp_path, settings, monkeypatch
     monkeypatch.setattr(builtins, "open", spy)
     monkeypatch.setattr(io, "open", spy_io)
     loaded = read_blind_items(items_path)
-    outcomes = grade_all(settings, loaded, lambda body: '{"score": 5}')
+    outcomes = grade_all(settings, loaded, lambda body: '{"score": 5}', _reserve_ok)
     write_outcomes(tmp_path / "outcomes.jsonl", outcomes)
     monkeypatch.undo()
     assert opened and not any(blinding.MAPPING_FILE in f for f in opened)
@@ -379,7 +447,7 @@ def test_agreement_on_a_fixture():
 def test_export_then_import_end_to_end(tmp_path, settings):
     items = _blind()
     scores = {it.blind_id: 1 + (k % 10) for k, it in enumerate(items)}
-    outcomes = grade_all(settings, items, lambda body: None)  # placeholder, replaced below
+    outcomes = grade_all(settings, items, lambda body: None, _reserve_ok)  # replaced below
     outcomes = [JudgeOutcome(o.blind_id, "graded", scores[o.blind_id],
                              (scores[o.blind_id] - 1) / 9, 1, 0) for o in outcomes]  # fmt: skip
     outcomes[0] = JudgeOutcome(outcomes[0].blind_id, "ungraded", None, None, 2, 2)
@@ -412,7 +480,7 @@ def test_script_export_and_import(tmp_path, settings, capsys):
     out = tmp_path / "human"
     assert mod.main(["export", "--items", str(tmp_path / "items.jsonl"), "--out", str(out)]) == 0
     assert (out / HTML_FILE).exists() and (out / CSV_FILE).exists()
-    outcomes = grade_all(settings, items, lambda body: '{"score": 7}')
+    outcomes = grade_all(settings, items, lambda body: '{"score": 7}', _reserve_ok)
     write_outcomes(tmp_path / "outcomes.jsonl", outcomes)
     key = json.loads((out / KEY_FILE).read_text(encoding="utf-8"))["key"]
     rows = ["human_id,grade"] + [f"{h},{6 + i % 3}" for i, h in enumerate(key)]

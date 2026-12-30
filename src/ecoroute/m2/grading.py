@@ -5,7 +5,9 @@ the user message and one answer (pointwise). It never sees a system or model nam
 reads the mapping file that links blind ids to systems: that file belongs to
 ecoroute.m2.blinding, which this module does not import (tests/test_m2_grading.py checks this
 structurally). No network here: the HTTP client is ecoroute.m2.clients (task 9), which sends the
-body built by judge_request_body() and passes the reply text to grade().
+body built by judge_request_body() and passes the reply text to grade(). grade() takes a
+`reserve` callback and calls it before every attempt, each parse retry included, so every judge
+attempt has its own reserved worst case in the spending guard (judge_worst_case).
 
 Self-names and vendor names in answers are masked before the judge sees them (mask_names), so
 an answer saying "As Claude, ..." or "I'm ChatGPT" cannot tell the judge who wrote it.
@@ -39,9 +41,9 @@ from ecoroute.m2.schema import PREREGISTERED, PREREGISTERED_SHA256, ConfigError
 # - "On Chat Completions (/api/v1/chat/completions), the same budget is `max_tokens`": the
 #   request's max_tokens "applies to reasoning and visible output combined" on most providers,
 #   and reasoning tokens "are considered output tokens and charged accordingly";
-# - for Gemini 3 models `reasoning.effort` maps to Google's thinkingLevel, and an explicit
-#   `reasoning.max_tokens` is mapped to a thinkingLevel too ("you will not get precise token
-#   control").
+# - for the Gemini 4 judge, OpenRouter's Gemini 4 migration guide,
+#   https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/gemini-4
+#   (read 2026-12-30), says max_tokens is a total budget that includes reasoning.
 # So the body sends the pre-registered `reasoning: {"effort": "low"}` and the top-level
 # `max_tokens: 2000`, which caps reasoning + visible output together. The billing worst case is
 # more conservative still: it adds JUDGE_REASONING_MAX_TOKENS reasoning tokens ON TOP of
@@ -52,6 +54,10 @@ JUDGE_REASONING_MAX_TOKENS: int = 2000
 REASONING_SOURCE = (
     "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens (read 2026-12-30)"
 )
+GEMINI4_SOURCE = (
+    "https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/gemini-4"
+    " (read 2026-12-30)"
+)
 JSON_MODE_SOURCE = (
     "https://openrouter.ai/docs/api_reference/parameters#response-format (read 2026-12-30)"
 )
@@ -59,32 +65,58 @@ JSON_MODE_SOURCE = (
 MASK_MODEL = "[assistant]"
 MASK_VENDOR = "[company]"
 
-# Self-names and vendor names masked in answers (case-insensitive, whole words). Model names
-# first, so "Google Gemini" becomes "[company] [assistant]" rather than half-masked.
-# "Haiku", "Sonnet" and "Opus" alone are ordinary words (a user may ask for a haiku); they are
-# masked only after "Claude" or as a model id (claude-haiku-5-5).
+# Self-names and vendor names masked in answers (case-insensitive). Names are masked inside
+# identifiers too ("claude_code", "OPENAI_API_KEY", "useClaudeApi", "ChatGPTBot", "GeminiAI"), so
+# the boundaries are not `\b` (which treats `_` and digits as word characters):
+# - before a name (_L): no letter, or a lower-case letter followed by the name's capital
+#   (camelCase);
+# - after a name (_R): no lower-case letter (so `_`, digits, "-", a capital as in "ClaudeAI" or
+#   "ChatGPTBot", and the end all separate), or an "ai"/"bot" suffix in any case.
+# The case-sensitive parts use scoped `(?-i:...)` groups inside the case-insensitive pattern.
+# Model names first, so "Google Gemini" becomes "[company] [assistant]" rather than half-masked.
+# "Haiku", "Sonnet" and "Opus" alone are ordinary words ("a haiku about spring", "magnum opus");
+# they are masked after "Claude", in a model id (claude-haiku-5-5), before a version number
+# ("Haiku 5.5", "Sonnet 4.5"; not a 5-7-5 syllable count) or as a self-name ("I am Opus",
+# "Sonnet here").
+_L = r"(?:(?<![A-Za-z])|(?-i:(?<=[a-z])(?=[A-Z])))"
+_R = r"(?:(?-i:(?![a-z]))|(?=(?:ai|bot)(?-i:(?![a-z]))))"
+_SEP = r"[\s_-]*"
+_FAMILY = r"(?:haiku|sonnet|opus)"
+_VERSION = r"\d+(?:[.-]\d+)?(?![.-]?\d)"
 MASK_PATTERNS: tuple[tuple[str, str], ...] = (
     # model ids and Claude family names: claude-haiku-5-5, Claude 3.5 Sonnet, Claude Opus 4
-    (r"\bclaude(?:[\s-]*(?:\d+(?:[.-]\d+)*|haiku|sonnet|opus|instant))*\b", MASK_MODEL),
-    (r"\bchat\s?gpt\b(?:[\s-]*\d+(?:\.\d+)*[a-z]?)?", MASK_MODEL),
-    (r"\bgpt[\s-]*\d+(?:\.\d+)*(?:[\s-]*(?:turbo|mini|nano|pro|o))*\b", MASK_MODEL),
-    (r"\bgpt\b", MASK_MODEL),
+    (_L + r"claude(?:" + _SEP + r"(?:\d+(?:[.-]\d+)*|haiku|sonnet|opus|instant))*" + _R,
+     MASK_MODEL),
+    # family name with a version: "I am Haiku 5.5", "Sonnet 4.5 here", "opus-5-6"
+    (_L + _FAMILY + _SEP + _VERSION + _R, MASK_MODEL),
+    # family name used as a self-name: "I am Haiku", "I'm Sonnet", "this is Opus"
+    (r"(?P<pre>(?<![A-Za-z])(?:i\s+am|i['’]m|this\s+is|call\s+me|my\s+name\s+is|named)\s+)"
+     + _FAMILY + _R, r"\g<pre>" + MASK_MODEL),
+    # "Sonnet here", "Opus speaking"
+    (_L + _FAMILY + r"(?=\s+(?:here|speaking)(?![A-Za-z]))", MASK_MODEL),
+    (_L + r"chat" + _SEP + r"gpt(?:" + _SEP + r"\d+(?:\.\d+)*[a-z]?)?" + _R, MASK_MODEL),
+    (_L + r"gpt" + _SEP + r"\d+(?:\.\d+)*(?:" + _SEP + r"(?:turbo|mini|nano|pro|o))*" + _R,
+     MASK_MODEL),
+    (_L + r"gpt" + _SEP + r"\d+(?:\.\d+)*[a-z]?" + _R, MASK_MODEL),  # gpt-4o
+    (_L + r"gpt" + _R, MASK_MODEL),
     (
-        r"\b(?:gemini|bard|gemma)(?:[\s-]*(?:\d+(?:\.\d+)*|pro|flash|ultra|nano|carbon))*\b",
+        _L + r"(?:gemini|bard|gemma)(?:" + _SEP
+        + r"(?:\d+(?:\.\d+)*|pro|flash|ultra|nano|carbon))*" + _R,
         MASK_MODEL,
     ),
     (
-        r"\b(?:llama|mistral|mixtral|grok|copilot|deepseek|qwen)\b(?:[\s-]*\d+(?:\.\d+)*)?",
+        _L + r"(?:llama|mistral|mixtral|grok|copilot|deepseek|qwen)(?:" + _SEP
+        + r"\d+(?:\.\d+)*)?" + _R,
         MASK_MODEL,
     ),
-    (r"\banthropic(?:'s|’s)?\b", MASK_VENDOR),
-    (r"\bopen\s?ai(?:'s|’s)?\b", MASK_VENDOR),
-    (r"\bgoogle(?:\s+deepmind|\s+ai|\s+brain)?(?:'s|’s)?\b", MASK_VENDOR),
-    (r"\bdeepmind\b", MASK_VENDOR),
-    (r"\bmeta\s+ai\b", MASK_VENDOR),
-    (r"\bmicrosoft\b", MASK_VENDOR),
-    (r"\bxai\b", MASK_VENDOR),
-    (r"\bopenrouter\b", MASK_VENDOR),
+    (_L + r"anthropic(?:'s|’s)?" + _R, MASK_VENDOR),
+    (_L + r"open" + _SEP + r"ai(?:'s|’s)?" + _R, MASK_VENDOR),
+    (_L + r"google(?:\s+deepmind|\s+ai|\s+brain)?(?:'s|’s)?" + _R, MASK_VENDOR),
+    (_L + r"deepmind" + _R, MASK_VENDOR),
+    (_L + r"meta\s+ai" + _R, MASK_VENDOR),
+    (_L + r"microsoft" + _R, MASK_VENDOR),
+    (_L + r"xai" + _R, MASK_VENDOR),
+    (_L + r"openrouter" + _R, MASK_VENDOR),
 )
 _MASKS = tuple((re.compile(p, re.IGNORECASE), r) for p, r in MASK_PATTERNS)
 
@@ -249,15 +281,27 @@ class JudgeOutcome:
 
 
 def grade(
-    settings: JudgeSettings, item: BlindItem, send: Callable[[dict], str | None]
+    settings: JudgeSettings,
+    item: BlindItem,
+    send: Callable[[dict], str | None],
+    reserve: Callable[[str, int], Any],
 ) -> JudgeOutcome:
     """Grade one item. `send(body)` returns the judge's reply text (the client is task 9). A
     reply that does not parse gets `parse_retries` more attempts (1), then the item is ungraded
-    (q = 0 in the pass rule, counted). The reply text is not kept."""
+    (q = 0 in the pass rule, counted). The reply text is not kept.
+
+    Every attempt, including each parse retry, is a new paid call with its own reserved worst
+    case: `reserve(blind_id, attempt)` (attempt 1, 2, ...) is called before every `send`, and must
+    reserve judge_worst_case(...) in the SpendGuard under a call id unique to that attempt (for
+    example f"judge:{blind_id}:{attempt}"). If it raises (SpendStop), no request is sent and the
+    error propagates. A reservation is never reused for a retry."""
+    if not callable(reserve):
+        raise TypeError("reserve must be a callback that reserves each attempt's worst case")
     body = judge_request_body(settings, item)
     attempts = failures = 0
     for _ in range(1 + settings.parse_retries):
         attempts += 1
+        reserve(item.blind_id, attempts)
         score = parse_score(send(body), settings.scale)
         if score is not None:
             return JudgeOutcome(item.blind_id, "graded", score,
@@ -267,10 +311,14 @@ def grade(
 
 
 def grade_all(
-    settings: JudgeSettings, items: Iterable[BlindItem], send: Callable[[dict], str | None]
+    settings: JudgeSettings,
+    items: Iterable[BlindItem],
+    send: Callable[[dict], str | None],
+    reserve: Callable[[str, int], Any],
 ) -> list[JudgeOutcome]:
-    """Grade items in the given (blind, shuffled) order."""
-    return [grade(settings, it, send) for it in items]
+    """Grade items in the given (blind, shuffled) order. `reserve` is called before every
+    attempt, each parse retry included (see grade)."""
+    return [grade(settings, it, send, reserve) for it in items]
 
 
 def count_outcomes(outcomes: Iterable[JudgeOutcome]) -> dict:
