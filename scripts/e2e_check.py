@@ -96,8 +96,8 @@ def main() -> None:
     if not args.no_pii_model:
         cases.append(
             ("name and home address found by the PII model",
-             "Write a letter to Sarah Johnson, 42 Elm Street, Springfield, about her overdue "
-             "invoice.", {}, Level.CONFIDENTIAL)
+             ("Write a letter to Sarah Johnson, 42 Elm Street, Springfield, about her overdue "
+              "invoice."), {}, Level.CONFIDENTIAL)
         )  # fmt: skip
     for name, messages, headers, want in cases:
         r = chat(messages, headers=headers)

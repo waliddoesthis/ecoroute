@@ -48,7 +48,7 @@ def main() -> None:
     parser.add_argument("--pii-device", type=int, default=None, help="GPU index for the PII model")
     parser.add_argument("--pii-fp16", action="store_true", help="half-precision PII model (GPU)")
     parser.add_argument("--host", default=os.environ.get("ECOROUTE_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     parser.add_argument(
         "--dry-run", action="store_true", help="call no provider; answers name the chosen model"
     )

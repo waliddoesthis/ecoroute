@@ -21,7 +21,6 @@ from ecoroute.data.prices import fill_missing_costs
 from ecoroute.eval.metrics import evaluate_at_tau, held_out_saving, quality_report
 from ecoroute.features.embed import DEFAULT_ENCODER, cached_embeddings
 from ecoroute.graph import SkillGraph, skill_name
-from ecoroute.routing import PROFILE_TOLERANCE
 from ecoroute.predictors import (
     CalibratedPredictor,
     EnsemblePredictor,
@@ -32,6 +31,7 @@ from ecoroute.predictors import (
     cost_matrix,
     outcome_matrix,
 )
+from ecoroute.routing import PROFILE_TOLERANCE
 from ecoroute.service import EcoRoute
 
 
