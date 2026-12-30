@@ -711,9 +711,10 @@ def unknown_model(requested: str, models: list[Mapping[str, Any]]) -> bool:
     return requested not in AUTO_MODELS and match_requested(requested, models) is None
 
 
-def passthrough_model(requested: str, models: list[Mapping[str, Any]]) -> dict[str, Any]:
+def passthrough_model(requested: str, models: list[Mapping[str, Any]]) -> dict[str, Any] | None:
     """A stand-in entry that sends `requested` unchanged, to the Messages provider whose
-    model IDs share the longest start with it (the first provider on a tie)."""
+    model IDs share the longest start with it (the first provider on a tie), among the
+    entries cleared for at least UNKNOWN_MODEL_CLEARANCE; None when no entry is."""
 
     def shared(m: Mapping[str, Any]) -> int:
         key = str(m.get("api_id") or m["name"])
@@ -722,19 +723,34 @@ def passthrough_model(requested: str, models: list[Mapping[str, Any]]) -> dict[s
             n += 1
         return n
 
-    best = max(models, key=shared)
+    cleared = [
+        m for m in models
+        if Level.parse(m.get("clearance", "public")) >= UNKNOWN_MODEL_CLEARANCE
+    ]  # fmt: skip
+    if not cleared:
+        return None
+    best = max(cleared, key=shared)
     return {"name": requested, "api_id": requested, "provider": best["provider"]}
 
 
-def refuse_unknown_model(requested: str, level: Level) -> JSONResponse:
+def refuse_unknown_model(requested: str, level: Level, no_provider: bool = False) -> JSONResponse:
     """403 in the Messages API's error format. Names the model and the level, never the
-    prompt: nothing is sent upstream."""
+    prompt: nothing is sent upstream. no_provider: the content level is allowed, but no
+    provider here is cleared for UNKNOWN_MODEL_CLEARANCE."""
     name = requested[:200]
-    message = (
-        f"EcoRoute does not know the model {name!r}: an unknown model is passed through "
-        f"only for content up to {UNKNOWN_MODEL_CLEARANCE}, and this request holds "
-        f"{level} content. Ask for a model in the catalog so the clearance check can apply."
-    )
+    if no_provider:
+        message = (
+            f"EcoRoute does not know the model {name!r}, and no provider here is cleared "
+            f"for {UNKNOWN_MODEL_CLEARANCE} content, so it is not passed through. Ask for "
+            f"a model in the catalog so the clearance check can apply."
+        )
+    else:
+        message = (
+            f"EcoRoute does not know the model {name!r}: an unknown model is passed through "
+            f"only for content up to {UNKNOWN_MODEL_CLEARANCE}, and this request holds "
+            f"{level} content. Ask for a model in the catalog so the clearance check can "
+            f"apply."
+        )
     log.warning("refused unknown model %r for %s content", name, level)
     return JSONResponse(
         {"type": "error", "error": {"type": "permission_error", "message": message}},
@@ -957,8 +973,9 @@ def register_messages(
 
     def unknown_target(body: Mapping[str, Any], request: Request):
         """For a model the catalog does not know (D1): (stand-in entry, level) when the
-        content may be passed through unchanged, else (None, level). Not routed, not
-        redacted, no cost estimate."""
+        content may be passed through unchanged, else (None, level): content above
+        UNKNOWN_MODEL_CLEARANCE, or no provider cleared for it. Not routed, not redacted,
+        no cost estimate."""
         requested = str(body.get("model") or "")
         conf = scans.classify(scan_blocks(body, include_system), context_of(request))
         if conf.level > UNKNOWN_MODEL_CLEARANCE:
@@ -969,9 +986,11 @@ def register_messages(
         requested = str(body.get("model") or "")
         model, level = await run_in_threadpool(unknown_target, body, request)
         if model is None:
-            return refuse_unknown_model(requested, level)
+            return refuse_unknown_model(
+                requested, level, no_provider=level <= UNKNOWN_MODEL_CLEARANCE
+            )
         r = await backend.send(model, body, incoming, path=path)
-        shown = re.sub(r"[^ -~]", "?", requested)[:200]  # a header-safe model ID
+        shown = re.sub(r"[^ -~]", "?", requested)[:200].strip()  # a header-safe model ID
         headers = {
             "X-EcoRoute-Model": shown,
             "X-EcoRoute-Level": str(level),

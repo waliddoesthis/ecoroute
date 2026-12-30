@@ -1553,3 +1553,59 @@ def test_auto_model_is_still_routed():
     up = Upstream()
     r = send(real_client(up), "hi", model="ecoroute/auto")
     assert r.status_code == 200 and up.calls[0][1]["model"] == "claude-haiku-5-5"
+
+
+def test_passthrough_model_never_picks_an_entry_below_the_unknown_model_clearance():
+    from ecoroute.gateway.anthropic import passthrough_model
+
+    pool = [
+        {"name": "fable-public", "api_id": "claude-fable-5-1", "provider": "open",
+         "clearance": "public"},
+        {"name": "other", "api_id": "x-1", "provider": "anthropic", "clearance": "internal"},
+    ]  # fmt: skip
+    # The public entry shares the longest start with the ID, but is not cleared.
+    assert passthrough_model(FABLE, pool)["provider"] == "anthropic"
+    assert passthrough_model(FABLE, pool)["api_id"] == FABLE
+    assert passthrough_model(FABLE, pool[:1]) is None
+    assert passthrough_model(FABLE, [{**pool[0], "clearance": "restricted"}])["provider"] == "open"
+
+
+def test_passthrough_refused_when_no_provider_is_cleared_for_unknown_models(caplog):
+    catalog = [{**m, "clearance": "public"} for m in _real_messages_catalog()]
+    anchors = sorted({m["anchor"]["model"] for m in catalog})
+    base = ModelMeanPredictor().fit(np.zeros((2, 3)), np.full((2, len(anchors)), 0.99), anchors)
+    eco = EcoRoute(base, "fake", catalog)
+    eco.embed = lambda texts: np.zeros((len(texts), 3), np.float32)
+    up = Upstream()
+    backend = AnthropicBackend(
+        REAL_PROVIDERS, env={"ANTHROPIC_KEY": "k"}, transport=httpx.MockTransport(up)
+    )
+    client = TestClient(
+        create_app(eco, EchoBackend(), messages_backend=backend, providers=REAL_PROVIDERS)
+    )
+    with caplog.at_level("DEBUG"):
+        r = send(client, "write a fable about a fox", model=FABLE)
+    assert r.status_code == 403 and up.calls == [] and FABLE in r.text
+    assert "no provider here is cleared" in r.text
+    assert "fable about a fox" not in r.text and "fable about a fox" not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_passthrough_padded_model_id_gets_a_stripped_header(path):
+    up = Upstream()
+    padded = f"  {FABLE} "
+    body = {"model": padded, "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}
+    r = real_client(up).post(path, json=body)
+    assert r.status_code == 200
+    assert r.headers["x-ecoroute-model"] == FABLE
+    assert up.calls[0][1]["model"] == padded  # sent unchanged
+
+
+def test_unknown_model_count_tokens_sonnet_4_6_goes_upstream_unchanged():
+    up = Upstream()
+    body = {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]}
+    r = real_client(up).post("/v1/messages/count_tokens", json=body)
+    assert r.status_code == 200 and r.json() == {"input_tokens": 7}
+    assert [c[1]["model"] for c in up.calls] == ["claude-sonnet-4-6"]
+    assert up.calls[0][0] == "/v1/messages/count_tokens"
+    assert r.headers["x-ecoroute-model"] == "claude-sonnet-4-6"
