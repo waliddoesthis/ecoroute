@@ -60,7 +60,12 @@ from ecoroute.gateway.redaction import (
 from ecoroute.gateway.sessions import CacheState, Prefixes
 from ecoroute.routing import NoAllowedModel
 from ecoroute.routing.decision import output_tokens
-from ecoroute.routing.pricing import RequestTokens
+from ecoroute.routing.pricing import (
+    TOKENIZER_BASIS,
+    RequestTokens,
+    scale_tokens,
+    tokens_per_estimate,
+)
 
 log = logging.getLogger("ecoroute.gateway")
 
@@ -389,7 +394,10 @@ def request_tokens(body: Mapping[str, Any], leaves=None) -> RequestTokens:
         new = 1
     return RequestTokens(
         uncached_in=new, cache_write=cached, cache_ttl=ttl,
-        method="characters / 4 over the whole request (system, tools, every message)",
+        method=(
+            "characters / 4 over the whole request (system, tools, every message; "
+            f"{TOKENIZER_BASIS} basis)"
+        ),
     )  # fmt: skip
 
 
@@ -512,8 +520,10 @@ def stripped_leaves(body: Mapping[str, Any], leaves) -> list | None:
 
 def cache_prefixes(body: Mapping[str, Any], state: CacheState, leaves=None) -> Prefixes:
     """The request's prefixes as keyed hashes (sessions.Prefixes): one running hash per
-    block, with the estimated tokens through it, the lookback position of each block (a
-    run of consecutive tool_use blocks counts as one, so does a run of tool_result blocks)
+    block, with the estimated tokens through it (characters / 4, the Haiku 4.5 basis, as in
+    request_tokens; the router counts them as each model's own), the lookback position of
+    each block (a run of consecutive tool_use blocks counts as one, so does a run of
+    tool_result blocks)
     and the indexes of its breakpoints (a top-level cache_control marks the last block).
     The settings that invalidate the cache (_cache_settings) enter the hash ahead of the
     section they invalidate. No text is kept."""
@@ -851,7 +861,9 @@ class EchoMessagesBackend:
 
     async def send(self, model, body, incoming, path="/v1/messages", drop_beta=False):
         if path.endswith("count_tokens"):
+            # Estimate: characters / 4 (Haiku 4.5 basis) as the target model's own tokens.
             n = sum(len(t) for t, _ in scan_blocks(body, include_system=True)) // 4
+            n = scale_tokens(model, n)
             return httpx.Response(200, json={"input_tokens": max(1, n)})
         text = self._text(model)
         msg = {
@@ -940,6 +952,9 @@ def register_messages(
     (it tags model IDs such as claude-opus-5-5 as usernames)."""
     pool = messages_models(eco.catalog, providers)
     by_name = {m["name"]: m for m in pool}
+    # Each model's tokens per estimated (Haiku 4.5 basis) token, so the cache state can
+    # compare its billed counts (the model's own tokens) with the estimates.
+    ratios = {m["name"]: tokens_per_estimate(m) or 1.0 for m in pool}
     det = eco.router.detector
     work = det
     if not pii_on_tools:
@@ -1047,7 +1062,7 @@ def register_messages(
             sp = cache_prefixes(body, caches, stripped)
             by_model = {m["name"]: sp for m in pool if strips_thinking(m)}
         conv = conversation_key(body, incoming, caches)
-        warm = caches.warm(conv, prefixes, by_model)
+        warm = caches.warm(conv, prefixes, by_model, ratios)
         history = caches.history(conv)
         pace = caches.pace(conv, started)
         ages = {m: a for m, a in caches.ages(conv, started).items() if m in warm}

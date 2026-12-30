@@ -216,11 +216,14 @@ class CacheState:
         for k in [k for k, e in entries.items() if e.expires <= now]:
             del entries[k]
 
-    def _match(self, entries, prefixes: Prefixes) -> tuple[int, list[bytes]]:
+    def _match(self, entries, prefixes: Prefixes, ratio: float = 1.0) -> tuple[int, list[bytes]]:
         """(tokens readable from entries, the entries hit), the longest hit over all
         breakpoints, each looking back LOOKBACK_BLOCKS positions (not blocks). A hit on a
         5m entry does not count when a 1h breakpoint after it is a miss (its own prefix
-        is not cached); that breakpoint then finds nothing (no further lookback)."""
+        is not cached); that breakpoint then finds nothing (no further lookback).
+        Tokens are estimates on the Haiku 4.5 basis (characters / 4); a billed cap is in
+        the model's own tokens, so it is divided by ratio (the model's tokens per basis
+        token) for the comparison only."""
         best, hit = 0, []
         pos = prefixes.positions or range(len(prefixes.points))
         missed_1h = [
@@ -237,7 +240,8 @@ class CacheState:
                     if e.ttl == "5m" and any(m > j for m in missed_1h):
                         break
                     hit.append(k)
-                    best = max(best, tokens if e.billed is None else min(tokens, e.billed))
+                    cap = tokens if e.billed is None else round(e.billed / ratio)
+                    best = max(best, min(tokens, cap))
                     break
         return best, hit
 
@@ -246,11 +250,14 @@ class CacheState:
         conv: bytes,
         prefixes: Prefixes,
         by_model: Mapping[str, Prefixes] | None = None,
+        ratios: Mapping[str, float] | None = None,
     ) -> dict[str, int]:
         """Model name -> tokens of this request's prefix probably in that model's cache
-        (estimated tokens, capped at what the provider billed as cached when known).
-        Models with nothing warm are left out. by_model: the prefixes as a given model
-        processes the request, when they differ from `prefixes` (same breakpoints)."""
+        (estimated tokens on the Haiku 4.5 basis, capped at what the provider billed as
+        cached when known, converted to that basis). Models with nothing warm are left
+        out. by_model: the prefixes as a given model processes the request, when they
+        differ from `prefixes` (same breakpoints). ratios: model name -> its tokens per
+        basis token (catalog tokens_per_estimate); a model left out counts as 1.0."""
         if not prefixes.marks:
             return {}
         with self._lock:
@@ -264,7 +271,8 @@ class CacheState:
                 if not entries:
                     del models[name]
                     continue
-                tokens, _ = self._match(entries, (by_model or {}).get(name, prefixes))
+                ratio = float((ratios or {}).get(name) or 1.0)
+                tokens, _ = self._match(entries, (by_model or {}).get(name, prefixes), ratio)
                 if tokens > 0:
                     out[name] = tokens
             return out
