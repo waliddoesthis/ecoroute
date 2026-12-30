@@ -26,7 +26,16 @@ from typing import Any
 import yaml
 
 from ecoroute.confidentiality import Classification, Detector, Level
-from ecoroute.routing.pricing import CACHE_TTL_SECONDS, RequestCost, RequestTokens, request_cost
+from ecoroute.routing.pricing import (
+    CACHE_TTL_SECONDS,
+    TOKENIZER_BASIS,
+    RequestCost,
+    RequestTokens,
+    model_tokens,
+    request_cost,
+    scale_tokens,
+    tokenizer_note,
+)
 
 
 class NoAllowedModel(RuntimeError):
@@ -102,9 +111,15 @@ class Candidate:
     cost: RequestCost | None = None
     # The input tokens this model was priced on: the request's, with the part of the cached
     # prefix probably warm in this model's cache moved from cache writes to cache reads.
+    # Estimates stay on the Haiku 4.5 basis here; the price counts them as the model's own
+    # tokens (pricing.model_tokens).
     tokens: RequestTokens | None = None
-    # Cache reads assumed because this model's cache is probably warm (an estimate).
+    # Cache reads assumed because this model's cache is probably warm (an estimate, basis
+    # tokens).
     warm_reads: int = 0
+    # Output tokens this model was priced on, in its own tokens (the assumed default
+    # answer length scaled by its tokenizer ratio; a max_tokens limit as given).
+    out_tokens: int | None = None
 
     def score(self, policy: Policy) -> float:
         return self.cost_usd + policy.lambda_energy * self.energy_wh
@@ -279,12 +294,16 @@ class Router:
         Raises NoAllowedModel when nothing is cleared for the prompt.
         """
         pol = Policy.parse(policy, self.profiles) if policy is not None else self.policy
+        # The default answer length is an assumption on the Haiku 4.5 basis, scaled per
+        # model; a max_tokens limit is already in the model's own tokens.
+        out_default = out_tokens is None
         out_tokens, out_note = output_basis(out_tokens, out_source)
         text = prompt if scan_text is None else scan_text
         if tokens is None:
             if in_tokens is None:  # rough: about 4 characters per token
                 tokens = RequestTokens(
-                    max(1, len(text) // 4), method="characters / 4 of the prompt"
+                    max(1, len(text) // 4),
+                    method=f"characters / 4 of the prompt ({TOKENIZER_BASIS} basis)",
                 )
             else:
                 tokens = RequestTokens(in_tokens, estimated=False, method="given by the caller")
@@ -297,7 +316,10 @@ class Router:
             pool = [m for m in self.catalog if m["name"] in keep]
             if models_reason:
                 steps.append(f"Choice limited to {len(pool)} models: {models_reason}.")
-        cands = [self._candidate(m, conf.level, p_success, tokens, out_tokens, warm) for m in pool]
+        cands = [
+            self._candidate(m, conf.level, p_success, tokens, out_tokens, warm, out_default)
+            for m in pool
+        ]
         allowed = [c for c in cands if c.allowed]
         steps.insert(0, _confidentiality_step(conf, len(allowed), len(cands)))
         if not allowed:
@@ -317,7 +339,7 @@ class Router:
             f"models are predicted to succeed."
         )
 
-        steps.append(_cost_step(tokens, out_tokens, warm, cands))
+        steps.append(_cost_step(tokens, out_tokens, warm, cands, out_default))
         if qualified:
             acceptable = qualified
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
@@ -346,7 +368,7 @@ class Router:
                 )
         check = self._switch(
             best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix,
-            warm_age, warm_ttl,
+            warm_age, warm_ttl, out_default,
         )  # fmt: skip
         if check is not None and check.stayed:
             best = next(c for c in cands if c.name == check.current)
@@ -382,8 +404,13 @@ class Router:
         stable_prefix: int | None = None,
         warm_age: Mapping[str, float] | None = None,
         warm_ttl: Mapping[str, str] | None = None,
+        out_default: bool = False,
     ) -> SwitchCheck | None:
         """The switching rule: stay on the model the conversation is warm on, or move.
+
+        Token counts (tokens, warm reads, stable_prefix) are on the Haiku 4.5 basis; each
+        cost below counts them as that model's own tokens (pricing.model_tokens), and the
+        output cap SWITCH_OUT_TOKENS too, so A and B are compared in their own tokens.
 
         current (A) = the candidate with the most cache reads assumed warm. None (no rule,
         the normal choice stands) when no candidate is warm or A is already the choice
@@ -437,10 +464,12 @@ class Router:
         if cur.name not in {c.name for c in acceptable}:
             return SwitchCheck(cur.name, target.name, stayed=False, forced="quality")
         entries = {m["name"]: m for m in self.catalog}
-        out = min(out_tokens, SWITCH_OUT_TOKENS)
 
         def usd(c: Candidate, t: RequestTokens) -> float:
             m = entries[c.name]
+            mine = _model_out(m, out_tokens, out_default)
+            out = min(mine, scale_tokens(m, SWITCH_OUT_TOKENS))
+            t = model_tokens(m, t)
             price = request_cost(
                 m, t.uncached_in, t.cache_read, t.cache_write, out, cache_ttl=t.cache_ttl
             ).usd
@@ -490,19 +519,24 @@ class Router:
         )  # fmt: skip
 
     def _candidate(
-        self, m, level, p_success, tokens: RequestTokens, out_tokens, warm=None
-    ) -> Candidate:
+        self, m, level, p_success, tokens: RequestTokens, out_tokens, warm=None,
+        out_default: bool = False,
+    ) -> Candidate:  # fmt: skip
         reads = min(max(0, int((warm or {}).get(m["name"], 0))), tokens.cache_write)
         if reads:
             tokens = replace(
                 tokens, cache_read=tokens.cache_read + reads,
                 cache_write=tokens.cache_write - reads,
             )  # fmt: skip
+        # Same request for every model, counted in each model's own tokens.
+        mine, out = model_tokens(m, tokens), _model_out(m, out_tokens, out_default)
         price = request_cost(
-            m, tokens.uncached_in, tokens.cache_read, tokens.cache_write, out_tokens,
-            cache_ttl=tokens.cache_ttl, tokens_estimated=tokens.estimated,
+            m, mine.uncached_in, mine.cache_read, mine.cache_write, out,
+            cache_ttl=mine.cache_ttl, tokens_estimated=mine.estimated,
         )  # fmt: skip
-        cost, energy, estimated = self._full_cost(m, price.usd, out_tokens)
+        if tokens.estimated:
+            price = replace(price, basis=(tokenizer_note(m), *price.basis))
+        cost, energy, estimated = self._full_cost(m, price.usd, out)
         clearance = Level.parse(m.get("clearance", "public"))
         allowed = clearance >= level
         return Candidate(
@@ -516,10 +550,17 @@ class Router:
             cost=price,
             tokens=tokens,
             warm_reads=reads,
+            out_tokens=out,
         )
 
-    def true_cost(self, m: Mapping[str, Any], in_tokens: int, out_tokens: int):
+    def true_cost(
+        self, m: Mapping[str, Any], in_tokens: int, out_tokens: int, estimated: bool = False
+    ):
         """(USD, Wh, energy_is_estimate) for one answer from model m.
+
+        estimated: in_tokens is an estimate on the Haiku 4.5 basis (characters / 4), so it
+        is counted as m's own tokens first (pricing.model_tokens); by default it is taken
+        as m's tokens already (billed or given) and not rescaled. out_tokens is m's own.
 
         No model is free. An API model costs its token price (pricing.request_cost, all
         input uncached, with its price tier for long prompts). A self-hosted model (one with
@@ -530,6 +571,8 @@ class Router:
             USD     = Wh / 1000 * usd_per_kwh + gpu_usd_per_hour * seconds / 3600
         Measured Wh per 1K tokens, when present, replaces the wattage estimate.
         """
+        if estimated:
+            in_tokens = scale_tokens(m, in_tokens)
         return self._full_cost(m, request_cost(m, in_tokens, out=out_tokens).usd, out_tokens)
 
     def _full_cost(self, m: Mapping[str, Any], price: float, out_tokens: int):
@@ -599,6 +642,13 @@ def output_basis(out_tokens: int | None, source: str | None = None) -> tuple[int
     return out_tokens, source or "given by the caller"
 
 
+def _model_out(m: Mapping[str, Any], out_tokens: int, out_default: bool) -> int:
+    """Output tokens model m is priced on: the default answer length (an assumption on
+    the Haiku 4.5 basis) as m's own tokens; a limit the request set (max_tokens, already
+    in m's tokens) or a caller's count unchanged."""
+    return scale_tokens(m, out_tokens) if out_default else out_tokens
+
+
 def output_tokens(body: Mapping[str, Any]) -> tuple[int | None, str | None]:
     """(out_tokens, out_source) read from a request body: the first output limit it sets
     (as int(), so a bad value raises ValueError as before), or (None, None) for the
@@ -622,12 +672,20 @@ def _cost_step(
     out_tokens: int,
     warm: Mapping[str, int] | None = None,
     cands: list[Candidate] | None = None,
+    out_default: bool = False,
 ) -> str:
     """The baseline every cost in the explanation rests on (rule 1: estimates say so)."""
     text = (
         f"Costs are estimates, not measured: each model is priced on the same request, "
         f"{tokens.describe()}, plus {out_tokens:,} output tokens assumed, at catalog prices."
     )
+    if tokens.estimated or out_default:
+        scaled = [what for what, on in (("input", tokens.estimated), ("output", out_default)) if on]
+        text += (
+            f" Estimated {' and '.join(scaled)} tokens are on the {TOKENIZER_BASIS} basis and "
+            f"counted for each model as its own tokens (x its tokenizer ratio from the "
+            f"catalog; x1.0 where the ratio is unknown)."
+        )
     if not tokens.cache_write:
         return text
     hot = [c for c in cands or [] if c.warm_reads]
@@ -655,7 +713,9 @@ def _cost_step(
 def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int, out_note: str) -> str:
     """What the chosen model's price rests on, short enough for X-EcoRoute-Reason (the
     header carries only this step, so it repeats the main assumptions of _cost_step)."""
-    how = "estimated as characters / 4" if tokens.estimated else tokens.method
+    how = "estimated as characters / 4 (Haiku 4.5 basis)" if tokens.estimated else tokens.method
+    if c.out_tokens is not None and c.out_tokens != out_tokens:
+        out_note += f"; {c.out_tokens:,} in its tokens"
     priced = c.tokens or tokens
     if c.warm_reads:
         cache = f"cache warm on {c.name} (estimated): {c.warm_reads:,} cache reads"
@@ -700,7 +760,7 @@ def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
     )
     numbers = (
         f"estimated saving ${s.saving:.5f} over {s.turns:.1f} likely turns on {s.target} "
-        f"(output counted as at most {SWITCH_OUT_TOKENS:,} tokens) "
+        f"(output counted as at most {SWITCH_OUT_TOKENS:,} basis tokens, x each tokenizer ratio) "
         f"{'exceeds' if pays else 'is not above'} {SWITCH_MARGIN:g} x the estimated "
         f"move cost ${s.move:.5f} ({s.target} cache write ${s.write:.5f} + return to "
         f"{s.current} at p={s.p_return:.2f}: within its {s.ttl} cache lifetime, p={s.p_soon:.2f} "

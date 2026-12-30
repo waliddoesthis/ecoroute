@@ -67,12 +67,19 @@ request, and every figure it produces is an estimate, labelled as one:
 
 - **Whole request.** Tokens are estimated for the system prompt, tools, every message
   and every tool result (about 4 characters per token, no tokenizer), not just the last
-  thing typed. Output is counted at `max_tokens`, or 500 tokens when no limit is set.
+  thing typed. That count is taken as Claude Haiku 4.5 tokens; each model is priced on
+  its own tokens, the count times its tokenizer ratio (`tokens_per_estimate` in the
+  catalog, with `tokenizer_source` and `tokenizer_checked`). Anthropic's pricing page
+  says Claude 4.7 and later models produce approximately 30% more tokens for the same
+  text, so the 5.x Claude models count x1.3 (the real increase depends on the content);
+  a model without a ratio counts x1.0 and its label says the ratio is unknown. Billed
+  usage is never rescaled. Output is counted at `max_tokens` (already in the model's
+  tokens), or 500 Haiku 4.5 tokens (650 on a x1.3 model) when no limit is set.
 - **Cache reads, cache writes and tiers.** Each model has its own prompt cache. The
   model that is probably warm for this conversation (from earlier turns and the
   provider's billed usage) is priced at cache-read prices; the others pay a cache write
   of the whole prefix. A price tier over a prompt-length threshold (Claude Haiku 5.5
-  over 100,000 tokens) applies to all of that request's tokens. Prices come from the
+  over 100,000 of its own tokens) applies to all of that request's tokens. Prices come from the
   catalog (`configs/models.yaml`), each entry with its source and the date it was read
   (`price_source`, `prices_checked`).
 - **Switching.** A conversation warm on one model stays there unless the estimated saving
