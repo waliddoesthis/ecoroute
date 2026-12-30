@@ -14,10 +14,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import textwrap
 from html import escape
 from pathlib import Path
 
 W, H = 1200, 770
+WHY_WIDTH = 150  # characters per "Why" line; a longer step wraps, nothing is cut
 FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif'
 STYLE = f"""
 .bg{{fill:#fcfcfb}}.t1{{fill:#0b0b0b}}.t2{{fill:#52514e}}.t3{{fill:#8a8984}}
@@ -88,10 +90,13 @@ def last_step(rec: dict) -> str:
 
 
 def why(rec: dict) -> list[str]:
-    """The decisive step in two short lines (the router's own wording is longer)."""
+    """The decisive step in short lines (the router's own wording is longer).
+
+    A step that is not rewritten is wrapped, never cut, so its cost baseline stays whole (rule 1).
+    """
     pick = next(c for c in rec["candidates"] if c["name"] == rec["model"])
     if not pick["qualifies"]:
-        return [last_step(rec)[:150]]
+        return textwrap.wrap(last_step(rec), WHY_WIDTH)
     return [
         (
             f"{rec['model']} is the cheapest model whose predicted P(correct), "
@@ -107,14 +112,20 @@ def draw(rec: dict, others: list[dict]) -> str:
     anchor = rec["anchors"].get(chosen, {}).get("model")
     cands = sorted(rec["candidates"], key=lambda c: c["cost_usd"])
     tau = rec["tau"]
+    lines = why(rec)
+    h = H + 20 * max(0, len(lines) - 2)  # room for a "Why" longer than two lines
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" '
-        f'viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" '
+            f'viewBox="0 0 {W} {h}" role="img" aria-labelledby="t d">'
+        ),
         '<title id="t">How EcoRoute routed one request</title>',
-        f'<desc id="d">Prompt: {escape(rec["prompt"])} Profile {rec["profile"]}, level '
-        f"{rec['level']}. Chosen model {chosen}. {escape(last_step(rec))}</desc>",
+        (
+            f'<desc id="d">Prompt: {escape(rec["prompt"])} Profile {rec["profile"]}, level '
+            f"{rec['level']}. Chosen model {chosen}. {escape(last_step(rec))}</desc>"
+        ),
         f"<style>{STYLE}</style>",
-        f'<rect class="bg" width="{W}" height="{H}" rx="10"/>',
+        f'<rect class="bg" width="{W}" height="{h}" rx="10"/>',
         t(32, 44, "How EcoRoute routes one request", "t1", 22, 650),
         t(
             32,
@@ -123,7 +134,7 @@ def draw(rec: dict, others: list[dict]) -> str:
             "decision graph used for this prompt; blue marks the paths that decided it.",
             "t2",
             13.5,
-        ),  # fmt: skip
+        ),
     ]
 
     # Prompt card and the decision summary chips.
@@ -257,9 +268,12 @@ def draw(rec: dict, others: list[dict]) -> str:
     out.append(t(tx, y1 + 14, f"threshold {tau:.2f}", "taut", 11, 600, "middle"))
 
     # Why: the decisive step, and the same prompt under the other profiles.
-    out.append(f'<rect class="card" x="32" y="{H - 68}" width="{W - 64}" height="60" rx="10"/>')
+    card_h = 60 + h - H
+    out.append(
+        f'<rect class="card" x="32" y="{H - 68}" width="{W - 64}" height="{card_h}" rx="10"/>'
+    )
     out.append(t(52, H - 44, "Why:", "t1", 13.5, 650))
-    for i, line in enumerate(why(rec)):
+    for i, line in enumerate(lines):
         out.append(t(92, H - 44 + 20 * i, line, "t2", 13.5))
     if others:
         alt = ",  ".join(f"{o['profile']} → {o['model']}" for o in others)

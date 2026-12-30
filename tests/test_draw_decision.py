@@ -40,3 +40,44 @@ def test_figure_has_no_saving_percentage():
         "for this request, at list prices.</desc>"
     ) in svg
     assert not re.search(r"\d+% (cheaper|less)", svg)
+
+
+def _fallback_rec():
+    """The chosen model does not reach tau: why() shows the router's long last step."""
+    rec = _rec()
+    rec["candidates"] = [{**c, "qualifies": False} for c in rec["candidates"]]
+    rec["model"] = "pricey"
+    rec["steps"] = [
+        (
+            "No allowed model reaches tau, so pricey was chosen as the most likely to succeed "
+            "(P=0.80, $0.0100). Cost basis: 1,200 input tokens counted, 700 output tokens "
+            "estimated from the model's average answer length, cache cold, no cached prefix "
+            "within the provider's cache time to live. Baseline: the same request sent to "
+            "cheap, an estimate at list prices, not a measured saving."
+        )
+    ]
+    return rec
+
+
+def test_why_keeps_the_whole_baseline():
+    rec = _fallback_rec()
+    lines = draw_decision.why(rec)
+    assert " ".join(lines) == rec["steps"][-1]
+    assert all(len(line) <= draw_decision.WHY_WIDTH for line in lines)
+    assert len(lines) > 2
+
+
+def test_long_why_fits_the_figure():
+    rec = _fallback_rec()
+    svg = draw_decision.draw(rec, [])
+    assert "not a measured saving.</text>" in svg
+    height = int(re.search(r'<svg [^>]*height="(\d+)"', svg).group(1))
+    ys = [float(y) for y in re.findall(r'<text class="t2" x="92.0" y="([\d.]+)"', svg)]
+    assert len(ys) == len(draw_decision.why(rec))
+    assert max(ys) < height - 8
+
+
+def test_short_why_keeps_the_figure_size():
+    svg = draw_decision.draw(_rec(), [])
+    w, h = draw_decision.W, draw_decision.H
+    assert f'height="{h}" viewBox="0 0 {w} {h}"' in svg
