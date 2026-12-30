@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 import numpy as np
 
-from ecoroute.m2.schema import PREREGISTERED, endpoint_verdict, overall_verdict
+from ecoroute.m2.schema import PREREGISTERED, ConfigError, endpoint_verdict, overall_verdict
 
 Interval = tuple[float, float]
 
@@ -52,11 +52,21 @@ class Settings:
     sizes: dict[str, dict[str, int]] = field(default_factory=lambda: dict(SIZES))
 
 
-def settings_from_config(cfg: dict) -> Settings:
-    """Settings from a config returned by ecoroute.m2.schema.load_config (configs/m2.yaml)."""
+def settings_from_config(cfg: dict, **overrides: Any) -> Settings:
+    """Settings from a config returned by ecoroute.m2.schema.load_config (configs/m2.yaml).
+
+    The only way a run builds its Settings (F1). It refuses any override, a config that did not
+    come through load_config (which checks the pre-registered values), and a result that differs
+    from the pre-registered Settings() in any field, the size grid included."""
+    if overrides:
+        raise ConfigError(
+            f"stats settings come from configs/m2.yaml only; overrides refused: {sorted(overrides)}"
+        )
+    if not isinstance(cfg, dict) or "_catalog_entries" not in cfg:
+        raise ConfigError("stats settings need a config returned by ecoroute.m2.schema.load_config")
     pr, mde = cfg["pass_rule"], cfg["mde"]
     sizes = cfg.get("split", {}).get("sizes") or SIZES
-    return Settings(
+    out = Settings(
         resamples=int(pr["bootstrap_resamples"]),
         seed=int(pr["bootstrap_seed"]),
         level=float(pr["ci_level"]),
@@ -72,6 +82,10 @@ def settings_from_config(cfg: dict) -> Settings:
         code_discordant=tuple(float(x) for x in mde["code_discordant"]),
         sizes={str(k): {"chat": int(v["chat"]), "code": int(v["code"])} for k, v in sizes.items()},
     )
+    if out != Settings():
+        diff = [f.name for f in fields(Settings) if getattr(out, f.name) != getattr(Settings(), f.name)]
+        raise ConfigError(f"stats settings differ from the pre-registered values: {diff}")
+    return out
 
 
 # ---------------------------------------------------------------- inputs

@@ -49,7 +49,11 @@ STATE_VERSION = 1
 OPENROUTER_CARD_FEE_RATE = 0.055
 OPENROUTER_CARD_FEE_MIN_USD = 0.80
 FEE_SOURCE = "https://openrouter.ai/docs/faq (read 2026-12-30)"
-# https://openrouter.ai/pricing, read 2026-12-30: "An attempt that errors is not charged".
+# https://openrouter.ai/pricing, read 2026-12-30: "An attempt that errors is not charged for its
+# model tokens ... auxiliary services ... may still be billed" (elisions as recorded in
+# .agent/PLAN.md, follow-up F8). settle_error() settles an OpenRouter error to $0 only because M2
+# sends no plugin, web search or other auxiliary service: ecoroute.m2.clients checks every request
+# body before it is sent (check_no_auxiliary) and refuses one that asks for any.
 OPENROUTER_ERROR_SOURCE = "https://openrouter.ai/pricing (read 2026-12-30)"
 CHARS_PER_TOKEN = 4  # the estimate basis of ecoroute.routing.pricing (characters / 4)
 
@@ -342,7 +346,15 @@ def openrouter_worst_case(
     for name, v in (("max_tokens", max_tokens), ("reasoning_max_tokens", reasoning_max_tokens)):
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError(f"{name} must be a non-negative integer")
-    inp = worst_input_tokens(tokens_per_estimate(prices), input_tokens, estimated)
+    ratio = tokens_per_estimate(prices)
+    inp = worst_input_tokens(ratio, input_tokens, estimated)
+    if not estimated:
+        how = "input counted"
+    elif ratio is None:
+        # The judge's prices carry no tokenizer ratio: the estimate is used as it is (F7).
+        how = "input estimated, tokenizer ratio unknown, x1.0"
+    else:
+        how = f"input estimated x tokenizer ratio {ratio:g}, rounded up"
     p_in = float(prices["price_in_per_mtok"])
     p_out = float(prices["price_out_per_mtok"])
     p_reason = float(prices.get("price_reasoning_per_mtok", p_out))
@@ -350,7 +362,7 @@ def openrouter_worst_case(
     basis = (f"{inp} input + {max_tokens} max output + {reasoning_max_tokens} reasoning tokens at "
              f"{p_in:g}/{p_out:g}/{p_reason:g} $/Mtok"
              f" ({prices.get('name', 'given prices')}, checked {prices.get('prices_checked', '?')})"
-             "; card fee counted separately by the guard")  # fmt: skip
+             f"; {how}; card fee counted separately by the guard")  # fmt: skip
     return WorstCase(usd, inp, max_tokens + reasoning_max_tokens, basis)
 
 
@@ -400,6 +412,40 @@ class _Entry:
                 "flags": list(self.flags)}  # fmt: skip
 
 
+_STATUSES = ("reserved", "held", "settled")
+
+
+def _entry_from_json(cid: Any, e: Any) -> _Entry:
+    """One state-file entry, validated (F6): a known status, provider and role, a worst case > 0,
+    a billed amount >= 0 exactly when settled, and short flag codes. Anything else raises
+    SpendCapError, so a hand-edited or corrupt state file cannot lower what was spent."""
+    if not isinstance(cid, str) or not _CALL_ID.match(cid) or not isinstance(e, Mapping):
+        raise SpendCapError("guard state: bad entry")
+    if e.get("status") not in _STATUSES:
+        raise SpendCapError(f"guard state: entry {cid} has an unknown status")
+    if e.get("provider") not in _PROVIDERS:
+        raise SpendCapError(f"guard state: entry {cid} has an unknown provider")
+    if e.get("role") not in ("answer", "judge"):
+        raise SpendCapError(f"guard state: entry {cid} has an unknown role")
+    try:
+        worst = _dec(e["worst"], "worst")
+        billed = None if e.get("billed") is None else _dec(e["billed"], "billed")
+    except (KeyError, ValueError):
+        raise SpendCapError(f"guard state: entry {cid} has an invalid amount") from None
+    if worst <= 0:
+        raise SpendCapError(f"guard state: entry {cid} has a worst case <= 0")
+    if billed is not None and billed < 0:
+        raise SpendCapError(f"guard state: entry {cid} has a negative billed amount")
+    if (billed is None) != (e["status"] != "settled"):
+        raise SpendCapError(f"guard state: entry {cid}: billed is set exactly when settled")
+    flags = e.get("flags", [])
+    if not isinstance(flags, list) or not all(
+        isinstance(f, str) and re.fullmatch(r"[a-z0-9_]{1,40}", f) for f in flags
+    ):
+        raise SpendCapError(f"guard state: entry {cid} has invalid flags")
+    return _Entry(e["provider"], e["role"], worst, e["status"], billed, list(flags))
+
+
 class SpendGuard:
     """Hard spending cap over every call of a run (answers, judge, OpenRouter Auto).
 
@@ -446,11 +492,7 @@ class SpendGuard:
             file_cap = validate_max_usd(data["max_usd"])
             rate = _dec(data["openrouter_fee_rate"], "fee rate")
             fee_min = _dec(data["openrouter_fee_min_usd"], "fee min")
-            entries = {}
-            for cid, e in data["entries"].items():
-                billed = None if e["billed"] is None else _dec(e["billed"], "billed")
-                entries[cid] = _Entry(e["provider"], e["role"], _dec(e["worst"], "worst"),
-                                      e["status"], billed, list(e.get("flags", [])))  # fmt: skip
+            entries = {cid: _entry_from_json(cid, e) for cid, e in data["entries"].items()}
             flags = list(data.get("flags", []))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
             if isinstance(err, SpendCapError):
@@ -542,6 +584,13 @@ class SpendGuard:
     @property
     def stopped(self) -> str | None:
         return self._stopped
+
+    def status_of(self, call_id: str) -> str | None:
+        """reserved, held or settled for a call id this guard (or its state file) knows, else
+        None. A resumed run uses it so an attempt already reserved is never sent or billed again."""
+        with self._lock:
+            e = self._entries.get(call_id)
+            return None if e is None else e.status
 
     def _stop(self, reason: str) -> SpendStop:
         if self._stopped is None:
