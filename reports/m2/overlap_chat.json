@@ -1,0 +1,961 @@
+{
+ "endpoint": "chat",
+ "dataset": {
+  "name": "allenai/WildChat-1M",
+  "revision": "f12f35c1a0a6084770f68fa40a6167d36b1984e1",
+  "licence": "ODC-BY",
+  "attribution": "WildChat-1M (allenai/WildChat-1M), Zhao et al., 'WildChat: 1M ChatGPT Interaction Logs in the Wild', ICLR 2024; licensed under ODC-BY by the Allen Institute for AI."
+ },
+ "references": {
+  "sources": {
+   "SPROUT": "CARROT-LLM-Routing/SPROUT",
+   "BigCodeBench": "bigcode/bigcodebench split v0.1.4 (instruct_prompt)",
+   "RouterArena": "RouteWorks/RouterArena split full"
+  },
+  "prompts": {
+   "SPROUT": 44241,
+   "BigCodeBench": 1140,
+   "RouterArena": 8400
+  }
+ },
+ "thresholds": {
+  "exact_hash": true,
+  "ngram": 8,
+  "jaccard_max": 0.5,
+  "embed_model": "BAAI/bge-small-en-v1.5",
+  "cosine_max": 0.9
+ },
+ "dropped": {
+  "overlap_exact": 2,
+  "overlap_ngram": 1,
+  "overlap_embedding": 126
+ },
+ "dropped_by_source": {
+  "exact": {
+   "SPROUT": 0,
+   "BigCodeBench": 0,
+   "RouterArena": 2
+  },
+  "ngram": {
+   "SPROUT": 1,
+   "BigCodeBench": 0,
+   "RouterArena": 0
+  },
+  "embedding": {
+   "SPROUT": 117,
+   "BigCodeBench": 1,
+   "RouterArena": 8
+  }
+ },
+ "selected_items_checked": 470,
+ "overlap_after_filtering": {
+  "exact": 0,
+  "ngram": 0,
+  "embedding": 0
+ },
+ "hits": [
+  {
+   "item_id": "27a322ac7757493d606e7a08864f3ca9",
+   "method": "ngram",
+   "source": "SPROUT",
+   "source_id": "7aea8872cfa274697469807d0c8a57b4ca4035f793731dbcf464f8414861c59f",
+   "score": 0.5741
+  },
+  {
+   "item_id": "7bbc4127c10ada94acc8a61ef1a474e4",
+   "method": "exact",
+   "source": "RouterArena",
+   "source_id": "GeoGraphyData_100k_0",
+   "score": 1.0
+  },
+  {
+   "item_id": "85d11eb3efe7913700dcc89cd15d25ca",
+   "method": "exact",
+   "source": "RouterArena",
+   "source_id": "GeoGraphyData_100k_0",
+   "score": 1.0
+  },
+  {
+   "item_id": "014eb542feeb17e4a3da0340269f9981",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "cbaa219fe9a0e5f319e029de5aa90986ff111f2536912c7fbd849778f1f5a5d9",
+   "score": 0.9353
+  },
+  {
+   "item_id": "068151b46e37bd606a730a14ee16c15d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "7748ff5d2c3236c1d9042b7eafdced06eab29f914a71ce8ef8c0ae614e3a8cef",
+   "score": 0.9079
+  },
+  {
+   "item_id": "081299cfde5cdce66d93ea1f86cefe43",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "GeoGraphyData_100k_44",
+   "score": 0.9651
+  },
+  {
+   "item_id": "0886d65a46da0e0e285c4eea09861317",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9259
+  },
+  {
+   "item_id": "09337ea23e9a83c99e7bd5621c9b723e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9119
+  },
+  {
+   "item_id": "0aaa95fd125af3bcb91e572ced431bcd",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "89e25dae89bc2cbf25ea7cdfaf4142c1ca49a96faf3527dd6036fc257c6d6328",
+   "score": 0.9204
+  },
+  {
+   "item_id": "0cb869c2953743fbb92805ddd5306a5e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9262
+  },
+  {
+   "item_id": "0e058b48e1bb9258fa16d0a80cfc673c",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "565fe871fbb94020c93490eda3aceeab4b601cf29b30386089d00ecad30aa56a",
+   "score": 0.9523
+  },
+  {
+   "item_id": "1214d933d7d1b70d301e1b5b426ab551",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "2fa3922e3593a88a7cf05595e63ad204a930dc85d81c8e2e1f9ada0cde00e584",
+   "score": 0.9087
+  },
+  {
+   "item_id": "160e071ee61470b3eecc8bbc3de87baa",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "57e8719c74dd7ded2094c8deefac063741272d5b3be96c1bcc4a61f9e3db033c",
+   "score": 0.9255
+  },
+  {
+   "item_id": "1b929202857de4b449eff04085d8e725",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "b9b1d2032f33ad617f9982edf8d33e0b5427c54ca4d32ba711c8161d0498946d",
+   "score": 0.9137
+  },
+  {
+   "item_id": "1d7f0bc000a8847780784ac0274cebc1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9309
+  },
+  {
+   "item_id": "1e177009275cd1754a49feafc6d55547",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "5643d8f193356f04fcadc1cc0929bf0321f309bfbfcb3143cb8781198efecaf1",
+   "score": 0.9261
+  },
+  {
+   "item_id": "2020aadbccb47ef24bb3efb0004c6b80",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "a14ce97e23198b2b9f1d97e218483942048c8b8f208e074fdc6466b07e1fa3ab",
+   "score": 0.9003
+  },
+  {
+   "item_id": "23c293bcf2a39bd7fabb3a3082355ca6",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "52d368b2d93f620c129eb22b0ec61fc0b4992dd3a34010cb3659cafdee272545",
+   "score": 0.901
+  },
+  {
+   "item_id": "24881d0b91edf36cf969747d1aa49a53",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "a26fade26ee1fd419b2f17da529dbded2b76378672ed7b3f19928323e2833fb1",
+   "score": 0.9025
+  },
+  {
+   "item_id": "26516175b195fa7897011528bb2c8ec4",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9035
+  },
+  {
+   "item_id": "27d4574d2ded00d3275d0114fb1289b7",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "6000508384ad1ce7c6bd583e9137a172cb1b16f930803cea2205ff0f81b06ad2",
+   "score": 0.922
+  },
+  {
+   "item_id": "284e81cff5b8e600cbee7e34029a4b75",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc68267d2b4af453d2c396122bad5ce9cc63fe36e37da6eeb5d1b77caadfa39c",
+   "score": 0.901
+  },
+  {
+   "item_id": "2986b7be53ab14fbf7828a6b564dc469",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "e9bf5711ae098be24c5af2f767dff45bdc2790ee542ca345d46bcd66f083c587",
+   "score": 0.9087
+  },
+  {
+   "item_id": "29e9b848a03c330261c5acd6bee49d03",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9399
+  },
+  {
+   "item_id": "2a7587c001ad6f2673f28e3991a49dcb",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "LiveCodeBench_18",
+   "score": 0.9537
+  },
+  {
+   "item_id": "2e3879e20c4ce869d92ae1e3c0d616da",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "46282c6772c9ed6dca4668c458b8e3256e9a5d89962e7e32e032b1fb7fc5ce7a",
+   "score": 0.9231
+  },
+  {
+   "item_id": "2eab105dc88b7b340c8afed5ca6d903c",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "ae1c5cf64a44c3966917c010a7760f1ef4ff61340f622a8949c8db8d3c82d396",
+   "score": 0.9433
+  },
+  {
+   "item_id": "3477ba3f98d1047d5c76175c962d1de4",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "45ec9a8b216a5f7d3787d5dd0332572ece4fc591fec1b87ba0cd9750addfb22e",
+   "score": 0.9425
+  },
+  {
+   "item_id": "34d13d66b6a205a4a895b06eb10c954b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "1ae1a4d38e4c5a33b13bcaa2e3f99fd58a6c9c6b67a38223e9a9dce83e84d4d6",
+   "score": 0.9638
+  },
+  {
+   "item_id": "35c2ef86e13c20ba5efbdcacdce73572",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "MMLUPro_computer science_9249",
+   "score": 0.9398
+  },
+  {
+   "item_id": "364364b3ab6387eb4ee9dcc82aeb436e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "51c690f00e5d627d288571cd1a38b8cbf37cc2e175663c6b6a74df3cdd839902",
+   "score": 0.9443
+  },
+  {
+   "item_id": "37958cae2470605fa7b5357b4312f208",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9381
+  },
+  {
+   "item_id": "3c105326f92a9701fe6342ba7d37370e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "7748ff5d2c3236c1d9042b7eafdced06eab29f914a71ce8ef8c0ae614e3a8cef",
+   "score": 0.9346
+  },
+  {
+   "item_id": "3fa530773ccfacaedcb3712861d71955",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "447e53e597cee818b333030647c7ef9552f35c26da456497e95013c092e6bd66",
+   "score": 0.955
+  },
+  {
+   "item_id": "4107d0e51e2a89e6b0b6f460de2472af",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 1.0
+  },
+  {
+   "item_id": "43b1cc426c53e18ec266876cbe8bf3af",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "644d4e0e73b0fa55fdd416dd4fe25b4227aeecd8ddb66db158c6c1d0fa2ac241",
+   "score": 0.9013
+  },
+  {
+   "item_id": "46d5013a709bb031365ad7b5c8be672b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f640ff24c63bc0dcb62563149c232cf034adc618e91414ffb903a5f39b0ab727",
+   "score": 0.9171
+  },
+  {
+   "item_id": "46fc17f8e26f1c21c9432b0d3cc971a4",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "cf09ba60aed8ebc388dcb217972888a1f205fd3a8be390af56a09148b26eb8d1",
+   "score": 0.9058
+  },
+  {
+   "item_id": "4a4756a30bcf81065891b6e0ea359fa1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "2045fbd9724fb5376e6e031880f72ec32f11755c5d241454b1f7a0fa3257dd3a",
+   "score": 0.9374
+  },
+  {
+   "item_id": "4b3724103fd9549ea207ca91e876c7ef",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9072
+  },
+  {
+   "item_id": "4d41d0513e0eb487cf53fa22de29f111",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "985c8a79572f396493f3292c95c12d1506c556dc2efac45f21fe46d10c79dfc6",
+   "score": 0.9125
+  },
+  {
+   "item_id": "4faafb29e23f6178d66420cd6d3f3991",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "5de5733d77a82f7ceef1ed08204e736f502c79ea0db26cd395ae8e0bead96d40",
+   "score": 0.9097
+  },
+  {
+   "item_id": "50a98932b6b82998ecd6288a2ddbb140",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3d6f808106751b53661b9f41165d49a22139519a7863210eefb9a5dbc48caea7",
+   "score": 0.9215
+  },
+  {
+   "item_id": "537860dd9c2bddb22881064e3b35dcac",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.928
+  },
+  {
+   "item_id": "5468adb5c2309387777837a6010a86cc",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc3837c69b2589c42c0c99f6eaaec375227abf889f4074bc594f06ca36bb89a8",
+   "score": 0.9117
+  },
+  {
+   "item_id": "5aae8c9fbb83b59c401765ebd2820e6f",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "1bac13a74165d39d2738af99c77cd7e7b8fbef997bbe12e3d85da889750f1567",
+   "score": 0.9086
+  },
+  {
+   "item_id": "5c092c1db86dd069d0bacde9d01745d9",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9562
+  },
+  {
+   "item_id": "5fa2b3044aeb267688ba2af6cd5389c3",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9188
+  },
+  {
+   "item_id": "60f58c6d0f3fe7cad2a9ede4e3b0df8b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "45518f753b068cc473b00c02e525bf530a8bffec4d1e345d1bf4c44433f49195",
+   "score": 0.9054
+  },
+  {
+   "item_id": "62a8fe56428ae599772fd24d72c3e545",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9618
+  },
+  {
+   "item_id": "6344ed9227b9c0e390ed57181a8631c2",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "b9b1d2032f33ad617f9982edf8d33e0b5427c54ca4d32ba711c8161d0498946d",
+   "score": 0.9097
+  },
+  {
+   "item_id": "64a7e3cc9ea2f668844f98995053c2fc",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "OpenTDB_Science: Computers_3882",
+   "score": 0.9274
+  },
+  {
+   "item_id": "64aa8b5c0067a9ee65ce779aa719a4e2",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "82db691bafbc770578bce0c07e390332eabde69d574216b4428a5f7f6dad8f8e",
+   "score": 0.9095
+  },
+  {
+   "item_id": "679ac673ccd21a4fcdbf0480f1e719da",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "d20b189ac3ff413775124698284178725083add92fd5d32ce6667fb03b013d09",
+   "score": 0.9336
+  },
+  {
+   "item_id": "67f6d6198af645f79419b1097acc09ba",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "11c698af1e09a52493665b371121b6dee28e4f7801d1f9e7d0846bdb93fbb043",
+   "score": 0.9002
+  },
+  {
+   "item_id": "6b3a83d3b263b003769b3e03162b564d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.96
+  },
+  {
+   "item_id": "70059b3b930742b6ee988c30c2274b8b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "57e8719c74dd7ded2094c8deefac063741272d5b3be96c1bcc4a61f9e3db033c",
+   "score": 0.9268
+  },
+  {
+   "item_id": "7430a5a1aedc8b8d4d1e3a1d6b25f54e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "1ae1a4d38e4c5a33b13bcaa2e3f99fd58a6c9c6b67a38223e9a9dce83e84d4d6",
+   "score": 0.9251
+  },
+  {
+   "item_id": "785af5b288a3ec37adbc035a0e4fc835",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "57fd8a838f6e2813a879360c3ee2415b075ae3e0844ff227a4efda47d53e2364",
+   "score": 0.9134
+  },
+  {
+   "item_id": "795e845063a506c8da883a73a89dc08d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3807668255ab1f3679d3d1323c5961d98efe6219014b03f688ae22268324142c",
+   "score": 0.9078
+  },
+  {
+   "item_id": "799bacca8e80cfcaeb7ef41e5d00cf62",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9022
+  },
+  {
+   "item_id": "79c6ed758ff9b83107c0ddcea81467e9",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9646
+  },
+  {
+   "item_id": "7d1e2fb77ab2a83ba884b9e0502fdc89",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f86a770a0d9a07373d8a8642602f6145185a2d4c2342407765829af5a81d6b29",
+   "score": 0.9587
+  },
+  {
+   "item_id": "7df8abae1056d5f70be9f6cb3e0f884a",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "MMLUPro_math_7399",
+   "score": 0.905
+  },
+  {
+   "item_id": "7f5ecd210956e141823583cf37977e4d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc3837c69b2589c42c0c99f6eaaec375227abf889f4074bc594f06ca36bb89a8",
+   "score": 0.9183
+  },
+  {
+   "item_id": "835498018807e273b72cb737fbd0d164",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "891d1befd464840de850c394e511ee977b8bff019b56f60eab249e04cb3c47d7",
+   "score": 0.9078
+  },
+  {
+   "item_id": "8417457e791fdc3a46e80dc59ff1167d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "fd4a0f17e0edfb4b139b9f2c4a2eb1301fdf1d2a23bd8b742be979648ae748af",
+   "score": 0.9079
+  },
+  {
+   "item_id": "85c43e8fb24cf46460313bd8f93e5b02",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "4117050355318ea5ec76290f72f555dc0a97277a9133c0b2a7ece126fde0dfd7",
+   "score": 0.9594
+  },
+  {
+   "item_id": "8a5e07bc4fcc1728b94b561179e99c11",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9451
+  },
+  {
+   "item_id": "8dfd9c3ed2c36c3ba2e510b80b39d0e3",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "ce4343181138b473e5548670349d89f59722ea77ee6f6c21af669c90ef9d9bb7",
+   "score": 0.9056
+  },
+  {
+   "item_id": "8f8b202eceef77ecf88493fbba353799",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "cfc42aa6de660620543131c730ef07846b86f9ccd4abf88a2335d19f6aad32a8",
+   "score": 0.9009
+  },
+  {
+   "item_id": "8fd91d1494a452f56aaba722515f372b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "9083c8740e70e047fd50f6c59f1885513d8cb597a9818d3cab3012d4e2d702ad",
+   "score": 0.9054
+  },
+  {
+   "item_id": "8ff11c43f641f8008765763898ef4f0a",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "4eccc0c16db0eda4fcc713d49ac30a871b369861de52883e18e3bcdc5df0286c",
+   "score": 0.9014
+  },
+  {
+   "item_id": "90932e43174d0f5e2e436763315db650",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "8e3ce39456a7c02b49b4505cbd518e8396b36662b0b908b6e214ef62c8565243",
+   "score": 0.9145
+  },
+  {
+   "item_id": "921eaf8040d65dc889e1ddade921a1bc",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9529
+  },
+  {
+   "item_id": "9455cd9161d5c57125993963e3d2a391",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9342
+  },
+  {
+   "item_id": "9a818bf43c78783e850825cb83885ae5",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f640ff24c63bc0dcb62563149c232cf034adc618e91414ffb903a5f39b0ab727",
+   "score": 0.9301
+  },
+  {
+   "item_id": "9aaf6c76118369aa61f546dc99a2d1a2",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "512f98804eb2e16434082a81c7245aa675717b2140cbe74faeadf4a27ce7ba72",
+   "score": 0.9387
+  },
+  {
+   "item_id": "9aca4832795a5f90390e539ec3f548d7",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9519
+  },
+  {
+   "item_id": "9aea89f1e899363634ac5248579c7e34",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "OpenTDB_General Knowledge_4019",
+   "score": 0.931
+  },
+  {
+   "item_id": "9e855e84d252c4b58af766dca53b41c6",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9691
+  },
+  {
+   "item_id": "9fb1df182153b8cc27a9fc0dc0b62e78",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "LiveCodeBench_160",
+   "score": 0.9099
+  },
+  {
+   "item_id": "a09b0e9970c04a12e9551b48d4950bbe",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "085e82b9f5434db49872ef69369aff645d9894d3f68efbaa619eefa3fdccddff",
+   "score": 0.9044
+  },
+  {
+   "item_id": "a3cffe1762ce7aae5c84b7414b82b801",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "17f15c8b229952de6ecb97a773125b8d88b15ff4d0a88328a064f3a5e643beaa",
+   "score": 0.9014
+  },
+  {
+   "item_id": "a596d550d4e4a295e9deb4046c75763e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9342
+  },
+  {
+   "item_id": "a9ea74b41765a17e2265ad64fe1cd633",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "7fff014bdf9ced0f1cb6afb21a21ddb4942515276da4a5ff4c67b3fc62b97b22",
+   "score": 0.9025
+  },
+  {
+   "item_id": "aa55dd7c2114a95686fb93622b20d3c1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "ed593d7a5e2de51c9d8e8278da1c55ab7b0b25ca3c1744b70f1fc572fd385b80",
+   "score": 0.903
+  },
+  {
+   "item_id": "abe49da5e6a653845ec8a88e5336cfc4",
+   "method": "embedding",
+   "source": "RouterArena",
+   "source_id": "LiveCodeBench_147",
+   "score": 0.9068
+  },
+  {
+   "item_id": "b0b07417e7fe1099ac1fe1f0036ff701",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9646
+  },
+  {
+   "item_id": "b404b1e586332ddd56fe663530bc6a7e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "49632e41b2171375b1551726b2aa72855237d8fc43e58518ee445a57a9b0a841",
+   "score": 0.9277
+  },
+  {
+   "item_id": "b4d2532b2ba72cf6b71be9d48162890a",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "9b7dbd9e379844bf6055fc6db688924549860a27ffbb69f09f49533bec4a7115",
+   "score": 0.913
+  },
+  {
+   "item_id": "b5bfce1b3a13646e959a1a6d93265358",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "64e790183303e8f1980b22016046de7e5efe6f86e890b14236a9679ec9d3bc78",
+   "score": 0.9118
+  },
+  {
+   "item_id": "b6ae2d181ec7888ea7dbc64d4f1865dd",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9502
+  },
+  {
+   "item_id": "b6bfabc65e3fc3bd0dcfaa576a5e6959",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "1ae1a4d38e4c5a33b13bcaa2e3f99fd58a6c9c6b67a38223e9a9dce83e84d4d6",
+   "score": 0.9696
+  },
+  {
+   "item_id": "bc107d40077efdf28e2413734c856fc1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9342
+  },
+  {
+   "item_id": "bc6db423302fedabd0e001d5fe0d1be3",
+   "method": "embedding",
+   "source": "BigCodeBench",
+   "source_id": "BigCodeBench/501",
+   "score": 0.9038
+  },
+  {
+   "item_id": "bcbb0b496475e4d12cc4478c10e2226c",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc3837c69b2589c42c0c99f6eaaec375227abf889f4074bc594f06ca36bb89a8",
+   "score": 0.9128
+  },
+  {
+   "item_id": "beb4ff6db5637e556c4bfab14b20a44e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "a88fd2cca558b04ef2c789eba59a53a925eb8223edb8001060b99e90d5836183",
+   "score": 0.9563
+  },
+  {
+   "item_id": "bf44db7239b5e88c9e9cac38aa9e62b0",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc68267d2b4af453d2c396122bad5ce9cc63fe36e37da6eeb5d1b77caadfa39c",
+   "score": 0.901
+  },
+  {
+   "item_id": "c22b0d7b762ce3d2edd9db406db434c3",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bb31550429a485ca88eeef1240f459ac26eb6f839633962c8a9ca5eba8c4365b",
+   "score": 0.9041
+  },
+  {
+   "item_id": "c361bb8449847a9dfd9b38edb4dbf0b1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "8d22b223892e01dd2711c02fab655f655b168f41d1dea90127689ca085f8dd96",
+   "score": 0.9111
+  },
+  {
+   "item_id": "c3682f2245b345535d75ae2d01f33f9e",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "e9ea66802d13060d691b0185bf539146f16063186a35461c1e3270b48efba5a8",
+   "score": 0.9017
+  },
+  {
+   "item_id": "c414f8adcf585ff4e3f8ee2ff953e994",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "d13f2a6872e29f61aa4d170dbf02c872a3f20fdda87322a1436c9e6083d2fb45",
+   "score": 0.9123
+  },
+  {
+   "item_id": "c6304a996fe775213e71a3bcce98f57d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "692c68c923aad5cbdd07003adaa302c6adbefd44fb169145b844a8ccb7813ce7",
+   "score": 0.9111
+  },
+  {
+   "item_id": "c758feff1565573d998749cf8d16a549",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "d13f2a6872e29f61aa4d170dbf02c872a3f20fdda87322a1436c9e6083d2fb45",
+   "score": 0.9
+  },
+  {
+   "item_id": "c7e87500eb1b050a7db3bd5609d9b9d4",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "a14ce97e23198b2b9f1d97e218483942048c8b8f208e074fdc6466b07e1fa3ab",
+   "score": 0.9225
+  },
+  {
+   "item_id": "c937c2791f048f3e0cbdcb9f8f307a61",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "83443fcdcb8505cecf6e7f21ae5d45eeede1206b1609504c4df28640711af296",
+   "score": 0.9304
+  },
+  {
+   "item_id": "ca75e2af19c5bfe12bcb5719b4bc559b",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9563
+  },
+  {
+   "item_id": "cbc48f8a916fed65d7fe37798ae6326c",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc68267d2b4af453d2c396122bad5ce9cc63fe36e37da6eeb5d1b77caadfa39c",
+   "score": 0.901
+  },
+  {
+   "item_id": "cc9fd0bd8ce685cdf2386c75a77aaab5",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "1ae1a4d38e4c5a33b13bcaa2e3f99fd58a6c9c6b67a38223e9a9dce83e84d4d6",
+   "score": 0.9612
+  },
+  {
+   "item_id": "d29bddee34a8871530e8dfe04ba3ecb1",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9259
+  },
+  {
+   "item_id": "d2c06e10ba58fb3bcf6b57ce7b1c7f42",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "66bbc9a29c5d85542650c2a0d439b5608db1e86742938440c540fe61b98daf02",
+   "score": 0.9222
+  },
+  {
+   "item_id": "d3adb403c9927fa866898ff14216f094",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "0364dafd9f7df9fdd6cdd64ae64e4428bbe8460975e22217ce0bed06a0c6d887",
+   "score": 0.9108
+  },
+  {
+   "item_id": "d57603624e5398ee65e25f021d5425aa",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f640ff24c63bc0dcb62563149c232cf034adc618e91414ffb903a5f39b0ab727",
+   "score": 0.9171
+  },
+  {
+   "item_id": "d91e5fe415a9aec1bfc1ee4122233674",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f10b3c7131f2b6a1cd9be15bf8b8f9650c6f651d9b9382a09bb04be8bf2eb0ae",
+   "score": 0.9043
+  },
+  {
+   "item_id": "db5f9dfd61fdff523bcfb175be57eed3",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "c19c385701cc6e25d465121d2f3b27fbf04c93e6eeb0aabbdea75c0b98cc1629",
+   "score": 0.9196
+  },
+  {
+   "item_id": "de5691346bbe18ae59c07f1c04a85292",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "28b9b5598016caa09e52191095c2a6cf8bb01cc332c6960801020cd8ce34530c",
+   "score": 0.9096
+  },
+  {
+   "item_id": "decf7b72b1be7f9cdf6cdeeabd0c0f74",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "3112456692fa575b1c1f31a0f7f9a8f4fa0e8cbbe299678a8b9cb7d84aaafc1f",
+   "score": 0.9795
+  },
+  {
+   "item_id": "e1186f322b23f803ee72fac3522b3543",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "cf479fa65e44004678ea34687f14d00ba92054f6a5695fe00bf426bbfe929aff",
+   "score": 0.9107
+  },
+  {
+   "item_id": "e19f0092fb94c0b0fae15de57db878f7",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "f1ca4fa7e30de3493a48586a1276270d3dc9694f365cbce69fcd40fb54ed3fe5",
+   "score": 0.9021
+  },
+  {
+   "item_id": "e20301554daecc8537d5b44b9f31725d",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "9347779d8bda844401dd72298b99ab07fdbad1714c8255a17fb97038f3efb68b",
+   "score": 0.9122
+  },
+  {
+   "item_id": "e629be717e8c74b54c3bfd7a5520f8e4",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "9a77ddd615a14ebcea00bd5207c3fb829e1fcccb57caa0ff89f8a93158f2f60e",
+   "score": 0.9088
+  },
+  {
+   "item_id": "e6c5ba6e71879c5714e43ef1bec0f49c",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc3837c69b2589c42c0c99f6eaaec375227abf889f4074bc594f06ca36bb89a8",
+   "score": 0.9128
+  },
+  {
+   "item_id": "ea6d1d3ace2154074e41229733268d49",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "0a5b17959d4397fc8ebf0e1c53bcfa7afb3188002a67b2cd39fe9b48f064a2d4",
+   "score": 0.905
+  },
+  {
+   "item_id": "ea9c35a6c17b9834de083c27ecbae052",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "18ad871c29a74a95e0d8c589a1eeaf4ec9f0677c1e315e2fa7bc548ebe4bc61e",
+   "score": 0.9353
+  },
+  {
+   "item_id": "f0bfb4d93f8e8195ef85a5e97c5c06de",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "bc3837c69b2589c42c0c99f6eaaec375227abf889f4074bc594f06ca36bb89a8",
+   "score": 0.9033
+  },
+  {
+   "item_id": "f656565f055fc2f8e0a78d910b7a8ce6",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "512f98804eb2e16434082a81c7245aa675717b2140cbe74faeadf4a27ce7ba72",
+   "score": 0.9424
+  },
+  {
+   "item_id": "f7416b3c562b4c8f89c3a3330ae87392",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "cf09ba60aed8ebc388dcb217972888a1f205fd3a8be390af56a09148b26eb8d1",
+   "score": 0.9065
+  },
+  {
+   "item_id": "ff65349081bb8ece7b92230d2ef80ecd",
+   "method": "embedding",
+   "source": "SPROUT",
+   "source_id": "a712959d2d1dc0f35cdc7067ae7311c8910b9b2f1a6fe4f5cd6ae1125e731ea5",
+   "score": 0.9008
+  }
+ ]
+}

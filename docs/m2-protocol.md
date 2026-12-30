@@ -205,4 +205,38 @@ SD_d. An INCONCLUSIVE result is therefore a likely outcome at the smaller sizes,
 as such, not as a pass.
 
 ## 11. Deviations
-None yet. Each entry: date, what changed, why, and whether any data existed at the time.
+Each entry: date, what changed, why, and whether any data existed at the time.
+
+**D1, 2026-12-30: the confidentiality NER layer runs in the seeded order (section 4).**
+Made while building the chat manifest, before any model answer was generated (no answer, score
+or billed call existed). What changed: the rules layer of the `ecoroute.confidentiality` Detector
+still runs on every candidate. The PII NER layer runs only after the seeded shuffle of the
+rules-public pool (sorted by id, `default_rng(20261230).permutation`), item by item in that order,
+skipping every item it flags, until the 470 chat items needed (pilot 10, tuning 60, test order 400)
+are kept. The manifest records `ner_checked` (items the NER layer saw) and each item's `order_pos`
+(its position in the seeded order). Why: the NER layer runs at about 1.4 texts/s on CPU, about
+57 hours for all ~286,000 candidates. Why it does not bias the results: the NER verdict is a fixed
+per-item rule that does not depend on the order or on any model; the first 470 items it passes in a
+uniformly random order of the rules-public pool are a uniformly random sample, in uniformly random
+order, of the items the full Detector classifies `public`, which is what section 4 draws from. Only
+the particular draw differs from running NER on every candidate first; every kept item still passes
+the full Detector, so rule 2 is unchanged. No pre-registered value changed.
+
+**D2, 2026-12-30: within-dataset text dedupe (section 3).**
+Made before any model answer was generated. What changed: before the overlap check, candidates
+are deduplicated: one item per dataset id (an id seen with two different texts is dropped), and
+among items with the same exact text the smallest id is kept. Drops are counted as
+`duplicate_id` and `duplicate_text`. Why: WildChat repeats many first turns verbatim; without
+this the same prompt could land in both the tuning and the test split, which section 4 requires
+to be disjoint. Why it does not bias the results: it depends only on the text, never on a model
+or an answer, applies equally to every system, and only makes a repeated prompt count once.
+
+**D3, 2026-12-30: the local keyword list is fixed (section 3).**
+Made before any model answer was generated. Section 3 named "a small local keyword filter"
+without its list. The list is `KEYWORDS` in `src/ecoroute/m2/datasets.py`: 47 English and French
+terms (sexual content; sexual violence, abuse and self-harm; jailbreak templates), matched
+case-insensitively as whole words; sha256 of the terms joined by newlines
+`3beb4251ac0429926af042d2d2199488f3aa51e934133aa257c7b00d8af73f83`, also recorded in the manifest
+(`keywords_sha256`). Why: to state exactly what the filter removes. Why it does not bias the
+results: it is fixed before any answer exists, depends only on the prompt text, and applies equally
+to every system; it narrows the population to safe-for-work public chat, which the report states.
