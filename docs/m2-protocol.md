@@ -267,3 +267,27 @@ The feature is 1 then, else 0. Why: to state exactly what the regressor measures
 bias the results: it is fixed before any answer exists, depends only on the prompt text, never on a
 model or an answer, and applies equally to every candidate model and grid point. No pre-registered
 value changed.
+
+**D7, 2026-12-30: call outcomes the protocol does not cover (sections 5 and 6).**
+Made while writing the run harness (`src/ecoroute/m2/harness.py`), before any model answer was
+generated (no paid call has been made; only fake providers have run). Section 5 fixes the retries
+and section 6 the parse retry, but is silent on these outcomes, now fixed as follows:
+(a) a reply that stopped at its token limit (Anthropic `stop_reason` "max_tokens", OpenRouter
+`finish_reason` "length") is kept and graded as it is, never continued or re-asked; it is
+recorded with status `ok` and `error_kind` `stop_at_limit`, and counted;
+(b) one judge attempt is retried on HTTP 429, 5xx or a timeout like any call (at most 2 retries,
+each its own record and reservation); if every HTTP attempt of a judge call fails, the answer
+is ungraded (q = 0, counted) without using the parse retry, which stays for replies that arrive
+but do not parse;
+(c) a billed judge reply whose reasoning or output tokens pass the bound the spending guard
+reserved (`reasoning_within_bound`, 2,000 + 2,000) stops the whole run (exit 5), since the guard's
+cap would no longer be hard;
+(d) an OpenRouter Auto reply served by a model outside `allowed_models` stops the whole run
+(exit 5);
+(e) an attempt that was in flight when an earlier process ended is counted as an attempt
+(`timeout_unconfirmed`, `in_flight_at_resume`, held at its worst case) and retried within the
+same limit of 3 attempts; it is never sent again under the same call id. A connection lost
+without an HTTP status is held the same way but not retried (it is not a timeout).
+Why: each case needed one fixed rule before any answer exists. Why it does not bias the results:
+the rules depend on call outcomes only, never on which system made the call, and apply equally
+to every system. No pre-registered value changed.
