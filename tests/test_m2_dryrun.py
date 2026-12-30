@@ -119,6 +119,7 @@ def dry(tmp_path_factory):
     mp.setattr(socket.socket, "connect", refuse)
     mp.setattr(socket, "create_connection", refuse)
     mp.setattr(socket, "getaddrinfo", refuse)
+    mp.setattr(m2_run, "ANSWER_ROOT", out.parent)  # test-only answer root (a tmp dir)
     try:
         with contextlib.redirect_stdout(buf):
             code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(out)], environ=env)
@@ -287,14 +288,18 @@ def _score(item, ep, model, q, split="test"):
 
 
 def world(easy_frac: float, e_policy: str, n_chat: int = 40, n_code: int = 20,
-          ungraded: tuple[str, str] | None = None, retry: str | None = None):  # fmt: skip
+          ungraded: tuple[str, str] | None = None, retry: str | None = None,
+          code: tuple[float, str] | None = None):  # fmt: skip
     """Synthetic test-split records. Easy items: every model is good. Hard items: Haiku fails,
     Sonnet and Opus are good. E ("smart") picks Haiku on easy items and Sonnet on hard ones;
-    E ("opus") always picks Opus. The unchanged router always picks Opus; Auto serves Sonnet."""
+    E ("opus") always picks Opus. The unchanged router always picks Opus; Auto serves Sonnet.
+    `code` = (easy_frac, e_policy) for the code endpoint only (default: the chat ones)."""
     calls, scores = [], []
     rows = {"fixed_router": [], "unchanged_router": []}
-    for ep, n, good in (("chat", n_chat, 8 / 9), ("code", n_code, 1.0)):
-        k = round(easy_frac * n)
+    code_frac, code_policy = code or (easy_frac, e_policy)
+    for ep, n, good, frac, policy in (("chat", n_chat, 8 / 9, easy_frac, e_policy),
+                                      ("code", n_code, 1.0, code_frac, code_policy)):  # fmt: skip
+        k = round(frac * n)
         for i in range(n):
             item, easy = f"{ep}-{i:03d}", i < k
             q = {HAIKU: good if easy else 0.0, SONNET: good, OPUS: good}
@@ -309,7 +314,7 @@ def world(easy_frac: float, e_policy: str, n_chat: int = 40, n_code: int = 20,
                     calls.append(_call(item, ep, JUDGE, cost=0.02, tag=f":{m}"))
             calls.append(_call(item, ep, AUTO, cost=COST[SONNET]))
             scores.append(_score(item, ep, AUTO, q[SONNET]))
-            pick = (HAIKU if easy else SONNET) if e_policy == "smart" else OPUS
+            pick = (HAIKU if easy else SONNET) if policy == "smart" else OPUS
             for name, m in (("fixed_router", pick), ("unchanged_router", OPUS)):
                 qq = 0.0 if ungraded == (item, m) else q[m]
                 cost = COST[m] + (0.0005 if retry == item else 0.0)
@@ -384,6 +389,34 @@ def test_inconclusive_fixture(cfg):
         assert v not in rep["statement"]
 
 
+# Mixed outcomes: chat is primary; code can only block a pass by failing (protocol section 10).
+# Expected overall written out by hand, and checked against schema.overall_verdict too.
+MIXED = [
+    # (chat easy_frac, policy, n_chat), (code easy_frac, policy, n_code), chat, code, overall
+    ((0.5, "smart", 40), (0.5, "opus", 20), "PASS", "FAIL", "FAIL"),
+    ((0.3, "smart", 20), (0.5, "smart", 20), "INCONCLUSIVE", "PASS", "INCONCLUSIVE"),
+    ((0.5, "smart", 40), (0.3, "smart", 10), "PASS", "INCONCLUSIVE", "PASS"),
+]
+
+
+@pytest.mark.parametrize(("chat_w", "code_w", "chat_o", "code_o", "overall"), MIXED)
+def test_mixed_chat_and_code_outcomes(cfg, chat_w, code_w, chat_o, code_o, overall):
+    assert overall_verdict(chat_o, code_o) == overall  # the table follows the protocol rule
+    rep = build(cfg, world(chat_w[0], chat_w[1], n_chat=chat_w[2], n_code=code_w[2],
+                           code=code_w[:2]))  # fmt: skip
+    check_rule_from_schema(rep)
+    assert rep["endpoints"]["chat"]["outcome"] == chat_o
+    assert rep["endpoints"]["code"]["outcome"] == code_o
+    assert rep["overall"] == overall
+    st, md = rep["statement"], rpt.render_markdown(rep)
+    assert st.startswith(f"Overall {overall}") and f"**Overall verdict: {overall}**" in md
+    if overall == "PASS":  # the savings statement is there only on an overall PASS
+        assert "measured saving of" in st and "R = " in st and "90% CI" in st
+    else:
+        assert "measured saving" not in st and "R = " not in st
+        assert "measured saving" not in md
+
+
 def test_costs_are_billed_answer_attempts_and_ungraded_counts(cfg):
     w = world(0.5, "smart", ungraded=("chat-030", SONNET), retry="chat-001")
     rep = build(cfg, w)
@@ -452,15 +485,57 @@ def test_mde_uses_the_runs_actual_size(cfg):
 
 def test_write_report_files_and_dry_run_refused_under_reports(cfg, tmp_path):
     rep = build(cfg, world(0.5, "smart"))
-    md, js = rpt.write_report(rep, tmp_path, "main-100-2026-12-30", ROOT / "reports")
+    reports = tmp_path / "reports"  # a tmp stand-in for reports/: a broken refusal writes here
+    md, js = rpt.write_report(rep, tmp_path / "main", "main-100-2026-12-30", reports)
     assert md.name == "main-100-2026-12-30.md" and json.loads(js.read_text())["overall"] == "PASS"
     dry = dict(rep, dry_run=True, not_a_result=True)
-    target = ROOT / "reports" / "m2" / "never-created"
+    target = reports / "m2" / "never-created"
     with pytest.raises(rpt.ReportError, match="never goes under reports"):
-        rpt.write_report(dry, target, "x", ROOT / "reports")
-    assert not target.exists()
-    md, _ = rpt.write_report(dry, tmp_path, "x", ROOT / "reports")
+        rpt.write_report(dry, target, "x", reports)
+    assert not reports.exists()
+    md, _ = rpt.write_report(dry, tmp_path / "dry", "x", reports)
     assert md.name == "x-DRY-RUN.md"
+
+
+def _tree(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+
+@pytest.mark.parametrize("where", ["reports/m2/dr", "reports", "elsewhere", "m2/../outside"])
+def test_dry_run_refuses_a_data_dir_under_reports_or_outside_data_m2(
+    tmp_path, monkeypatch, capsys, where
+):
+    # tmp stand-ins for data/m2/ and reports/: a broken refusal never touches the real repo.
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path / "m2")
+    monkeypatch.setattr(m2_run, "REPORTS_ROOT", tmp_path / "reports")
+    real_reports = reports_hashes()
+    env = SpyEnv()
+    data_dir = tmp_path / where
+    code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(data_dir)], environ=env)
+    out = capsys.readouterr().out
+    assert code == hs.EXIT_USAGE and out.startswith("refused:")
+    assert ("never be under reports/" in out) == where.startswith("reports")
+    assert "dry run," not in out and env.read == []  # no stage ran, no key read
+    assert _tree(tmp_path) == []  # nothing written anywhere, not even the directory
+    assert reports_hashes() == real_reports
+
+
+def test_dry_run_refuses_a_state_file_under_reports(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path / "m2")
+    monkeypatch.setattr(m2_run, "REPORTS_ROOT", tmp_path / "reports")
+    code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(tmp_path / "m2" / "d"),
+                        "--state", str(tmp_path / "reports" / "s.json")], environ=SpyEnv())
+    assert code == hs.EXIT_USAGE and "state file must never be under reports/" in (
+        capsys.readouterr().out)
+    assert _tree(tmp_path) == []
+
+
+def test_real_reports_dir_is_refused_for_the_dry_run():
+    # The real roots, checked without running anything.
+    assert m2_run.output_refusal(ROOT / "reports" / "m2" / "dr", None)
+    assert m2_run.output_refusal(ROOT / "data" / "m2" / "dryrun" / "x",
+                                 ROOT / "reports" / "s.json")  # fmt: skip
+    assert m2_run.output_refusal(ROOT / "data" / "m2" / "dryrun" / "x", None) is None
 
 
 def test_model_labels_and_deviations_parser():

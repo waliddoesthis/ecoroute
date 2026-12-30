@@ -15,8 +15,9 @@ from ANTHROPIC_API_KEY and OPENROUTER_API_KEY only after every check passed, nev
 tuner on its records (with a stand-in router: the real decision code, synthetic predictions), a
 fake pilot-split stage standing in for the test split, the offline replay of both routers and the
 report (ecoroute.m2.report), all under the records directory (default data/m2/dryrun/<stamp>/,
-gitignored), marked DRY RUN / NOT A RESULT. A paid stage refuses (exit 2) a --data-dir outside
-data/m2/ (gitignored), since answer text is written there.
+gitignored), marked DRY RUN / NOT A RESULT. Every stage, the dry run too, refuses (exit 2,
+before any stage runs or any file is written) a --data-dir outside data/m2/ (gitignored), since
+answer text is written there, and a --data-dir or --state under reports/.
 
 --main also needs the tuned fixed router (systems.fixed_router.tuned_params) and the frozen
 artifact with its pre-registered sha256 before any call (exit 4 otherwise). When the stage is done
@@ -41,16 +42,34 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
-# Answer text of a paid stage is written only under this gitignored directory (rule 3).
+# Answer text (paid stages and the dry run) is written only under this gitignored directory
+# (rule 3); nothing of a run is ever written under the committed reports/ except the main report.
 ANSWER_ROOT = ROOT / "data" / "m2"
+REPORTS_ROOT = ROOT / "reports"
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(Path(root).resolve())
+    except OSError:
+        return False
 
 
 def inside_answer_root(path: Path) -> bool:
     """True if `path` (resolved, symlinks followed) is inside ANSWER_ROOT."""
-    try:
-        return Path(path).resolve().is_relative_to(ANSWER_ROOT.resolve())
-    except OSError:
-        return False
+    return _inside(path, ANSWER_ROOT)
+
+
+def output_refusal(out: Path, state: Path | None) -> str | None:
+    """Why the records directory `out` or the guard state file cannot be used (None if they can):
+    the records directory must be inside ANSWER_ROOT, and neither may be under REPORTS_ROOT.
+    Checked before any stage runs and before any file is written."""
+    for what, path in (("records directory", out), ("state file", state)):
+        if path is not None and _inside(path, REPORTS_ROOT):
+            return f"the {what} must never be under reports/ (records are not a report)"
+    if not inside_answer_root(out):
+        return "the records directory must be inside data/m2/ (gitignored; answer text)"
+    return None
 
 
 def _max_usd(text: str) -> float:
@@ -98,6 +117,10 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
     cfg = hs.dry_run_config(cfg)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
     out = args.data_dir or ROOT / "data/m2/dryrun" / stamp
+    why = output_refusal(out, args.state)
+    if why:
+        print(f"refused: {why}")
+        return hs.EXIT_USAGE
     state = args.state or out / "guard_state.json"
     try:  # no credit purchase in a dry run: no card fee
         guard = SpendGuard(args.max_usd, state, openrouter_fee_rate=0, openrouter_fee_min_usd=0)
@@ -146,7 +169,7 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
         run_id="m2-dry-run", protocol_path=ROOT / cfg["protocol_doc"], dry_run=True,
         guard_summary=guard.summary(), judge_prices=hs.JUDGE_PRICES, notes=notes,
     )  # fmt: skip
-    md, _ = rpt.write_report(rep, out, "report-DRY-RUN", ROOT / "reports")
+    md, _ = rpt.write_report(rep, out, "report-DRY-RUN", REPORTS_ROOT)
     ep = rep["endpoints"]
     print(f"report (DRY RUN, not a result): {md}")
     print(f"dry-run verdict: chat {ep['chat']['outcome']}, code {ep['code']['outcome']}, overall "
@@ -215,8 +238,9 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
 
     run = stage if stage != "main" else f"main-{args.size}"
     out = args.data_dir or ROOT / cfg["paths"]["answers"] / run
-    if not inside_answer_root(out):  # answer text never leaves the gitignored data/m2/
-        print("refused: the records directory of a paid stage must be inside data/m2/")
+    why = output_refusal(out, args.state)  # answer text never leaves the gitignored data/m2/
+    if why:
+        print(f"refused: {why}")
         return hs.EXIT_USAGE
     blockers = hs.stage_blockers(cfg, stage, args.size)
     if blockers:

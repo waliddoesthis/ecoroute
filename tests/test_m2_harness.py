@@ -303,7 +303,8 @@ def test_stage_blockers_cover_prices_auto_shape_and_size(cfg, monkeypatch):
     assert hs.stage_blockers(cfg, "dry-run") == []
 
 
-def test_dry_run_cli_end_to_end_bills_nothing(tmp_path, capsys, no_network):
+def test_dry_run_cli_end_to_end_bills_nothing(tmp_path, capsys, no_network, monkeypatch):
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path)  # test-only answer root
     code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(tmp_path / "d")],
                        environ=SpyEnv())  # fmt: skip
     out = capsys.readouterr().out
