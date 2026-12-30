@@ -41,7 +41,7 @@ number-theory proof:
    chance of a correct answer.
 4. Under the default `balanced` profile, the cheapest model at or above the 0.91
    threshold wins: gemini-3.8-flash. Its estimated price for this prompt, at catalog
-   list prices, is 81% below claude-opus-5-5's (an estimate for one request, not a
+   list prices, is below claude-opus-5-5's (an estimate for one request, not a
    measured saving).
 
 The same prompt goes to claude-opus-5-5 under `quality` and to gpt-6-luna under `eco`.
