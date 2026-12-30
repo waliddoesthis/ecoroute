@@ -108,6 +108,7 @@ PROVIDERS = ("anthropic", "openrouter")
 STATUSES = ("ok", "timeout_unconfirmed", "error")
 USAGE_SOURCES = {"anthropic": "anthropic.usage", "openrouter": "openrouter.usage"}
 GRADERS = ("judge", "tests", "ungraded")
+OUTCOMES = ("PASS", "FAIL", "INCONCLUSIVE")
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -268,13 +269,29 @@ def endpoint_verdict(
     cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
     fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
 ) -> tuple[str, str]:
-    """(F*, outcome) for one endpoint, from the CIs of D_F and R_F for every fixed model."""
+    """(F*, outcome) for one endpoint, from the CIs of D_F and R_F for every fixed model.
+
+    Both dicts must have exactly the models of `fixed_order` as keys, and `fallback` must be one of
+    them: a missing or unknown model raises instead of silently changing F*."""
+    order = list(fixed_order)
+    if not order or len(set(order)) != len(order):
+        raise ValueError(f"fixed_order must be non-empty and without repeats: {order!r}")
+    if fallback not in order:
+        raise ValueError(f"fallback {fallback!r} is not in fixed_order")
+    for name, ci in (("d_ci", d_ci), ("r_ci", r_ci)):
+        if not isinstance(ci, dict) or set(ci) != set(order):
+            got = sorted(ci) if isinstance(ci, dict) else type(ci).__name__
+            raise ValueError(f"{name} must have exactly the fixed models {order!r}, got {got!r}")
     f_star = select_reference(d_ci, fixed_order, delta, fallback)
     return f_star, verdict(d_ci[f_star], r_ci[f_star], delta, cost_ratio_max)
 
 
 def overall_verdict(chat: str, code: str) -> str:
-    """Chat is primary; code can only block a pass by failing."""
+    """Chat is primary; code can only block a pass by failing. Each input must be one of
+    OUTCOMES: anything else raises instead of becoming INCONCLUSIVE."""
+    for name, v in (("chat", chat), ("code", code)):
+        if not isinstance(v, str) or v not in OUTCOMES:
+            raise ValueError(f"{name} outcome must be one of {OUTCOMES}, got {v!r}")
     if chat == "FAIL" or code == "FAIL":
         return "FAIL"
     if chat == "PASS":
