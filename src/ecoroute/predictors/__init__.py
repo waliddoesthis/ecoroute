@@ -11,13 +11,13 @@ from ecoroute.predictors.neural import (
 
 __all__ = [
     "Anchor",
-    "CatalogPredictor",
     "CalibratedPredictor",
+    "CatalogPredictor",
     "EnsemblePredictor",
     "IRTPredictor",
     "KNNPredictor",
-    "MatrixFactorizationPredictor",
     "MLPPredictor",
+    "MatrixFactorizationPredictor",
     "ModelMeanPredictor",
     "Predictor",
     "cost_matrix",

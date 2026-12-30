@@ -10,7 +10,11 @@ Writes two things into Claude Code's settings.json (~/.claude/settings.json, or
   env.ANTHROPIC_BASE_URL       every Claude Code request goes through the gateway
   hooks.UserPromptSubmit       ecoroute_hook.py shows the routing decision for each prompt
 With --key, the gateway access key is sent as X-EcoRoute-Key (ANTHROPIC_CUSTOM_HEADERS).
-Your Anthropic key or Claude login is used as before and passed through to Anthropic.
+Credentials. A local gateway (on your own machine) passes the credential Claude Code
+already uses through to Anthropic unchanged. A hosted gateway (--url to someone else's
+server) accepts provider API keys only: set ANTHROPIC_API_KEY to your own Anthropic API
+key; a Claude.ai login (OAuth token) is refused with HTTP 401. EcoRoute changes which
+model a request is billed on, so a flat-rate plan does not get a smaller bill.
 """
 
 from __future__ import annotations
@@ -64,7 +68,11 @@ def apply(settings: dict, url: str | None, key: str | None, remove: bool) -> dic
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:8080", help="gateway address")
-    parser.add_argument("--key", help="gateway access key, for a hosted gateway")
+    parser.add_argument(
+        "--key",
+        help="gateway access key, for a hosted gateway (which also needs your own "
+        "ANTHROPIC_API_KEY and refuses Claude.ai logins)",
+    )
     parser.add_argument("--project", action="store_true", help="write .claude/settings.json here")
     parser.add_argument("--settings", type=Path, help="settings file to edit (overrides both)")
     parser.add_argument("--remove", action="store_true", help="take EcoRoute out again")

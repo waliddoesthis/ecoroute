@@ -30,8 +30,13 @@ To update after a new release, use **Settings → Factory rebuild**.
 
 ## Use it
 
+The Space is a hosted gateway: it accepts provider API keys only. Claude Code users set
+`ANTHROPIC_API_KEY` to their own Anthropic API key; a Claude.ai login (OAuth token) is
+refused with HTTP 401 and nothing is forwarded.
+
 ```bash
 # Claude Code
+export ANTHROPIC_API_KEY=sk-ant-api...   # your own key
 curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh \
   | bash -s -- --url https://<user>-<space>.hf.space --key <access key>
 ```

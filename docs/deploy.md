@@ -4,7 +4,7 @@ There are three ways to use EcoRoute. Pick the first one that fits.
 
 | You want | Run | What it installs |
 |---|---|---|
-| To use an EcoRoute API someone hosts | `install.sh --url URL --key KEY` | Claude Code settings and a small hook (Python standard library only) |
+| To use an EcoRoute API someone hosts (with your own provider API key) | `install.sh --url URL --key KEY` | Claude Code settings and a small hook (Python standard library only) |
 | Your own gateway on your machine | `install.sh` (or `install.sh --docker`) | The gateway in a venv (CPU PyTorch) or in Docker, plus the Claude Code settings |
 | To host the API for other people | `docker compose up -d` with hosted mode on | The gateway in Docker, behind HTTPS |
 
@@ -16,6 +16,13 @@ curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install
 # Run your own
 curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh | bash
 ```
+
+**Local or hosted.** A gateway on your own machine (local mode, the second row) forwards
+the credential Claude Code already uses, unchanged, to Anthropic (see
+[claude-code.md](claude-code.md)). A gateway that serves other people (hosted mode, the
+first and third rows) accepts provider API keys only. EcoRoute changes which model a
+request is billed on, so it is useful when you pay per token; a flat-rate plan does not
+get a smaller bill.
 
 Running `install.sh` again updates everything with `git pull`. `install.sh --remove` takes
 EcoRoute out of Claude Code.
@@ -36,11 +43,16 @@ export ECOROUTE_ACCESS_KEYS="key-for-alice,key-for-bob"   # who may use it
 ECOROUTE_ARGS=--caller-keys docker compose up -d
 ```
 
-Hosted mode changes three things:
+Hosted mode changes four things:
 
+- **Provider API keys only.** A hosted gateway refuses Claude.ai subscription credentials
+  (OAuth tokens, sent as `Authorization: Bearer`) with HTTP 401 and forwards nothing.
+  The token is not logged or echoed. Anthropic does not allow a third party to route or
+  handle these credentials. A request with no API key at all also gets a 401.
 - **Everyone pays with their own provider key, and the server's keys are never used.**
-  Claude Code sends its user's Anthropic key or login as usual, and the gateway passes it
-  on. OpenAI-format apps send one header per provider they use, such as
+  Claude Code users set `ANTHROPIC_API_KEY` (an Anthropic API key from the Console), and
+  Claude Code sends it as `x-api-key`. OpenAI-format apps send one header per provider
+  they use, such as
   `X-Provider-Key-OpenAI: sk-...` or `X-Provider-Key-Google: ...`. The router only picks
   among providers the caller sent a key for. Keys are used for that one request and never
   stored.
@@ -67,6 +79,7 @@ client.chat.completions.create(model="ecoroute/auto", messages=[...])
 # Claude Code, or any Anthropic SDK app
 export ANTHROPIC_BASE_URL=https://YOUR-ECOROUTE-HOST
 export ANTHROPIC_CUSTOM_HEADERS="X-EcoRoute-Key: YOUR_ACCESS_KEY"
+export ANTHROPIC_API_KEY=sk-ant-api...   # your own Anthropic API key
 ```
 
 ### Where to host it

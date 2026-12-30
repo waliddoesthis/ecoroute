@@ -71,7 +71,7 @@ Pattern seen across sources: **a local or private-cloud open model for sensitive
 | DeepSeek V4 Pro | $1.32 | $3.96 | Same caveat; weights are MIT, can be self-hosted instead |
 | Mistral Small 4 | $0.15 | $0.60 | EU provider; open weights |
 
-**Price spread: the cheapest capable model is ~100× cheaper than the most expensive** (GPT-6 Luna output $0.50 vs. Fable 5.1 / GPT-6 Astra $50). That spread is the money EcoRoute saves.
+**Price spread: the cheapest capable model is ~100× cheaper than the most expensive** (GPT-6 Luna output $0.50 vs. Fable 5.1 / GPT-6 Astra $50). That spread is what routing can act on; how much of it EcoRoute saves has not been measured on these models.
 
 ---
 

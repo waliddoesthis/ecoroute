@@ -90,6 +90,30 @@ def test_policy_header_moves_to_premium():
     assert backend.calls == ["premium"]  # only P=0.95 clears tau=0.85
 
 
+def test_provider_failure_text_is_never_logged_or_returned(caplog, monkeypatch):
+    # An exception's text can carry an upstream error body that quotes the prompt.
+    marker = "prompt-marker-kestrel-7731"
+
+    class Leaky(FakeBackend):
+        async def complete(self, model, body):
+            if model["name"] in self.fail:
+                self.calls.append(model["name"])
+                raise RuntimeError(f"upstream said: {marker}")
+            return await super().complete(model, body)
+
+    with caplog.at_level("DEBUG"):
+        r = chat(make_client(Leaky(fail={"cheap"})), "what is 2+2?")
+    assert r.status_code == 200 and "cheap failed (RuntimeError)" in caplog.text
+    assert marker not in caplog.text
+    import ecoroute.gateway.app as app_module
+
+    monkeypatch.setattr(app_module, "_fallback", lambda *a: None)
+    with caplog.at_level("DEBUG"):
+        r = chat(make_client(Leaky(fail={"cheap"})), "what is 2+2?")
+    assert r.status_code == 502 and "cheap failed: RuntimeError" in r.text
+    assert marker not in r.text and marker not in caplog.text
+
+
 def test_provider_failure_falls_back_to_an_allowed_model():
     backend = FakeBackend(fail={"cheap"})
     r = chat(make_client(backend), "hello")

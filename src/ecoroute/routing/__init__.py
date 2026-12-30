@@ -10,8 +10,8 @@ from ecoroute.routing.decision import (
 )
 
 __all__ = [
-    "PROFILE_TOLERANCE",
     "PROFILES",
+    "PROFILE_TOLERANCE",
     "Candidate",
     "Decision",
     "NoAllowedModel",

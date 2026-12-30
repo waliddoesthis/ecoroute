@@ -8,13 +8,17 @@ explanation is the decision itself, not a story told afterwards:
 3. Cost and energy: among those, take the lowest cost + lambda_energy * energy.
    If none reaches tau, take the allowed model most likely to succeed, or the cheapest
    one within the profile's fallback margin of it.
+4. Switching (a conversation already warm on a model): stay on the warm model unless the
+   expected saving of moving beats the cost of moving (see Router._switch). Staying only
+   picks among the models step 2 or 3 accepted, after the clearance rule.
 
 P(correct) per model comes from a predictor; this module does not care which one.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import math
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +26,7 @@ from typing import Any
 import yaml
 
 from ecoroute.confidentiality import Classification, Detector, Level
+from ecoroute.routing.pricing import CACHE_TTL_SECONDS, RequestCost, RequestTokens, request_cost
 
 
 class NoAllowedModel(RuntimeError):
@@ -93,9 +98,56 @@ class Candidate:
     allowed: bool
     qualifies: bool = False
     excluded_because: str | None = None
+    # The token-price part of cost_usd, with what it rests on (pricing.RequestCost).
+    cost: RequestCost | None = None
+    # The input tokens this model was priced on: the request's, with the part of the cached
+    # prefix probably warm in this model's cache moved from cache writes to cache reads.
+    tokens: RequestTokens | None = None
+    # Cache reads assumed because this model's cache is probably warm (an estimate).
+    warm_reads: int = 0
 
     def score(self, policy: Policy) -> float:
         return self.cost_usd + policy.lambda_energy * self.energy_wh
+
+
+@dataclass(frozen=True)
+class SwitchCheck:
+    """The switching rule's numbers for one turn (USD, estimates; see Router._switch).
+
+    current: the model whose cache is probably warm for this conversation; target: the
+    model the choice would move to. saving: expected saving over `turns` turns on target;
+    move: cost of moving, target's cache write (write) plus the expected cost of the
+    return to current: at p_soon, within current's cache lifetime, rewriting what follows
+    its first breakpoint (ret_soon); at p_return - p_soon, later, a cold rewrite (ret).
+    stayed: the rule kept current. forced: why the move was made whatever it costs
+    ("clearance" or "quality"). run: earlier turns in a row, newest first, that accepted
+    target; away / seen: earlier turns that did not accept target, of those looked at.
+    window: turns on target after which a return still finds current warm, from
+    gap_seconds a turn (observed, or SWITCH_TURN_SECONDS assumed), age_seconds since
+    current's cache was last read or written (observed, or one gap assumed) and the
+    cache ttl."""
+
+    current: str
+    target: str
+    stayed: bool
+    forced: str | None = None
+    saving: float = 0.0
+    move: float = 0.0
+    write: float = 0.0
+    ret: float = 0.0
+    p_return: float = 0.0
+    turns: float = 0.0
+    away: int = 0
+    seen: int = 0
+    run: int = 0
+    p_soon: float = 0.0
+    ret_soon: float = 0.0
+    window: int = 0
+    gap_seconds: float = 0.0
+    gap_observed: bool = False
+    ttl: str = "5m"
+    age_seconds: float = 0.0
+    age_observed: bool = False
 
 
 @dataclass
@@ -110,6 +162,11 @@ class Decision:
     below_floor: bool = False
     # Milliseconds per stage of the decision, filled in by EcoRoute.route().
     timings_ms: dict[str, float] = field(default_factory=dict)
+    # The models this request accepted (cleared, and meeting the quality bar or in the
+    # below-floor fallback set): names only, kept as the conversation's history.
+    acceptable: tuple[str, ...] = ()
+    # The switching rule's numbers, when the conversation was warm on another model.
+    switch: SwitchCheck | None = None
 
     @property
     def chosen(self) -> Candidate:
@@ -167,14 +224,51 @@ class Router:
         p_success: Mapping[str, float],
         context: Mapping | None = None,
         in_tokens: int | None = None,
-        out_tokens: int = 500,
+        out_tokens: int | None = None,
         policy: str | Policy | None = None,
         scan_text: str | None = None,
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
+        tokens: RequestTokens | None = None,
+        out_source: str | None = None,
+        warm: Mapping[str, int] | None = None,
+        history: Sequence[Collection[str]] | None = None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
+        warm_age: Mapping[str, float] | None = None,
+        warm_ttl: Mapping[str, str] | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
+
+        out_tokens: output tokens assumed for the cost; None means DEFAULT_OUT_TOKENS.
+        out_source: where out_tokens came from, for the explanation: the request field it
+        was read from ("max_tokens", "max_completion_tokens", taken as all used), or None
+        (the default when out_tokens is None, else "given by the caller").
+
+        tokens: the request's input tokens (whole request, cache split, how counted); it
+        replaces in_tokens. Without either, input is estimated as characters / 4 of the
+        scanned text. Every cost in the explanation is labelled an estimate.
+
+        warm: model name -> tokens of the request's cached prefix probably still in that
+        model's prompt cache (gateway.sessions, an estimate). Those tokens are priced as
+        cache reads on that model; every other model pays the cached prefix as a cache write
+        (a cold cache). None means the cache state is not tracked (all assumed cold); {}
+        means it is tracked and no model is warm. It changes prices only: clearance and
+        the quality floor are applied exactly as without it.
+
+        history: the models each earlier turn of this conversation accepted
+        (Decision.acceptable, oldest first), for the switching rule's chance of a return.
+        None or empty means no history: a return is then taken as likely, so the rule stays.
+        turn_seconds: the conversation's observed seconds between turns (None: the
+        SWITCH_TURN_SECONDS assumption), for whether a return finds the warm model's cache
+        still alive. stable_prefix: tokens of the cached prefix through the request's first
+        breakpoint (the system prompt in Claude Code), which a return within the cache
+        lifetime still reads; None or 0 prices any return as a cold rewrite. warm_age:
+        model name -> seconds since that model last read or wrote this conversation's cache
+        (gateway.sessions); a model left out is assumed refreshed one turn gap ago.
+        warm_ttl: model name -> the TTL of that model's own cache entries ("5m" or "1h",
+        gateway.sessions); a model left out is assumed to hold the request's TTL.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -185,9 +279,15 @@ class Router:
         Raises NoAllowedModel when nothing is cleared for the prompt.
         """
         pol = Policy.parse(policy, self.profiles) if policy is not None else self.policy
+        out_tokens, out_note = output_basis(out_tokens, out_source)
         text = prompt if scan_text is None else scan_text
-        if in_tokens is None:
-            in_tokens = max(1, len(text) // 4)  # rough: about 4 characters per token
+        if tokens is None:
+            if in_tokens is None:  # rough: about 4 characters per token
+                tokens = RequestTokens(
+                    max(1, len(text) // 4), method="characters / 4 of the prompt"
+                )
+            else:
+                tokens = RequestTokens(in_tokens, estimated=False, method="given by the caller")
         # A caller may pass a classification it computed alongside the prediction.
         conf = classification or self.detector.classify(text, context)
         pool = self.catalog
@@ -197,7 +297,7 @@ class Router:
             pool = [m for m in self.catalog if m["name"] in keep]
             if models_reason:
                 steps.append(f"Choice limited to {len(pool)} models: {models_reason}.")
-        cands = [self._candidate(m, conf.level, p_success, in_tokens, out_tokens) for m in pool]
+        cands = [self._candidate(m, conf.level, p_success, tokens, out_tokens, warm) for m in pool]
         allowed = [c for c in cands if c.allowed]
         steps.insert(0, _confidentiality_step(conf, len(allowed), len(cands)))
         if not allowed:
@@ -217,31 +317,43 @@ class Router:
             f"models are predicted to succeed."
         )
 
+        steps.append(_cost_step(tokens, out_tokens, warm, cands))
         if qualified:
+            acceptable = qualified
             best = min(qualified, key=lambda c: (c.score(pol), -(c.p_success or 0)))
-            steps.append(_choice_step(best, allowed))
+            head = _choice_step(best, allowed)
         else:
             top = max(allowed, key=lambda c: (c.p_success or -1, -c.score(pol)))
-            best = top
+            best, acceptable = top, [top]
             if top.p_success is not None and pol.fallback_margin > 0:
-                near = [
+                acceptable = [
                     c for c in allowed
                     if c.p_success is not None
                     and c.p_success >= top.p_success - pol.fallback_margin - 1e-12
                 ]  # fmt: skip
-                best = min(near, key=lambda c: (c.score(pol), -(c.p_success or 0)))
+                best = min(acceptable, key=lambda c: (c.score(pol), -(c.p_success or 0)))
             if best is top:
-                steps.append(
+                head = (
                     f"No allowed model reaches tau, so {best.name} was chosen as the most "
                     f"likely to succeed (P={_fmt_p(best.p_success)}, {_fmt_cost(best.cost_usd)})."
                 )
             else:
-                steps.append(
+                head = (
                     f"No allowed model reaches tau. {best.name} (P={_fmt_p(best.p_success)}, "
                     f"{_fmt_cost(best.cost_usd)}) was chosen as the cheapest within "
                     f"{pol.fallback_margin:.2f} of the most likely, {top.name} "
                     f"(P={_fmt_p(top.p_success)}, {_fmt_cost(top.cost_usd)})."
                 )
+        check = self._switch(
+            best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix,
+            warm_age, warm_ttl,
+        )  # fmt: skip
+        if check is not None and check.stayed:
+            best = next(c for c in cands if c.name == check.current)
+            head = _switch_text(check, best)
+        elif check is not None:
+            head += " " + _switch_text(check, best)
+        steps.append(head + _basis(best, tokens, out_tokens, out_note))
 
         known = [p for p in p_success.values() if p is not None]
         difficulty = 1 - sum(known) / len(known) if known else None
@@ -254,10 +366,143 @@ class Router:
             confidentiality=conf,
             steps=steps,
             below_floor=not qualified,
+            acceptable=tuple(c.name for c in acceptable),
+            switch=check,
         )
 
-    def _candidate(self, m, level, p_success, in_tokens, out_tokens) -> Candidate:
-        cost, energy, estimated = self.true_cost(m, in_tokens, out_tokens)
+    def _switch(
+        self,
+        target: Candidate,
+        acceptable: list[Candidate],
+        cands: list[Candidate],
+        tokens: RequestTokens,
+        out_tokens: int,
+        history: Sequence[Collection[str]] | None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
+        warm_age: Mapping[str, float] | None = None,
+        warm_ttl: Mapping[str, str] | None = None,
+    ) -> SwitchCheck | None:
+        """The switching rule: stay on the model the conversation is warm on, or move.
+
+        current (A) = the candidate with the most cache reads assumed warm. None (no rule,
+        the normal choice stands) when no candidate is warm or A is already the choice
+        (target, B). Forced moves, whatever they cost: A is not cleared for this request
+        (rule 2), or A is not among the acceptable models (the quality bar, or the
+        below-floor fallback set). Otherwise, per-turn USD costs, output capped at
+        SWITCH_OUT_TOKENS:
+            a_warm, a_cold: A with its warm reads / with the cached prefix written cold
+            a_soon: A reading only the stable prefix (through its first breakpoint)
+            b_now: B this turn (its cache as it is); b_warm: B warm on A's prefix
+            r        = earlier turns in a row (newest first, of the last
+                       SWITCH_HISTORY_TURNS) that accepted B
+            q        = 1 / (r + 2)          (chance a turn needs A again; rule of
+                                             succession, a uniform prior: r = 0 gives 1/2)
+            W        = ceil((TTL - age) / gap) - 1
+                                            (turns on B after which a return still finds
+                                             A's cache alive, clamped to 0..H; see below)
+            p_soon   = 1 - (1 - q)^W        (the return comes within A's cache lifetime)
+            p_return = 1 - (1 - q)^H        (B is left again within H turns)
+            turns    = (1 - (1 - q)^H) / q  (expected turns on B, this one included)
+            saving   = turns * (a_warm - b_warm)
+            move     = (b_now - b_warm) + p_soon * (a_soon - a_warm)
+                       + (p_return - p_soon) * (a_cold - a_warm)
+            move to B only if r >= SWITCH_MIN_RUN and saving > SWITCH_MARGIN * move;
+            otherwise stay on A.
+        H = SWITCH_HORIZON_TURNS. A's cache was last read or written age seconds ago and
+        lives TTL seconds (the TTL of A's own entries, warm_ttl[A]: an entry keeps the TTL
+        it was written with, so a 1h request reading A's 5m entries still finds them gone
+        5 minutes on; without warm_ttl, the request's cache TTL), so a return after j turns
+        on B finds it alive when age + j * gap < TTL; with age >= TTL, W = 0 and any return
+        is cold.
+        age = warm_age[A] (observed by the gateway) or, without it, one gap (assumed: the
+        previous turn read A, so W = ceil(TTL / gap) - 2). gap = turn_seconds (observed by
+        the gateway) or SWITCH_TURN_SECONDS (assumed). A pause before this turn thus
+        shortens W: a user who resumes just before A expires finds little of its lifetime
+        left for a return. Within that lifetime only the stable
+        prefix is taken as still readable: the breakpoint on the last message looks back
+        only 20 positions, which a few turns on B can outgrow, so what follows the first
+        breakpoint is priced as rewritten (this errs toward a higher move cost). Tokens the
+        turns on B add are written on A whether it stays or returns, so they are not part of
+        the move. Later than the lifetime, the return is a cold rewrite. Every number is
+        an estimate."""
+        hot = [c for c in cands if c.warm_reads > 0]
+        if not hot:
+            return None
+        cur = max(hot, key=lambda c: (c.warm_reads, -c.cost_usd))
+        if cur.name == target.name:
+            return None
+        if not cur.allowed:
+            return SwitchCheck(cur.name, target.name, stayed=False, forced="clearance")
+        if cur.name not in {c.name for c in acceptable}:
+            return SwitchCheck(cur.name, target.name, stayed=False, forced="quality")
+        entries = {m["name"]: m for m in self.catalog}
+        out = min(out_tokens, SWITCH_OUT_TOKENS)
+
+        def usd(c: Candidate, t: RequestTokens) -> float:
+            m = entries[c.name]
+            price = request_cost(
+                m, t.uncached_in, t.cache_read, t.cache_write, out, cache_ttl=t.cache_ttl
+            ).usd
+            return self._full_cost(m, price, out)[0]
+
+        def reading(n: int) -> RequestTokens:
+            n = max(0, min(n, tokens.cache_write))
+            return replace(
+                tokens, cache_read=tokens.cache_read + n, cache_write=tokens.cache_write - n
+            )
+
+        reads = min(cur.warm_reads, tokens.cache_write)
+        a_warm, a_cold = usd(cur, cur.tokens or tokens), usd(cur, tokens)
+        a_soon = usd(cur, reading(min(stable_prefix or 0, reads)))
+        b_now, b_warm = usd(target, target.tokens or tokens), usd(target, reading(reads))
+        past = list(history or [])[-SWITCH_HISTORY_TURNS:]
+        away = sum(1 for names in past if target.name not in names)
+        run = 0
+        for names in reversed(past):
+            if target.name not in names:
+                break
+            run += 1
+        q = 1 / (run + 2)
+        observed = turn_seconds is not None and turn_seconds > 0
+        gap = float(turn_seconds) if observed else SWITCH_TURN_SECONDS
+        ttl = (warm_ttl or {}).get(cur.name) or tokens.cache_ttl
+        ttl = ttl if ttl in CACHE_TTL_SECONDS else "5m"
+        aged = (warm_age or {}).get(cur.name)
+        age_observed = aged is not None and aged >= 0
+        age = float(aged) if age_observed else gap
+        left = CACHE_TTL_SECONDS[ttl] - age
+        window = max(0, min(SWITCH_HORIZON_TURNS, math.ceil(left / gap) - 1)) if left > 0 else 0
+        p_soon = 1 - (1 - q) ** window
+        p_return = 1 - (1 - q) ** SWITCH_HORIZON_TURNS
+        turns = p_return / q
+        write = max(0.0, b_now - b_warm)
+        ret, ret_soon = max(0.0, a_cold - a_warm), max(0.0, a_soon - a_warm)
+        saving = turns * (a_warm - b_warm)
+        move = write + p_soon * ret_soon + (p_return - p_soon) * ret
+        pays = saving > 0 and saving > SWITCH_MARGIN * move
+        return SwitchCheck(
+            cur.name, target.name, stayed=not (pays and run >= SWITCH_MIN_RUN),
+            saving=saving, move=move, write=write, ret=ret, p_return=p_return, turns=turns,
+            away=away, seen=len(past), run=run, p_soon=p_soon, ret_soon=ret_soon,
+            window=window, gap_seconds=gap, gap_observed=observed, ttl=ttl,
+            age_seconds=age, age_observed=age_observed,
+        )  # fmt: skip
+
+    def _candidate(
+        self, m, level, p_success, tokens: RequestTokens, out_tokens, warm=None
+    ) -> Candidate:
+        reads = min(max(0, int((warm or {}).get(m["name"], 0))), tokens.cache_write)
+        if reads:
+            tokens = replace(
+                tokens, cache_read=tokens.cache_read + reads,
+                cache_write=tokens.cache_write - reads,
+            )  # fmt: skip
+        price = request_cost(
+            m, tokens.uncached_in, tokens.cache_read, tokens.cache_write, out_tokens,
+            cache_ttl=tokens.cache_ttl, tokens_estimated=tokens.estimated,
+        )  # fmt: skip
+        cost, energy, estimated = self._full_cost(m, price.usd, out_tokens)
         clearance = Level.parse(m.get("clearance", "public"))
         allowed = clearance >= level
         return Candidate(
@@ -268,12 +513,16 @@ class Router:
             energy_estimated=estimated,
             allowed=allowed,
             excluded_because=None if allowed else f"clearance {clearance} < prompt level {level}",
+            cost=price,
+            tokens=tokens,
+            warm_reads=reads,
         )
 
     def true_cost(self, m: Mapping[str, Any], in_tokens: int, out_tokens: int):
         """(USD, Wh, energy_is_estimate) for one answer from model m.
 
-        No model is free. An API model costs its token price. A self-hosted model (one with
+        No model is free. An API model costs its token price (pricing.request_cost, all
+        input uncached, with its price tier for long prompts). A self-hosted model (one with
         a `hosting` block) costs the electricity its GPU draws while generating, plus the
         hardware's hourly cost spread over that time:
             seconds = out_tokens / tokens_per_second
@@ -281,10 +530,10 @@ class Router:
             USD     = Wh / 1000 * usd_per_kwh + gpu_usd_per_hour * seconds / 3600
         Measured Wh per 1K tokens, when present, replaces the wattage estimate.
         """
-        price = (
-            in_tokens * m.get("price_in_per_mtok", 0.0)
-            + out_tokens * m.get("price_out_per_mtok", 0.0)
-        ) / 1e6
+        return self._full_cost(m, request_cost(m, in_tokens, out=out_tokens).usd, out_tokens)
+
+    def _full_cost(self, m: Mapping[str, Any], price: float, out_tokens: int):
+        """true_cost from the token price already computed: adds hosting and energy."""
         energy_cfg = m.get("energy") or {}
         wh_per_1k = energy_cfg.get("wh_per_1k_out")
         measured = wh_per_1k is not None and energy_cfg.get("source") == "measured"
@@ -304,17 +553,175 @@ class Router:
         return price, wh, not measured
 
 
+# Output tokens assumed when the request sets no limit (max_tokens or the like).
+DEFAULT_OUT_TOKENS = 500
+
+# The switching rule (Router._switch). Each value is an assumption, not a measurement;
+# billed usage from Milestone 2 is what can replace them.
+# The saving must exceed the cost of moving by this factor before a warm conversation
+# moves: token counts are estimated as characters / 4 (off by tens of percent on code)
+# and the turns and return chance are guesses, so a smaller edge counts as unclear
+# ("when the saving is unclear, stay"). 2.0 was picked on simulated sessions (tests/
+# test_switching.py, estimated prices, not billed usage): against 1.5 it cut moves in
+# mixed easy/hard sessions at about the same estimated total cost. Not measured.
+SWITCH_MARGIN = 2.0
+# At most this many further turns are counted as saving after a move (an agent task runs
+# a handful to tens of requests); fewer are expected when a return is likely.
+SWITCH_HORIZON_TURNS = 10
+# Earlier turns of the conversation kept for the chance of a return. The chance falls with
+# the run of recent turns that accepted the new model (q = 1 / (run + 2)), so this bounds
+# how low it can go: 1 / 52 after 50 turns in a row. Names only, per conversation.
+SWITCH_HISTORY_TURNS = 50
+# Earlier turns in a row that must have accepted the new model before a warm conversation
+# moves by choice. With fewer (no history, or one of the last two turns needed another
+# model) the return is likely and the saving unclear, so it stays: this is what stops a
+# session that alternates easy and hard turns from moving on every easy one. 2 rather
+# than 1 was picked on the same simulated sessions as SWITCH_MARGIN (an assumption, not
+# measured): a lone easy turn between hard ones no longer triggers a move.
+SWITCH_MIN_RUN = 2
+# Seconds between turns assumed when the conversation has no observed timing yet (an agent
+# loop sends a request every few seconds; a person types for longer). A larger gap means
+# fewer turns inside the cache lifetime, so a dearer return.
+SWITCH_TURN_SECONDS = 60.0
+# Output tokens counted in the saving: max_tokens is a ceiling, not what an answer uses,
+# and a saving that needs the whole ceiling would be overstated. The default is used.
+SWITCH_OUT_TOKENS = DEFAULT_OUT_TOKENS
+# Request fields an output count can be read from; each is a ceiling, assumed all used.
+OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
+
+
+def output_basis(out_tokens: int | None, source: str | None = None) -> tuple[int, str]:
+    """(output tokens, where they came from as text) for the price basis (rule 1)."""
+    if out_tokens is None:
+        return DEFAULT_OUT_TOKENS, "default; no max_tokens given"
+    if source in OUTPUT_LIMIT_FIELDS:
+        return out_tokens, f"{source}, all used"
+    return out_tokens, source or "given by the caller"
+
+
+def output_tokens(body: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    """(out_tokens, out_source) read from a request body: the first output limit it sets
+    (as int(), so a bad value raises ValueError as before), or (None, None) for the
+    default."""
+    for name in OUTPUT_LIMIT_FIELDS:
+        if body.get(name):
+            return int(body[name]), name
+    return None, None
+
+
 def _fmt_p(p: float | None) -> str:
     return "unknown" if p is None else f"{p:.2f}"
 
 
 def _fmt_cost(usd: float) -> str:
-    return f"${usd:.5f}"
+    return f"estimated ${usd:.5f}"
+
+
+def _cost_step(
+    tokens: RequestTokens,
+    out_tokens: int,
+    warm: Mapping[str, int] | None = None,
+    cands: list[Candidate] | None = None,
+) -> str:
+    """The baseline every cost in the explanation rests on (rule 1: estimates say so)."""
+    text = (
+        f"Costs are estimates, not measured: each model is priced on the same request, "
+        f"{tokens.describe()}, plus {out_tokens:,} output tokens assumed, at catalog prices."
+    )
+    if not tokens.cache_write:
+        return text
+    hot = [c for c in cands or [] if c.warm_reads]
+    if warm is None:
+        text += (
+            " The model's cache state is not known, so the cached prefix is priced as a "
+            "cold cache write on every model."
+        )
+    elif not hot:
+        text += (
+            " No model has served this conversation's cached prefix within the cache "
+            "lifetime, so the cache is assumed cold and the prefix is priced as a cold "
+            "cache write on every model."
+        )
+    else:
+        names = ", ".join(f"{c.name} ({c.warm_reads:,} tokens)" for c in hot)
+        text += (
+            f" Cache state estimated from this conversation's earlier turns: cache warm on "
+            f"{names} (estimated), priced there as cache reads; every other model is priced "
+            f"with a cold cache write for the cached prefix."
+        )
+    return text
+
+
+def _basis(c: Candidate, tokens: RequestTokens, out_tokens: int, out_note: str) -> str:
+    """What the chosen model's price rests on, short enough for X-EcoRoute-Reason (the
+    header carries only this step, so it repeats the main assumptions of _cost_step)."""
+    how = "estimated as characters / 4" if tokens.estimated else tokens.method
+    priced = c.tokens or tokens
+    if c.warm_reads:
+        cache = f"cache warm on {c.name} (estimated): {c.warm_reads:,} cache reads"
+        if priced.cache_write:
+            cache += f", {priced.cache_write:,} cache writes"
+    elif priced.cache_read:
+        cache = f"{priced.cache_read:,} cache reads assumed"
+    else:
+        cache = "cache assumed cold"
+    parts = [
+        f"{tokens.total:,} input tokens {how}",
+        f"assumes {out_tokens:,} output tokens ({out_note})",
+        cache,
+    ]
+    if c.cost is not None:
+        parts += c.cost.basis
+    # Output tokens are always assumed, so the price is always an estimate.
+    return f" Price basis (estimate): {'; '.join(parts)}."
 
 
 def _confidentiality_step(conf: Classification, n_allowed: int, n_total: int) -> str:
     why = "; ".join(conf.reasons()[:3]) or "no sensitive content found"
     return f"Confidentiality: {conf.level} ({why}). {n_allowed} of {n_total} models are cleared."
+
+
+def _switch_text(s: SwitchCheck, chosen: Candidate) -> str:
+    """The switching rule's outcome as text (estimates, with their baseline)."""
+    if s.forced == "clearance":
+        return (
+            f"Moved off {s.current} (cache probably warm): it is not cleared for this "
+            f"content, and clearance is absolute, so the move is made whatever it costs."
+        )
+    if s.forced == "quality":
+        return (
+            f"Moved off {s.current} (cache probably warm): it does not meet the quality "
+            f"bar, and a warm model is kept only when it does."
+        )
+    pays = s.saving > 0 and s.saving > SWITCH_MARGIN * s.move
+    gap = (
+        f"{s.gap_seconds:.0f} s a turn, {'observed' if s.gap_observed else 'assumed'}; "
+        f"last read {s.age_seconds:.0f} s ago, {'observed' if s.age_observed else 'assumed'}"
+    )
+    numbers = (
+        f"estimated saving ${s.saving:.5f} over {s.turns:.1f} likely turns on {s.target} "
+        f"(output counted as at most {SWITCH_OUT_TOKENS:,} tokens) "
+        f"{'exceeds' if pays else 'is not above'} {SWITCH_MARGIN:g} x the estimated "
+        f"move cost ${s.move:.5f} ({s.target} cache write ${s.write:.5f} + return to "
+        f"{s.current} at p={s.p_return:.2f}: within its {s.ttl} cache lifetime, p={s.p_soon:.2f} "
+        f"({s.window} turns at {gap}), rewriting past its first breakpoint ${s.ret_soon:.5f}, "
+        f"later cold ${s.ret:.5f}; the last {s.run} earlier turns in a row accepted {s.target})"
+    )
+    if s.run < SWITCH_MIN_RUN:
+        few = (
+            f"no earlier turn in a row accepted {s.target}"
+            if s.run == 0
+            else f"only {s.run} earlier turn{'s' if s.run != 1 else ''} in a row accepted {s.target} "
+            f"(the rule asks for {SWITCH_MIN_RUN})"
+        )
+        numbers = f"{few}, so a return is likely and the saving unclear ({numbers})"
+    why = f"{numbers}. Baseline: staying on {s.current}."
+    if s.stayed:
+        return (
+            f"Stayed on {s.current}, cache warm (estimated; P={_fmt_p(chosen.p_success)}, "
+            f"{_fmt_cost(chosen.cost_usd)}), rather than move to {s.target}: {why}"
+        )
+    return f"Moved from warm {s.current}: {why}"
 
 
 def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
@@ -326,5 +733,9 @@ def _choice_step(best: Candidate, allowed: list[Candidate]) -> str:
     priciest = max(allowed, key=lambda c: c.cost_usd)
     if priciest is not best and priciest.cost_usd > 0:
         saved = 100 * (1 - best.cost_usd / priciest.cost_usd)
-        text += f" {saved:.0f}% cheaper than the priciest allowed model, {priciest.name}."
+        text += (
+            f" Estimated {saved:.0f}% cheaper than the priciest allowed model, {priciest.name} "
+            f"({_fmt_cost(priciest.cost_usd)}), for this same request; an estimate, "
+            f"not a measured saving."
+        )
     return text

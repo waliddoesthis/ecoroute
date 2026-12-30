@@ -160,7 +160,7 @@ def test_calibration_fixes_a_miscalibrated_predictor(data):
 
 
 def test_ensemble_averages_members(data):
-    (X_tr, Y_tr, _, _), (X_te, Y_te, _, _) = data
+    (X_tr, Y_tr, _, _), (X_te, _Y_te, _, _) = data
     a = KNNPredictor(k=32).fit(X_tr, Y_tr, MODELS)
     b = ModelMeanPredictor().fit(X_tr, Y_tr, MODELS)
     ens = EnsemblePredictor.of_fitted([a, b], weights=[3, 1])

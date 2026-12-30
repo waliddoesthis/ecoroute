@@ -4,10 +4,12 @@
 Claude Code runs this before every prompt it sends. It asks the gateway's /route endpoint
 for the decision (no model is called) and prints one line in Claude Code, for example:
 
-    EcoRoute: claude-haiku-4-5 (easy, 75% cheaper than claude-opus-5-5)
+    EcoRoute: claude-haiku-4-5 (easy, est. 75% cheaper than claude-opus-5-5,
+    typed prompt only, list prices)
 
-The gateway does the actual routing when Claude Code sends the request, so this hook only
-informs: it never blocks or changes a prompt, and it stays silent if the gateway is down.
+The percentage is an estimate from the typed prompt alone, at list prices. The gateway
+does the actual routing on the whole request (X-EcoRoute-Model has its choice), so this
+hook only informs: it never blocks or changes a prompt, and it stays silent if the gateway is down.
 Standard library only. Gateway address: ECOROUTE_URL, else ANTHROPIC_BASE_URL.
 """
 
@@ -30,7 +32,8 @@ def summary(d: dict) -> str:
     priciest = max(allowed, key=lambda c: c.get("cost_usd") or 0, default=None)
     if chosen and priciest and priciest["name"] != chosen["name"] and priciest["cost_usd"]:
         saved = 100 * (1 - chosen["cost_usd"] / priciest["cost_usd"])
-        bits.append(f"{saved:.0f}% cheaper than {priciest['name']}")
+        bits.append(f"est. {saved:.0f}% cheaper than {priciest['name']}")
+        bits.append("typed prompt only, list prices")
     return f"EcoRoute: {d['model']}" + (f" ({', '.join(bits)})" if bits else "")
 
 

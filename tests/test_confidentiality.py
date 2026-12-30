@@ -238,7 +238,7 @@ def test_scan_many_matches_scan_and_batches_pipeline_calls():
 
         def __call__(self, chunks, batch_size=1):
             calls.append(len(chunks) if isinstance(chunks, list) else 1)
-            one = lambda c: [  # noqa: E731
+            one = lambda c: [
                 {"entity_group": "EMAIL", "score": 0.9, "start": i, "end": i + 5}
                 for i in [c.find("a@b.c")]
                 if i >= 0

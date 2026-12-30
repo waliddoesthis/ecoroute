@@ -9,9 +9,12 @@ The gateway and the Python SDK both sit on top of this.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +25,7 @@ from ecoroute.confidentiality import Classification
 from ecoroute.predictors import CatalogPredictor, Predictor
 from ecoroute.predictors.local import LocalOutcomes
 from ecoroute.routing import Decision, Policy, Router, tuned_profiles
+from ecoroute.routing.pricing import RequestTokens
 
 
 class EcoRoute:
@@ -55,6 +59,11 @@ class EcoRoute:
             self.catalog, policy=policy, profiles=tuned_profiles(self.taus, self.margins)
         )
         self._encoder = None
+        # Prompt embeddings by SHA-256 of the prompt (the text is not kept): an agent's
+        # turns share one human prompt while the request around it grows, so the prompt
+        # is embedded once; p_success is still predicted on every call (it is cheap).
+        self._embeddings: OrderedDict[bytes, np.ndarray] = OrderedDict()
+        self._embeddings_lock = threading.Lock()
         # Run the privacy check beside the embedding. It only pays when the two models sit
         # on different devices (e.g. PII model on CPU, encoder on GPU): sharing one GPU,
         # they slow each other down and the total got longer than doing them in turn
@@ -101,6 +110,21 @@ class EcoRoute:
             np.float32
         )
 
+    EMBEDDING_CACHE_SIZE = 2000
+
+    def _prompt_embedding(self, prompt: str) -> np.ndarray:
+        key = hashlib.sha256(prompt.encode()).digest()
+        with self._embeddings_lock:
+            if (x := self._embeddings.get(key)) is not None:
+                self._embeddings.move_to_end(key)
+                return x
+        x = self.embed([prompt])[0]
+        with self._embeddings_lock:
+            self._embeddings[key] = x
+            while len(self._embeddings) > self.EMBEDDING_CACHE_SIZE:
+                self._embeddings.popitem(last=False)
+        return x
+
     def predict(self, prompt: str) -> dict[str, float]:
         return self.predictor.predict_one(self.embed([prompt])[0])
 
@@ -117,15 +141,31 @@ class EcoRoute:
         self,
         prompt: str,
         context: Mapping | None = None,
-        out_tokens: int = 500,
+        out_tokens: int | None = None,
         policy: str | Policy | None = None,
         scan_text: str | None = None,
         classification: Classification | None = None,
         models: Collection[str] | None = None,
         models_reason: str | None = None,
+        tokens: RequestTokens | None = None,
+        out_source: str | None = None,
+        warm: Mapping[str, int] | None = None,
+        history: Sequence[Collection[str]] | None = None,
+        turn_seconds: float | None = None,
+        stable_prefix: int | None = None,
+        warm_age: Mapping[str, float] | None = None,
+        warm_ttl: Mapping[str, str] | None = None,
     ) -> Decision:
         """classification: a privacy result the caller already computed (the check is
-        skipped). models / models_reason: see Router.decide."""
+        skipped). models / models_reason: see Router.decide. tokens: the whole request's
+        input tokens for the cost (see Router.decide); the quality score still reads only
+        prompt. out_tokens / out_source: the output tokens assumed and where they came from
+        (see Router.decide; None uses the default, said so in the explanation). warm: the
+        models whose prompt cache is probably warm for this request (see Router.decide).
+        history, turn_seconds, stable_prefix, warm_age, warm_ttl: what earlier turns of
+        the conversation accepted, their pace, the stable cached prefix, how long ago each
+        warm model's cache was last read and its entries' own TTL, for switching
+        (Router.decide)."""
         text = prompt if scan_text is None else scan_text
         t0 = time.perf_counter()
         if classification is not None:
@@ -135,7 +175,7 @@ class EcoRoute:
         else:
             conf = _Done(_timed(self.router.detector.classify, text, context))
         t_privacy = time.perf_counter()
-        x = self.embed([prompt])[0]
+        x = self._prompt_embedding(prompt)
         t_embed = time.perf_counter()
         p_success = self.predictor.predict_one(x)
         if self.local is not None:
@@ -153,6 +193,14 @@ class EcoRoute:
             classification=classification,
             models=models,
             models_reason=models_reason,
+            tokens=tokens,
+            out_source=out_source,
+            warm=warm,
+            history=history,
+            turn_seconds=turn_seconds,
+            stable_prefix=stable_prefix,
+            warm_age=warm_age,
+            warm_ttl=warm_ttl,
         )
         t_decide = time.perf_counter()
         graph = self.graph()
@@ -168,7 +216,7 @@ class EcoRoute:
         if self.local is not None and (note := self.local.explain(x, decision.model)):
             decision.steps.insert(len(decision.steps) - 1, note)
         t_end = time.perf_counter()
-        ms = lambda a, b: 1000 * (b - a)  # noqa: E731
+        ms = lambda a, b: 1000 * (b - a)
         decision.timings_ms = {
             "privacy": privacy_ms,  # overlaps embed and predict when parallel_privacy
             "embed": ms(t_privacy, t_embed),

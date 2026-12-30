@@ -24,11 +24,11 @@ takes three steps:
 The response headers report the chosen model, the sensitivity level, the predicted
 difficulty and the reason for the choice.
 
-**Main result.** On 4,295 held-out SPROUT test prompts, the default profile cost 69.7% less
-than always using GPT-4o. Its accuracy changed by -0.27 percentage points (90% CI -0.99
-to +0.43). The [Results](#results) section gives the full results and their scope.
-
-![Cost saved vs always using GPT-4o, per profile](docs/img/savings.svg)
+**No saving is claimed yet.** The [Results](#results) section reports the research
+evaluation on public benchmark prompts, with its baseline and scope. It used the
+benchmark's model pool and dataset prices, not current models or billed usage, so it is
+not a measured saving for today's models. Cost figures the gateway shows per request are
+estimates at catalog list prices.
 
 ### One request, step by step
 
@@ -40,7 +40,9 @@ number-theory proof:
 3. Through those paths and the 32 most similar past prompts, it predicts each model's
    chance of a correct answer.
 4. Under the default `balanced` profile, the cheapest model at or above the 0.91
-   threshold wins: gemini-3.8-flash, 81% cheaper than claude-opus-5-5.
+   threshold wins: gemini-3.8-flash. Its estimated price for this prompt, at catalog
+   list prices, is below claude-opus-5-5's (an estimate for one request, not a
+   measured saving).
 
 The same prompt goes to claude-opus-5-5 under `quality` and to gpt-6-luna under `eco`.
 
@@ -60,19 +62,26 @@ drawn from that file by `scripts/draw_decision.py`.
   any tool with a custom base URL: set the base URL to the gateway and use
   `model="ecoroute/auto"`.
 - **A shared, hosted API.** One person runs the gateway in Docker. Everyone else runs one
-  command and pays with their own provider keys. See [docs/deploy.md](docs/deploy.md).
+  command and pays with their own provider API keys. A hosted gateway accepts API keys
+  only and refuses Claude.ai logins (OAuth tokens) with HTTP 401. See
+  [docs/deploy.md](docs/deploy.md).
 - **Your own work.** Grade some answers on your own prompts, or tell the gateway's
   `/feedback` endpoint whether an answer was good, then run `scripts/retrain.py`. The
   router fits itself to your work and checks the result on held-out prompts first
   ([Retrain on your data](#retrain-on-your-own-data)).
 
 ```bash
-# Use a hosted EcoRoute API from Claude Code
+# Use a hosted EcoRoute API from Claude Code (API keys only)
+export ANTHROPIC_API_KEY=sk-ant-api...   # your own Anthropic API key
 curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh \
   | bash -s -- --url https://YOUR-ECOROUTE-HOST --key YOUR_ACCESS_KEY
 # Or run your own gateway and point Claude Code at it
 curl -fsSL https://raw.githubusercontent.com/waliddoesthis/ecoroute/main/install.sh | bash
 ```
+
+A local gateway passes Claude Code's own credential through unchanged. EcoRoute changes
+which model a request is billed on, so it helps when you pay per token; a flat-rate plan
+does not get a smaller bill.
 
 ## How it works
 
@@ -135,6 +144,10 @@ energy` among them. The margin is chosen on validation data and is 0 except for
 `balanced` (0.02).
 
 ## Results
+
+Research evaluation on public benchmark prompts, against always using GPT-4o, with the
+prices published with the benchmark. These are not measured savings on current models
+or on billed usage; that comparison has not been run yet.
 
 | | |
 |---|---|
@@ -336,8 +349,9 @@ labels and deterministic rules.
 
 ## Limitations
 
-- **Benchmark data.** Savings are measured on public benchmark prompts and published
-  prices. A company's own savings depend on its prompt mix. The intended next step is to
+- **Benchmark data.** The research savings were measured on public benchmark prompts
+  and the benchmark's published prices, against GPT-4o, not on current models or billed
+  usage. A company's own cost depends on its prompt mix. The intended next step is to
   fit the deployed models on internally graded answers
   ([integration guide](docs/enterprise-integration.md#6-rollout)).
 - **Deployed models.** The newer models in the catalog are scored through benchmark

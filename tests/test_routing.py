@@ -81,7 +81,7 @@ def test_self_hosted_models_are_not_free(router):
 def test_hardware_cost_and_measured_energy():
     r = Router([])
     host = {"hosting": {"gpu_watts": 300, "tokens_per_second": 100, "gpu_usd_per_hour": 3.6}}
-    cost, wh, _ = r.true_cost(host, 0, 1000)  # 10 s
+    cost, _wh, _ = r.true_cost(host, 0, 1000)  # 10 s
     assert cost == pytest.approx(300 * 10 / 3600 / 1000 * 0.15 + 0.01)
     measured = {**host, "energy": {"wh_per_1k_out": 0.2, "source": "measured"}}
     assert r.true_cost(measured, 0, 1000)[1:] == (pytest.approx(0.2), False)
