@@ -11,11 +11,21 @@ resumed run can only lower its cap) is required for every paid stage. Paid stage
 while ecoroute.m2.harness.stage_blockers lists anything: code dataset not chosen, OpenRouter Auto
 slugs or request shape not confirmed, size not chosen, prices older than 7 days. Keys are read
 from ANTHROPIC_API_KEY and OPENROUTER_API_KEY only after every check passed, never printed.
---dry-run uses fake providers end to end ($0) and reads no key. A paid stage refuses (exit 2) a
---data-dir outside data/m2/ (gitignored), since answer text is written there.
+--dry-run uses fake providers end to end ($0) and reads no key: a fake tuning stage, the real
+tuner on its records (with a stand-in router: the real decision code, synthetic predictions), a
+fake pilot-split stage standing in for the test split, the offline replay of both routers and the
+report (ecoroute.m2.report), all under the records directory (default data/m2/dryrun/<stamp>/,
+gitignored), marked DRY RUN / NOT A RESULT. A paid stage refuses (exit 2) a --data-dir outside
+data/m2/ (gitignored), since answer text is written there.
 
-Exit codes: 0 done, 2 usage, 3 stopped by the spending guard ("stopped at cap, $X billed"),
-4 refused before any call, 5 hard stop (e.g. a judge reply over the reasoning bound).
+--main also needs the tuned fixed router (systems.fixed_router.tuned_params) and the frozen
+artifact with its pre-registered sha256 before any call (exit 4 otherwise). When the stage is done
+it replays both routers offline and writes the report to reports/m2/main-<size>-<date>.md/.json
+(billed costs, CIs, verdict; ids and hashes only, no text).
+
+Exit codes: 0 done, 1 calls done but the report could not be built (records kept; run again to
+resume and retry the report), 2 usage, 3 stopped by the spending guard ("stopped at cap, $X
+billed"), 4 refused before any call, 5 hard stop (e.g. a judge reply over the reasoning bound).
 """
 
 from __future__ import annotations
@@ -80,6 +90,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
     from ecoroute.m2 import harness as hs
+    from ecoroute.m2 import replay as rp
+    from ecoroute.m2 import report as rpt
     from ecoroute.m2.billing import SpendCapError, SpendGuard
     from ecoroute.m2.clients import AnthropicClient, OpenRouterClient
 
@@ -94,14 +106,98 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
         return hs.EXIT_USAGE
     t_anth, t_or = hs.dry_run_transports()
     timeout = float(cfg["calls"]["timeout_s"])
-    h = hs.Harness(
-        cfg, "dry-run", hs.dry_run_items(), guard, out,
-        anthropic=AnthropicClient("dry-run-key", timeout_s=timeout, transport=t_anth),
-        openrouter=OpenRouterClient("dry-run-key", timeout_s=timeout, transport=t_or),
-        sandbox=hs.DryRunSandbox(), workers=args.workers, fee_rate=0, fee_min_usd=0,
-    )  # fmt: skip
+
+    def harness(stage: str, items: list, where: Path, run_id: str) -> hs.Harness:
+        return hs.Harness(
+            cfg, stage, items, guard, where,
+            anthropic=AnthropicClient("dry-run-key", timeout_s=timeout, transport=t_anth),
+            openrouter=OpenRouterClient("dry-run-key", timeout_s=timeout, transport=t_or),
+            sandbox=hs.DryRunSandbox(), workers=args.workers, fee_rate=0, fee_min_usd=0,
+            run_id=run_id,
+        )  # fmt: skip
+
     print("dry run: fake providers, no network, nothing billed")
-    return h.run()
+    tune_items, items = rpt.dry_run_tuning_items(), hs.dry_run_items()
+    print("dry run, tuning stage (synthetic tuning items, no Auto):")
+    code = harness("tune", tune_items, out / "tune", "m2-dry-run-tune").run()
+    if code != hs.EXIT_OK:
+        return code
+    print("dry run, answer stage (synthetic pilot-split items standing in for the test split):")
+    code = harness("dry-run", items, out, "m2-dry-run").run()
+    if code != hs.EXIT_OK:
+        return code
+
+    manifest = rpt.dry_run_manifest(tune_items + items)
+    eco = rpt.DryRunEco(cfg)
+    params = rpt.dry_run_tune(cfg, manifest, eco, out / "tune" / "records.jsonl", tune_items)
+    params_path = out / "m2-fixed-router-DRY-RUN.yaml"  # never configs/: not tuned on real data
+    rp.write_params(params, params_path)
+    notes = [
+        ("Stand-in router: the real decision code (Router.decide, clearance first) with synthetic "
+        "predictions, not artifacts/router.pt."),
+        (f"Fixed-router parameters: the real tuner on {len(tune_items)} synthetic tuning items "
+        f"(chosen {params['chosen']}), written to {params_path.name} in the records directory, "
+        "never to configs/."),
+        ("Synthetic pilot-split items stand in for the test split: a test-split stage refuses "
+        "until the run-day checks are done."),
+    ]
+    rep = rpt.report_from_run(
+        cfg, out / "records.jsonl", items, manifest, eco, params, split="pilot",
+        run_id="m2-dry-run", protocol_path=ROOT / cfg["protocol_doc"], dry_run=True,
+        guard_summary=guard.summary(), judge_prices=hs.JUDGE_PRICES, notes=notes,
+    )  # fmt: skip
+    md, _ = rpt.write_report(rep, out, "report-DRY-RUN", ROOT / "reports")
+    ep = rep["endpoints"]
+    print(f"report (DRY RUN, not a result): {md}")
+    print(f"dry-run verdict: chat {ep['chat']['outcome']}, code {ep['code']['outcome']}, overall "
+          f"{rep['overall']} (fake providers bill $0, so the cost ratio is undefined)")  # fmt: skip
+    print(f"dry run total billed ${guard.summary()['spent_usd']:.6f}")
+    return hs.EXIT_OK
+
+
+def _main_prerequisites(cfg: dict) -> list[str]:
+    """What the main stage's report needs, checked before any call: the tuned fixed router and
+    the frozen artifact with its pre-registered sha256."""
+    from ecoroute.m2 import replay as rp
+
+    out = []
+    params = ROOT / cfg["systems"]["fixed_router"]["tuned_params"]
+    if not params.is_file():
+        out.append(f"{cfg['systems']['fixed_router']['tuned_params']} is missing (run the tuner "
+                   "on the tuning split first)")  # fmt: skip
+    u = cfg["systems"]["unchanged_router"]
+    art = ROOT / u["artifact"]
+    if not art.is_file():
+        out.append(f"{u['artifact']} is missing")
+    elif rp.sha256_file(art) != u["artifact_sha256"]:
+        out.append(f"{u['artifact']}: sha256 differs from the pre-registered one")
+    return out
+
+
+def _main_report(cfg: dict, run: str, out: Path, items: list, manifest: dict, guard) -> int:
+    from ecoroute.m2 import harness as hs
+    from ecoroute.m2 import replay as rp
+    from ecoroute.m2 import report as rpt
+
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")  # no download: the encoder must be cached
+    try:
+        eco = rp.load_unchanged(cfg, ROOT)
+        params = rp.load_params(ROOT / cfg["systems"]["fixed_router"]["tuned_params"])
+        rep = rpt.report_from_run(
+            cfg, out / "records.jsonl", items, manifest, eco, params, split="test",
+            run_id=f"m2-{run}", protocol_path=ROOT / cfg["protocol_doc"],
+            guard_summary=guard.summary(), judge_prices=hs.JUDGE_PRICES,
+        )  # fmt: skip
+        date = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        md, js = rpt.write_report(rep, ROOT / cfg["paths"]["reports"], f"{run}-{date}",
+                                  ROOT / "reports")  # fmt: skip
+    except (rpt.ReportError, rp.ReplayError, OSError) as err:
+        print(f"calls done; report not written: {type(err).__name__}: {err}")
+        return 1
+    print(f"report: {md.relative_to(ROOT)} and {js.name}")
+    print(f"verdict: chat {rep['endpoints']['chat']['outcome']}, code "
+          f"{rep['endpoints']['code']['outcome']}, overall {rep['overall']}")  # fmt: skip
+    return hs.EXIT_OK
 
 
 def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
@@ -128,6 +224,13 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
         for b in blockers:
             print(f"  - {b}")
         return hs.EXIT_REFUSED
+    if stage == "main":
+        missing = _main_prerequisites(cfg)
+        if missing:
+            print(f"refused: the main stage's report needs ({len(missing)}):")
+            for m in missing:
+                print(f"  - {m}")
+            return hs.EXIT_REFUSED
     manifest = json.loads((ROOT / cfg["paths"]["manifest"]).read_text(encoding="utf-8"))
     items = hs.load_items(cfg, manifest, ROOT / cfg["paths"]["cache"], stage, args.size)
     names = ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
@@ -153,7 +256,10 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
         openrouter=OpenRouterClient(environ[names[1]], timeout_s=timeout),
         sandbox=sandbox, workers=args.workers, run_id=f"m2-{run}",
     )  # fmt: skip
-    return h.run()
+    code = h.run()
+    if stage == "main" and code == hs.EXIT_OK:
+        return _main_report(cfg, run, out, items, manifest, guard)
+    return code
 
 
 if __name__ == "__main__":
