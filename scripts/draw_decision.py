@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from html import escape
 from pathlib import Path
 
@@ -68,19 +69,36 @@ def money(usd: float) -> str:
     return f"${usd * 1000:.2f}" if usd >= 0.00001 else "$0.00"
 
 
-def why(rec: dict) -> str:
-    """The decisive step in one line (the router's own wording is longer)."""
+def priciest(rec: dict) -> str:
+    allowed = [c for c in rec["candidates"] if c["allowed"]]
+    return max(allowed, key=lambda c: c["cost_usd"])["name"]
+
+
+def last_step(rec: dict) -> str:
+    """The router's last step, with any saving percentage replaced by a labelled estimate.
+
+    Rule 1: the figure shows no unmeasured saving percentage.
+    """
+    return re.sub(
+        r"(?:Estimated )?\d+% cheaper than the priciest allowed model, .*$",
+        f"Estimated to cost less than the priciest allowed model, {priciest(rec)}, "
+        "for this request, at list prices.",
+        rec["steps"][-1],
+    )
+
+
+def why(rec: dict) -> list[str]:
+    """The decisive step in two short lines (the router's own wording is longer)."""
     pick = next(c for c in rec["candidates"] if c["name"] == rec["model"])
     if not pick["qualifies"]:
-        return rec["steps"][-1][:150]
-    allowed = [c for c in rec["candidates"] if c["allowed"]]
-    top = max(allowed, key=lambda c: c["cost_usd"])
-    saved = 1 - pick["cost_usd"] / top["cost_usd"]
-    return (
-        f"{rec['model']} is the cheapest model whose predicted P(correct), "
-        f"{pick['p_success']:.2f}, reaches the {rec['profile']} threshold {rec['tau']:.2f}. "
-        f"It costs {saved:.0%} less than {top['name']}."
-    )
+        return [last_step(rec)[:150]]
+    return [
+        (
+            f"{rec['model']} is the cheapest model whose predicted P(correct), "
+            f"{pick['p_success']:.2f}, reaches the {rec['profile']} threshold {rec['tau']:.2f}."
+        ),
+        f"Estimated to cost less than {priciest(rec)} for this request, at list prices.",
+    ]
 
 
 def draw(rec: dict, others: list[dict]) -> str:
@@ -94,7 +112,7 @@ def draw(rec: dict, others: list[dict]) -> str:
         f'viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">',
         '<title id="t">How EcoRoute routed one request</title>',
         f'<desc id="d">Prompt: {escape(rec["prompt"])} Profile {rec["profile"]}, level '
-        f"{rec['level']}. Chosen model {chosen}. {escape(rec['steps'][-1])}</desc>",
+        f"{rec['level']}. Chosen model {chosen}. {escape(last_step(rec))}</desc>",
         f"<style>{STYLE}</style>",
         f'<rect class="bg" width="{W}" height="{H}" rx="10"/>',
         t(32, 44, "How EcoRoute routes one request", "t1", 22, 650),
@@ -239,9 +257,10 @@ def draw(rec: dict, others: list[dict]) -> str:
     out.append(t(tx, y1 + 14, f"threshold {tau:.2f}", "taut", 11, 600, "middle"))
 
     # Why: the decisive step, and the same prompt under the other profiles.
-    out.append(f'<rect class="card" x="32" y="{H - 62}" width="{W - 64}" height="44" rx="10"/>')
-    out.append(t(52, H - 34, "Why:", "t1", 13.5, 650))
-    out.append(t(92, H - 34, why(rec), "t2", 13.5))
+    out.append(f'<rect class="card" x="32" y="{H - 68}" width="{W - 64}" height="60" rx="10"/>')
+    out.append(t(52, H - 44, "Why:", "t1", 13.5, 650))
+    for i, line in enumerate(why(rec)):
+        out.append(t(92, H - 44 + 20 * i, line, "t2", 13.5))
     if others:
         alt = ",  ".join(f"{o['profile']} → {o['model']}" for o in others)
         out.append(t(W - 52, 112, f"Same prompt under the other profiles: {alt}", "t2", 12,
@@ -257,11 +276,13 @@ def main() -> None:
     parser.add_argument("--profile", default="balanced")
     parser.add_argument("--out", type=Path, default=Path("docs/img/decision-example.svg"))
     args = parser.parse_args()
-    recs = [r for r in json.loads(args.decisions.read_text()) if args.prompt in r["prompt"]]
+    decisions = json.loads(args.decisions.read_text(encoding="utf-8"))
+    recs = [r for r in decisions if args.prompt in r["prompt"]]
     rec = next(r for r in recs if r["profile"] == args.profile)
     others = [r for r in recs if r["profile"] != args.profile]
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(draw(rec, others))
+    # UTF-8 with LF on every OS, so the committed figure is byte-identical wherever it is drawn.
+    args.out.write_text(draw(rec, others), encoding="utf-8", newline="\n")
     print(f"saved {args.out}: {rec['prompt']} -> {rec['model']} ({rec['profile']})")
 
 
