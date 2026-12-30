@@ -240,3 +240,5 @@ case-insensitively as whole words; sha256 of the terms joined by newlines
 (`keywords_sha256`). Why: to state exactly what the filter removes. Why it does not bias the
 results: it is fixed before any answer exists, depends only on the prompt text, and applies equally
 to every system; it narrows the population to safe-for-work public chat, which the report states.
+
+**D4, 2026-12-30: a missing detoxify score drops the turn (section 3).** Made before any answer; section 3 is silent on missing scores, so a first turn whose detoxify toxicity is None or not a finite number is dropped and counted as `detoxify_missing` (it cannot be shown below 0.1); it only affects such rows, a re-scan of the cached WildChat revision found 0 of them reaching that filter (6,724 exist, all dropped earlier, by language or length), so the 470 kept items and the manifest are unchanged.

@@ -128,6 +128,17 @@ def test_toxic_redacted_flagged_and_text_filters_are_dropped():
     assert all(set(it.meta) == {"language", "chars"} for it in items)
 
 
+def test_missing_detoxify_score_is_dropped_and_counted():
+    ok = "Please summarise the plot of a classic novel for me."
+    rows = [row("a", ok), row("b", ok + " 1", tox=None), row("c", ok + " 2", tox=float("nan")),
+            row("d", ok + " 3", tox="0.01")]  # fmt: skip
+    sel = ds.Selection()
+    items = ds.wildchat_items(rows, CHAT, sel)
+    assert [it.item_id for it in items] == ["a"]
+    assert sel.dropped == {"detoxify_missing": 3}
+    assert ds.CHAT_REASONS.index("detoxify_missing") < ds.CHAT_REASONS.index("detoxify_toxicity")
+
+
 def test_keyword_filter_matches_whole_words_only():
     assert ds.keyword_hit("this is NSFW")
     assert ds.keyword_hit("C'est un viol.")
@@ -267,7 +278,11 @@ def test_pilot_tuning_test_are_disjoint_and_sized():
     assert len({by_id[i].sha256 for i in ids}) == len(ids)  # no shared text across splits
     assert sel.dropped["duplicate_text"] == 1 and "id999" not in by_id
     assert [r for _, _, r in assigned] == [0, 1, 0, 1, 2, 0, 1, 2, 3, 4]
-    assert sorted(pos.values()) == sorted(pos.values()) and len(pos) == 10
+    # pos is each kept id's position in the seeded order of the pool; nothing is NER-dropped
+    # here, so the split takes the first 10 positions of that order, in order.
+    order = ds.seeded_order(by_id, 20261230)
+    assert pos == {iid: order.index(iid) for iid in ids}
+    assert [pos[i] for i in ids] == list(range(10))
 
 
 def test_dedupe_drops_ambiguous_ids():

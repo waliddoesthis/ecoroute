@@ -24,6 +24,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import pickle
 import re
 import zlib
@@ -80,6 +81,7 @@ CHAT_REASONS = (
     "length",
     "moderation_missing",
     "openai_moderation_flagged",
+    "detoxify_missing",
     "detoxify_toxicity",
     "keyword_filter",
 )
@@ -173,7 +175,12 @@ def wildchat_reason(row: Mapping, chat_cfg: Mapping) -> tuple[str | None, str | 
         return "moderation_missing", text, lang
     if chat_cfg["drop_openai_moderation_flagged"] and oa.get("flagged"):
         return "openai_moderation_flagged", text, lang
-    if float(dx["toxicity"]) >= chat_cfg["detoxify_toxicity_max"]:
+    # A missing score (None, NaN, not a number) cannot show the turn is below the threshold, so
+    # the turn is dropped (conservative; Deviation D4 in docs/m2-protocol.md).
+    tox = dx["toxicity"]
+    if isinstance(tox, bool) or not isinstance(tox, (int, float)) or not math.isfinite(tox):
+        return "detoxify_missing", text, lang
+    if float(tox) >= chat_cfg["detoxify_toxicity_max"]:
         return "detoxify_toxicity", text, lang
     if chat_cfg["local_keyword_filter"] and keyword_hit(text):
         return "keyword_filter", text, lang
