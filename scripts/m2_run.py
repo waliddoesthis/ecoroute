@@ -11,7 +11,8 @@ resumed run can only lower its cap) is required for every paid stage. Paid stage
 while ecoroute.m2.harness.stage_blockers lists anything: code dataset not chosen, OpenRouter Auto
 slugs or request shape not confirmed, size not chosen, prices older than 7 days. Keys are read
 from ANTHROPIC_API_KEY and OPENROUTER_API_KEY only after every check passed, never printed.
---dry-run uses fake providers end to end ($0) and reads no key.
+--dry-run uses fake providers end to end ($0) and reads no key. A paid stage refuses (exit 2) a
+--data-dir outside data/m2/ (gitignored), since answer text is written there.
 
 Exit codes: 0 done, 2 usage, 3 stopped by the spending guard ("stopped at cap, $X billed"),
 4 refused before any call, 5 hard stop (e.g. a judge reply over the reasoning bound).
@@ -30,6 +31,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
+# Answer text of a paid stage is written only under this gitignored directory (rule 3).
+ANSWER_ROOT = ROOT / "data" / "m2"
+
+
+def inside_answer_root(path: Path) -> bool:
+    """True if `path` (resolved, symlinks followed) is inside ANSWER_ROOT."""
+    try:
+        return Path(path).resolve().is_relative_to(ANSWER_ROOT.resolve())
+    except OSError:
+        return False
 
 
 def _max_usd(text: str) -> float:
@@ -53,7 +64,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--state", type=Path, help="spending guard state file (required when paid)")
     p.add_argument("--workers", type=int, default=4, choices=range(1, 17), metavar="1-16")
     p.add_argument("--config", type=Path, default=ROOT / "configs/m2.yaml")
-    p.add_argument("--data-dir", type=Path, help="records directory (default under data/m2/)")
+    p.add_argument("--data-dir", type=Path,
+                   help="records directory (default under data/m2/; paid stages: inside data/m2/)")
     args = p.parse_args(argv)
     if args.main and args.size is None:
         p.error("--main needs --size {100,200,400}")
@@ -105,6 +117,11 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     if stage == "dry-run":
         return _dry_run(args, cfg)
 
+    run = stage if stage != "main" else f"main-{args.size}"
+    out = args.data_dir or ROOT / cfg["paths"]["answers"] / run
+    if not inside_answer_root(out):  # answer text never leaves the gitignored data/m2/
+        print("refused: the records directory of a paid stage must be inside data/m2/")
+        return hs.EXIT_USAGE
     blockers = hs.stage_blockers(cfg, stage, args.size)
     if blockers:
         print(f"refused: {stage} is blocked ({len(blockers)}):")
@@ -124,8 +141,6 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     except SpendCapError as err:
         print(f"refused: {err}")
         return hs.EXIT_USAGE
-    run = stage if stage != "main" else f"main-{args.size}"
-    out = args.data_dir or ROOT / cfg["paths"]["answers"] / run
     timeout = float(cfg["calls"]["timeout_s"])
     sandbox = None
     if any(it.endpoint == "code" for it in items):

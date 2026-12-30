@@ -2,8 +2,8 @@
 
 load_config() reads configs/m2.yaml, checks that the pre-registered values were not changed and
 that the three models exist in the catalog with a clearance that may receive public prompts.
-run_blockers() lists what still stops a paid run (code dataset not chosen, OpenRouter ids not
-confirmed, prices too old, size not chosen).
+run_blockers() lists what still stops a paid run (code dataset not chosen, OpenRouter ids or Auto
+request shape not confirmed, prices too old, size not chosen).
 
 CallRecord is one attempt of one API call (answer or judge). It stores billed usage, never text:
 prompts and answers appear only as sha256 hashes (rule 3). A record with status "ok" and no billed
@@ -101,6 +101,12 @@ PREREGISTERED_SHA256: dict[str, str] = {
 }
 
 STAGES = ("dry-run", "pilot", "tune", "main")
+AUTO_STAGES = ("pilot", "main")  # paid stages that call OpenRouter Auto (never tuning)
+# Date the OpenRouter Auto request shape (the `auto-router` allowed_models entry, see
+# ecoroute.m2.clients) was re-read on https://openrouter.ai/docs/guides/routing/routers/auto-router.
+# None until the run-day check (plan task 12): run_blockers lists it for the Auto stages, and
+# ecoroute.m2.harness.Harness refuses a paid Auto stage while it is None.
+AUTO_SHAPE_CHECKED: str | None = None
 SPLITS = ("pilot", "tuning", "test")
 ENDPOINTS = ("chat", "code")
 ROLES = ("answer", "judge")
@@ -198,8 +204,10 @@ def run_blockers(cfg: dict, stage: str, today: dt.date | None = None) -> list[st
             "datasets.code.name is not set: the code dataset (mbppplus or livecodebench) is to be "
             "chosen by the user before the pilot"
         )
-    if stage in ("pilot", "main") and None in cfg["systems"]["openrouter_auto"]["allowed_models"]:
+    if stage in AUTO_STAGES and None in cfg["systems"]["openrouter_auto"]["allowed_models"]:
         out.append("systems.openrouter_auto.allowed_models: OpenRouter slugs not confirmed")
+    if stage in AUTO_STAGES and AUTO_SHAPE_CHECKED is None:
+        out.append("OpenRouter Auto request shape (allowed_models) not re-read on run day")
     if stage == "main" and cfg["split"]["size"] is None:
         out.append("split.size is not set: chosen by the user after the pilot")
     today = today or dt.date.today()

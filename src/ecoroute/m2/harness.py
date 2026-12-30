@@ -9,8 +9,10 @@ Every attempt reserves its own worst case in the SpendGuard first: each HTTP ret
 timeout, at most 2) and each judge parse retry, through the reserve(blind_id, attempt) callback
 of ecoroute.m2.grading.grade (F4). A timeout stays held at its worst case
 (`timeout_unconfirmed`). A reply that stopped at its token limit is kept as it is and never
-continued (F3). A judge reply over the reasoning bound is a hard stop (F2). The stats settings
-come only from load_config through settings_from_config, with no override (F1).
+continued (F3). A judge reply over the reasoning bound (F2, D7(c)) and an Auto reply served by
+a model outside allowed_models (D7(d)) are hard stops: billed and recorded with status "error"
+(no answer text is kept for the Auto reply), never judged, and a resume stops again before any
+call. The stats settings come only from load_config through settings_from_config (F1).
 
 Resumable: one JSONL of records per run (records.jsonl, CallRecord and ScoreRecord lines) under
 data/m2/ (gitignored). A call id is stable (run, item, system, role, attempt), so a resumed run
@@ -40,6 +42,7 @@ from typing import Any
 
 import httpx
 
+from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.billing import (
     OPENROUTER_CARD_FEE_MIN_USD,
     SpendGuard,
@@ -84,10 +87,6 @@ JUDGE_PRICES: dict[str, Any] = {
     "prices_checked": "2026-12-30",
     "price_source": "https://openrouter.ai/google/gemini-4-carbon",
 }
-# Date the OpenRouter Auto request shape (the `auto-router` allowed_models entry, see
-# ecoroute.m2.clients) was re-read on https://openrouter.ai/docs/guides/routing/routers/auto-router.
-# None until the run-day check (plan task 12): paid stages with Auto refuse while it is None.
-AUTO_SHAPE_CHECKED: str | None = None
 FRAMING_TOKENS = 50  # estimate: tokens of message framing on top of the text estimate
 GENERATION_TOLERANCE = 0.01
 
@@ -107,6 +106,13 @@ WORST_BASIS = (
     f"{FRAMING_TOKENS} framing tokens (judge: ratio unknown, x1.0, answer counted at its "
     "max_tokens); each retry reserves its own worst case on top"
 )
+
+
+# Hard stops (protocol D7(c), D7(d)). The billed attempt is recorded with status "error" and the
+# code as error_kind, so a resume finds it and stops again before any call (exit 5).
+HARD_JUDGE_OVER_BOUND = "judge_reasoning_over_bound"
+HARD_AUTO_OUTSIDE = "auto_served_outside_allowed_models"
+HARD_STOP_KINDS = (HARD_JUDGE_OVER_BOUND, HARD_AUTO_OUTSIDE)
 
 
 class HardStop(RuntimeError):
@@ -186,8 +192,8 @@ def load_items(
 def stage_blockers(
     cfg: Mapping, stage: str, size: str | None = None, today: dt.date | None = None
 ) -> list[str]:
-    """run_blockers plus what the harness itself needs: judge prices no older than
-    max_price_age_days, the Auto request shape re-read (pilot, main), --size = split.size."""
+    """run_blockers (which includes the Auto request shape, schema.AUTO_SHAPE_CHECKED) plus what
+    the harness itself needs: judge prices no older than max_price_age_days, --size = split.size."""
     out = run_blockers(cfg, stage, today)
     if stage == "dry-run":
         return out
@@ -196,8 +202,6 @@ def stage_blockers(
     checked = dt.date.fromisoformat(JUDGE_PRICES["prices_checked"])
     if (today - checked).days > limit:
         out.append(f"judge prices checked {checked}, older than {limit} days")
-    if stage in AUTO_STAGES and AUTO_SHAPE_CHECKED is None:
-        out.append("OpenRouter Auto request shape (allowed_models) not re-read on run day")
     if stage == "main" and cfg["split"]["size"] is not None and str(cfg["split"]["size"]) != size:
         out.append(f"--size {size} differs from split.size {cfg['split']['size']}")
     return out
@@ -369,6 +373,9 @@ class Harness:
         self.auto = stage in AUTO_STAGES
         if self.auto and (None in self.slugs or len(self.slugs) != len(self.models)):
             raise ValueError("OpenRouter Auto needs the confirmed allowed_models slugs")
+        if stage in m2_schema.AUTO_STAGES and m2_schema.AUTO_SHAPE_CHECKED is None:
+            # every path to a paid Auto call goes through here, not only the CLI's blockers
+            raise ValueError("refused: OpenRouter Auto request shape not re-read on run day")
         self.calls_cfg = cfg["calls"]
         self.max_attempts = 1 + int(self.calls_cfg["max_retries"])
         self.prices_checked = {n: str(e["prices_checked"]) for n, e in self.entries.items()}
@@ -502,18 +509,24 @@ class Harness:
             if billed.confirmed:
                 return None, rec, False
             raise SpendStop(f"billed cost of {cid} unknown ({kind})", self.guard.summary())
+        hard = None  # D7(c), D7(d): billed, recorded as an error (never usable), whole run stops
+        if spec.role == "judge" and not reasoning_within_bound(reply.usage or {}):
+            hard = HARD_JUDGE_OVER_BOUND  # F2: hard stop, not a flag
+        elif spec.system == AUTO_MODEL and spec.role == "answer" and reply.served_model not in self.slugs:
+            hard = HARD_AUTO_OUTSIDE  # clearance: the text is dropped, never stored or judged
         answer_sha = None
-        if spec.role == "answer":
+        if spec.role == "answer" and hard is None:
             answer_sha = self.texts.put(reply.text)
         stop_kind = None
-        if reply.stopped_at_limit:  # F3: kept as it is, never continued
+        if reply.stopped_at_limit and hard is None:  # F3: kept as it is, never continued
             stop_kind = "stop_at_limit"
             self._count("stopped_at_limit")
         rec = self._record(
-            spec, n, started, status="ok", http_status=reply.http_status, usage=billed.usage,
-            usage_source=billed.usage_source, cost_usd=billed.usd,
-            provider_cost_usd=billed.provider_cost_usd, served_model=reply.served_model,
-            answer_sha256=answer_sha, error_kind=stop_kind, latency_s=lat,
+            spec, n, started, status="ok" if hard is None else "error",
+            http_status=reply.http_status, usage=billed.usage, usage_source=billed.usage_source,
+            cost_usd=billed.usd, provider_cost_usd=billed.provider_cost_usd,
+            served_model=reply.served_model, answer_sha256=answer_sha,
+            error_kind=hard or stop_kind, latency_s=lat,
         )  # fmt: skip
         self.guard.settle(res, billed)
         if spec.provider == "openrouter" and reply.generation_id:
@@ -522,10 +535,8 @@ class Harness:
                 self._count("generation_check_unavailable")
             elif abs(gc - billed.usd) > max(1e-9, GENERATION_TOLERANCE * max(gc, billed.usd)):
                 self._count("generation_cost_mismatch")
-        if spec.role == "judge" and not reasoning_within_bound(reply.usage or {}):
-            raise HardStop("judge_reasoning_over_bound")  # F2: hard stop, not a flag
-        if spec.system == AUTO_MODEL and spec.role == "answer" and reply.served_model not in self.slugs:
-            raise HardStop("auto_served_outside_allowed_models")
+        if hard is not None:
+            raise HardStop(hard)
         return reply, rec, False
 
     def _answer(self, spec: CallSpec) -> CallRecord | None:
@@ -533,7 +544,11 @@ class Harness:
         for n in range(1, self.max_attempts + 1):
             known = self._known(spec, n)
             if isinstance(known, CallRecord):
+                if known.error_kind in HARD_STOP_KINDS:
+                    raise HardStop(known.error_kind)
                 if known.status == "ok":
+                    if spec.system == AUTO_MODEL and known.served_model not in self.slugs:
+                        raise HardStop(HARD_AUTO_OUTSIDE)  # never judged, whatever its status
                     return known
                 if not _retryable(known):
                     return None
@@ -559,6 +574,9 @@ class Harness:
         if self.records.score(item.item_id, system) is not None:
             return
         spec = self._judge_spec(item, system, bi, entry["answer_call_id"])
+        for c in self.records.calls():
+            if c.call_id.startswith(spec.prefix) and c.error_kind in HARD_STOP_KINDS:
+                raise HardStop(c.error_kind)  # D7(c): no further judge attempt on resume
         prior_ok = sum(1 for c in self.records.calls()
                        if c.call_id.startswith(spec.prefix) and c.status == "ok")  # fmt: skip
         remaining = 1 + self.judge.parse_retries - prior_ok  # parse failures already spent
@@ -705,7 +723,8 @@ class Harness:
             "attempts": len(calls),
             "retries": sum(1 for c in calls if c.attempt > 1),
             "timeouts_unconfirmed": sum(1 for c in calls if c.status == "timeout_unconfirmed"),
-            "http_errors": sum(1 for c in calls if c.status == "error" and c.http_status),
+            "http_errors": sum(1 for c in calls
+                               if c.status == "error" and (c.http_status or 0) >= 400),
             "stopped_at_limit": sum(1 for c in calls if c.error_kind == "stop_at_limit"),
             "scores": len(scores),
             "ungraded": sum(1 for s in scores if s.grader == "ungraded"),
@@ -741,6 +760,9 @@ class Harness:
             self.records.close()
 
     def _run(self) -> int:
+        for c in self.records.calls():  # a resume after a hard stop stops again, before any call
+            if c.error_kind in HARD_STOP_KINDS:
+                raise HardStop(c.error_kind)
         p = self.plan()
         self.say(f"pre-run estimate: ${p['estimate_usd']:.2f} ({p['estimate_basis']})")
         self.say(f"worst case: ${p['worst_usd']:.2f} ({p['worst_basis']})")

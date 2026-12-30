@@ -14,11 +14,13 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from ecoroute.m2 import harness as hs
+from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.billing import (
     SpendCapError,
     SpendGuard,
@@ -67,6 +69,13 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", refuse)
     yield calls
     assert calls == [], "a test tried to open a network connection"
+
+
+@pytest.fixture(autouse=True)
+def auto_shape_checked(monkeypatch):
+    # The Auto request shape is re-read on run day (schema.AUTO_SHAPE_CHECKED); the fake
+    # providers stand for that day here. Tests of the refusal set it back to None.
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", "2026-12-30")
 
 
 @pytest.fixture(scope="module")
@@ -277,9 +286,12 @@ def test_stage_blockers_cover_prices_auto_shape_and_size(cfg, monkeypatch):
     import datetime as dt
 
     today = dt.date(2026, 12, 31)
-    assert any("request shape" in b for b in hs.stage_blockers(cfg, "pilot", today=today))
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", None)
+    for stage in ("pilot", "main"):
+        assert any("request shape" in b for b in hs.stage_blockers(cfg, stage, "100", today))
+        assert any("request shape" in b for b in m2_schema.run_blockers(cfg, stage, today))
     assert not any("request shape" in b for b in hs.stage_blockers(cfg, "tune", today=today))
-    monkeypatch.setattr(hs, "AUTO_SHAPE_CHECKED", "2026-12-31")
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", "2026-12-31")
     assert hs.stage_blockers(cfg, "pilot", today=today) == []
     late = dt.date(2027, 1, 10)
     got = hs.stage_blockers(cfg, "pilot", today=late)
@@ -447,12 +459,11 @@ def test_retries_and_timeouts_are_counted_and_reserved(tmp_path, cfg):
 
 
 def test_resume_skips_completed_calls_and_never_rebills(tmp_path, cfg):
-    over = {"prompt_tokens": 500, "completion_tokens": 4500, "cost": 0.09,
-            "completion_tokens_details": {"reasoning_tokens": 2500}}  # fmt: skip
     items = [chat_item(1, "tuning"), chat_item(2, "tuning")]
-    first = Fake(judge=lambda b, n: or_ok(b, '{"score": 5}', b["model"], dict(over)))
+    first = Fake(judge=lambda b, n: RuntimeError("process ended"))
     h1 = make(tmp_path, cfg, items, first, stage="tune", workers=1)
-    assert h1.run() == hs.EXIT_HARD_STOP  # stops at the first judge reply (F2)
+    with pytest.raises(RuntimeError):  # the process ends during the first judge request
+        h1.run()
     assert first.count("anthropic") == 6 and first.count("judge") == 1
     before = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["entries"]
 
@@ -460,7 +471,9 @@ def test_resume_skips_completed_calls_and_never_rebills(tmp_path, cfg):
     h2 = make(tmp_path, cfg, items, second, stage="tune", workers=2)
     assert h2.run() == 0
     assert second.count("anthropic") == 0  # every answer was already recorded
-    assert second.count("judge") == 6 - 1 + 1  # 5 not judged yet + 1 new attempt for the stopped one
+    assert second.count("judge") == 6  # 5 not judged yet + the interrupted one under a new id
+    judge = calls_of(tmp_path / "run" / "records.jsonl", role="judge", attempt=1)
+    assert [r["error_kind"] for r in judge if r["status"] != "ok"] == ["in_flight_at_resume"]
     after = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["entries"]
     assert set(before) <= set(after)
     for cid, e in before.items():
@@ -601,9 +614,30 @@ def test_f2_reasoning_over_bound_is_a_hard_stop(tmp_path, cfg):
     assert any(x.startswith("hard stop: judge_reasoning_over_bound") for x in lines)
     assert fake.count("judge") == 1  # nothing after the stop
     judge = calls_of(tmp_path / "run" / "records.jsonl", role="judge")
-    assert len(judge) == 1 and judge[0]["status"] == "ok"  # billed, recorded as is
+    assert len(judge) == 1
+    assert judge[0]["status"] == "error" and judge[0]["error_kind"] == "judge_reasoning_over_bound"
+    assert judge[0]["cost_usd"] == 0.06  # billed, recorded
     assert not [r for r in records(tmp_path / "run" / "records.jsonl") if "grader" in r
                 and r["grader"] == "judge"]  # fmt: skip
+
+
+def test_f2_resume_after_the_reasoning_hard_stop_stops_again(tmp_path, cfg):
+    # D7(c): the over-bound reply stops the whole run; a resume sends no new judge attempt.
+    over = {"prompt_tokens": 500, "completion_tokens": 4500, "cost": 0.09,
+            "completion_tokens_details": {"reasoning_tokens": 2500}}  # fmt: skip
+    items = [chat_item(1, "tuning"), chat_item(2, "tuning")]
+    first = Fake(judge=lambda b, n: or_ok(b, '{"score": 5}', b["model"], dict(over)))
+    assert make(tmp_path, cfg, items, first, stage="tune", workers=1).run() == hs.EXIT_HARD_STOP
+    assert first.count("anthropic") == 6 and first.count("judge") == 1
+    before = (tmp_path / "state.json").read_text(encoding="utf-8")
+    for _ in range(2):
+        again, lines = Fake(), []
+        h = make(tmp_path, cfg, items, again, stage="tune", workers=2, lines=lines)
+        assert h.run() == hs.EXIT_HARD_STOP
+        assert again.bodies == []  # no answer, no judge attempt
+        assert any(x.startswith("hard stop: judge_reasoning_over_bound") for x in lines)
+    assert (tmp_path / "state.json").read_text(encoding="utf-8") == before
+    assert not [r for r in records(tmp_path / "run" / "records.jsonl") if "grader" in r]
 
 
 def test_f3_a_reply_stopped_at_max_tokens_is_never_continued(tmp_path, cfg):
@@ -745,9 +779,193 @@ def test_missing_usage_stops_the_run_and_is_held(tmp_path, cfg):
     assert SpendGuard(50, tmp_path / "state.json").summary()["held_usd"] > 0
 
 
+UNCLEARED = "UNCLEAREDMARKER-5d2e"
+
+
 def test_auto_served_outside_allowed_models_is_a_hard_stop(tmp_path, cfg):
-    fake = Fake(auto=lambda b, n: or_ok(b, "hi", "openai/some-model"))
+    fake = Fake(auto=lambda b, n: or_ok(b, f"hi {UNCLEARED}", "openai/some-model"))
     lines = []
     h = make(tmp_path, cfg, [chat_item(1)], fake, lines=lines)
     assert h.run() == hs.EXIT_HARD_STOP
     assert any("auto_served_outside_allowed_models" in x for x in lines)
+    run = tmp_path / "run"
+    auto = calls_of(run / "records.jsonl", model="openrouter/auto")
+    assert len(auto) == 1 and auto[0]["status"] == "error"
+    assert auto[0]["error_kind"] == "auto_served_outside_allowed_models"
+    assert auto[0]["answer_sha256"] is None and auto[0]["cost_usd"] == 0.0001  # billed, no text
+    assert SpendGuard(50, tmp_path / "state.json").summary()["spent_usd"] >= 0.0001
+    for t in (run / "texts").glob("*.txt"):
+        assert UNCLEARED not in t.read_text(encoding="utf-8")  # the reply text is not kept
+    assert fake.count("judge") == 0
+
+
+def test_resume_after_auto_served_outside_allowed_models_stops_again(tmp_path, cfg):
+    # Clearance: the uncleared reply is never usable, so a resume must not judge or score it.
+    first = Fake(auto=lambda b, n: or_ok(b, "hi", "openai/some-model"))
+    assert make(tmp_path, cfg, [chat_item(1)], first).run() == hs.EXIT_HARD_STOP
+    before = (tmp_path / "state.json").read_text(encoding="utf-8")
+    for _ in range(2):
+        again, lines = Fake(), []
+        h = make(tmp_path, cfg, [chat_item(1)], again, lines=lines)
+        assert h.run() == hs.EXIT_HARD_STOP
+        assert any("auto_served_outside_allowed_models" in x for x in lines)
+        assert again.bodies == []  # nothing sent: no answer, no judge
+    assert (tmp_path / "state.json").read_text(encoding="utf-8") == before
+    scores = [r for r in records(tmp_path / "run" / "records.jsonl") if "grader" in r]
+    assert not [r for r in scores if r["model"] == "openrouter/auto"]
+    assert not [r for r in scores if r["grader"] == "judge"]
+
+
+def test_an_ok_auto_record_of_a_model_outside_the_pool_is_never_judged(tmp_path, cfg):
+    # An "ok" Auto record whose served model is not in allowed_models (e.g. the pool changed
+    # between runs) is never used: the resume stops (exit 5) before judging it.
+    wide = copy.deepcopy(cfg)
+    wide["systems"]["openrouter_auto"]["allowed_models"] = [*SLUGS[:2], "openai/some-model"]
+    first = Fake(auto=lambda b, n: or_ok(b, "hi", "openai/some-model"),
+                 judge=lambda b, n: RuntimeError("process ended"))  # fmt: skip
+    with pytest.raises(RuntimeError):
+        make(tmp_path, wide, [chat_item(1, "test")], first, stage="main", workers=1).run()
+    ok = calls_of(tmp_path / "run" / "records.jsonl", model="openrouter/auto", status="ok")
+    assert [r["served_model"] for r in ok] == ["openai/some-model"]
+    again, lines = Fake(), []
+    h = make(tmp_path, cfg, [chat_item(1, "test")], again, stage="main", lines=lines)
+    assert h.run() == hs.EXIT_HARD_STOP and again.count("judge") == 0
+    assert not [r for r in records(tmp_path / "run" / "records.jsonl") if "grader" in r
+                and r["model"] == "openrouter/auto"]  # fmt: skip
+
+
+def test_harness_refuses_paid_auto_stages_until_the_request_shape_is_checked(
+    tmp_path, cfg, monkeypatch
+):
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", None)
+    for stage, split in (("pilot", "pilot"), ("main", "test")):
+        with pytest.raises(ValueError, match="request shape"):
+            make(tmp_path / stage, cfg, [chat_item(1, split)], Fake(), stage=stage)
+    h = make(tmp_path / "tune", cfg, [chat_item(1, "tuning")], Fake(), stage="tune")
+    h.close()  # tuning has no Auto
+
+
+# ---------------------------------------------------------------- HTTP retries reserve in full
+
+
+def _http_error(kind):
+    if kind == "timeout":
+        return httpx.ReadTimeout("timed out")
+    return httpx.Response(int(kind), json={})
+
+
+def _state_entries(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))["entries"]
+
+
+def _squeeze_before_retry(monkeypatch, h, worst_of):
+    """Before the first HTTP retry (at its backoff sleep), another worker takes all but half
+    the retry's worst case, so the guard must refuse a retry that reserves its full worst case."""
+    done = []
+
+    def sleep(_s):
+        if not done:
+            done.append(1)
+            worst = worst_of()
+            rem = h.guard.summary()["remaining_usd"]
+            h.guard.reserve("other-worker", rem - worst / 2, provider="anthropic")
+
+    monkeypatch.setattr(hs, "time", SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+
+
+@pytest.mark.parametrize("kind", ["429", "503", "timeout"])
+def test_answer_http_retries_each_reserve_the_full_worst_case(tmp_path, cfg, kind):
+    item = chat_item(1, "tuning")
+    fake = Fake(anth=lambda b, n: _http_error(kind) if b["model"] == HAIKU and n < 3 else None)
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1)
+    worst = h.answer_spec(item, HAIKU).worst.usd
+    assert h.run() == 0
+    assert fake.count("anthropic", HAIKU) == 3
+    entries = _state_entries(tmp_path / "state.json")
+    prefix = f"m2-tune:{item.item_id}:{HAIKU}:answer:a"
+    for n in (1, 2, 3):
+        assert float(entries[f"{prefix}{n}"]["worst"]) == pytest.approx(worst, rel=1e-6)
+    recs = sorted(calls_of(tmp_path / "run" / "records.jsonl", model=HAIKU, role="answer"),
+                  key=lambda r: r["attempt"])  # fmt: skip
+    assert [r["attempt"] for r in recs] == [1, 2, 3] and recs[-1]["status"] == "ok"
+
+
+@pytest.mark.parametrize("kind", ["429", "503", "timeout"])
+def test_answer_http_retry_the_cap_refuses_is_never_sent(tmp_path, cfg, kind, monkeypatch):
+    item = chat_item(1, "tuning")
+    fake = Fake(anth=lambda b, n: _http_error(kind) if b["model"] == HAIKU else None)
+    lines = []
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1, fee=False, lines=lines)
+    _squeeze_before_retry(monkeypatch, h, lambda: h.answer_spec(item, HAIKU).worst.usd)
+    assert h.run() == hs.EXIT_STOPPED
+    assert fake.count("anthropic", HAIKU) == 1  # the retry was refused before sending
+    assert fake.count("anthropic") == 1
+    entries = _state_entries(tmp_path / "state.json")
+    assert f"m2-tune:{item.item_id}:{HAIKU}:answer:a2" not in entries
+    assert any(x.startswith("stopped at cap, $") for x in lines)
+
+
+@pytest.mark.parametrize("kind", ["429", "503", "timeout"])
+def test_judge_http_retries_each_reserve_the_full_worst_case(tmp_path, cfg, kind):
+    fake = Fake(judge=lambda b, n: _http_error(kind) if n < 3 else None)
+    h = make(tmp_path, cfg, [chat_item(1, "tuning")], fake, stage="tune", workers=1)
+    assert h.run() == 0
+    assert fake.count("judge") == 9  # 3 answers x (1 attempt + 2 HTTP retries)
+    entries = _judge_entries(tmp_path / "state.json")
+    recs = {r["call_id"]: r for r in calls_of(tmp_path / "run" / "records.jsonl", role="judge")}
+    assert set(entries) == set(recs) and len(recs) == 9
+    by_prefix: dict = {}
+    for cid, e in entries.items():
+        assert float(e["worst"]) == pytest.approx(recs[cid]["worst_case_usd"], rel=1e-6)
+        by_prefix.setdefault(cid.rsplit(":", 1)[0], []).append(float(e["worst"]))
+    for worsts in by_prefix.values():  # j1, j2, j3 of one judge call reserve the same
+        assert len(worsts) == 3 and max(worsts) == pytest.approx(min(worsts), rel=1e-9)
+        assert min(worsts) > 0.05  # judge worst case: 2,000 + 2,000 tokens at $20/M
+    scores = [r for r in records(tmp_path / "run" / "records.jsonl") if r.get("grader") == "judge"]
+    assert len(scores) == 3 and all(s["judge_call_id"].endswith(":j3") for s in scores)
+
+
+@pytest.mark.parametrize("kind", ["429", "503", "timeout"])
+def test_judge_http_retry_the_cap_refuses_is_never_sent(tmp_path, cfg, kind, monkeypatch):
+    fake = Fake(judge=lambda b, n: _http_error(kind))
+    lines = []
+    h = make(tmp_path, cfg, [chat_item(1, "tuning")], fake, stage="tune", workers=1, fee=False,
+             lines=lines)  # fmt: skip
+
+    def judge_worst():
+        (rec,) = [c for c in h.records.calls() if c.role == "judge"]
+        return rec.worst_case_usd
+
+    _squeeze_before_retry(monkeypatch, h, judge_worst)
+    assert h.run() == hs.EXIT_STOPPED
+    assert fake.count("anthropic") == 3 and fake.count("judge") == 1  # retry never sent
+    assert len(_judge_entries(tmp_path / "state.json")) == 1
+    assert any(x.startswith("stopped at cap, $") for x in lines)
+
+
+# ---------------------------------------------------------------- CLI: answer text only in data/m2/
+
+
+def test_paid_stage_refuses_a_data_dir_outside_data_m2(tmp_path, no_clients, capsys):
+    for data_dir in (tmp_path / "elsewhere", m2_run.ANSWER_ROOT / ".." / "outside"):
+        env = SpyEnv()
+        code = m2_run.main(["--pilot", "--max-usd", "5", "--state", str(tmp_path / "s.json"),
+                            "--data-dir", str(data_dir)], environ=env)  # fmt: skip
+        out = capsys.readouterr().out
+        assert code == hs.EXIT_USAGE and "inside data/m2/" in out
+        assert env.read == [] and no_clients == []
+        assert not data_dir.exists()
+    assert not (tmp_path / "s.json").exists()
+    assert m2_run.inside_answer_root(m2_run.ROOT / "data" / "m2" / "answers" / "pilot")
+    assert not m2_run.inside_answer_root(m2_run.ROOT / "data" / "m2x")
+
+
+def test_paid_stage_accepts_a_data_dir_inside_the_answer_root(
+    tmp_path, no_clients, capsys, monkeypatch
+):
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path / "m2")  # test-only answer root
+    code = m2_run.main(["--tune", "--max-usd", "5", "--state", str(tmp_path / "s.json"),
+                        "--data-dir", str(tmp_path / "m2" / "tune")], environ=SpyEnv())
+    out = capsys.readouterr().out
+    assert code == hs.EXIT_REFUSED and "is blocked" in out  # past the path check
+    assert not m2_run.inside_answer_root(m2_run.ROOT / "data" / "m2" / "x")

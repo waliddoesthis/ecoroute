@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.schema import (
     PREREGISTERED,
     PREREGISTERED_SHA256,
@@ -142,13 +143,20 @@ def test_code_dataset_is_left_to_the_user_and_the_run_refuses(cfg):
     assert run_blockers(cfg, "dry-run") == []
 
 
-def test_run_allowed_once_choices_are_made(tmp_path):
+def test_run_allowed_once_choices_are_made(tmp_path, monkeypatch):
     def choose(c):
         c["datasets"]["code"]["name"] = "mbppplus"
         c["systems"]["openrouter_auto"]["allowed_models"] = ["x/a", "x/b", "x/c"]
         c["split"]["size"] = "100"
 
     c = load_config(write_cfg(tmp_path, choose), catalog=CATALOG)
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", None)
+    assert run_blockers(c, "tune", FRESH) == []
+    for stage in ("pilot", "main"):  # the Auto stages wait for the run-day request-shape check
+        assert run_blockers(c, stage, FRESH) == [
+            "OpenRouter Auto request shape (allowed_models) not re-read on run day"
+        ]
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", "2026-12-30")
     for stage in ("pilot", "tune", "main"):
         assert run_blockers(c, stage, FRESH) == []
     stale = run_blockers(c, "pilot", FRESH + dt.timedelta(days=30))

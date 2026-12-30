@@ -34,7 +34,7 @@ OPENROUTER_GENERATION_URL = "https://openrouter.ai/api/v1/generation"
 AUTO_MODEL = "openrouter/auto"
 # OpenRouter Auto takes its model restriction as a plugin entry {"id": "auto-router",
 # "allowed_models": [...]} (https://openrouter.ai/docs/guides/routing/routers/auto-router). The
-# exact request shape is re-read on run day (harness.AUTO_SHAPE_CHECKED blocks paid Auto calls
+# exact request shape is re-read on run day (schema.AUTO_SHAPE_CHECKED blocks paid Auto calls
 # until then). It is a routing restriction, not an auxiliary billed service.
 AUTO_ROUTER_PLUGIN = "auto-router"
 STOP_AT_LIMIT = ("max_tokens", "length")  # Anthropic stop_reason, OpenRouter finish_reason
