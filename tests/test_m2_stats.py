@@ -7,7 +7,13 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from ecoroute.m2.schema import PREREGISTERED, endpoint_verdict, load_config, overall_verdict
+from ecoroute.m2.schema import (
+    PREREGISTERED,
+    endpoint_verdict,
+    load_config,
+    overall_verdict,
+    verdict,
+)
 from ecoroute.m2.stats import (
     Settings,
     SystemData,
@@ -265,6 +271,26 @@ def test_end_to_end_inconclusive():
     assert res.overall == "INCONCLUSIVE"
 
 
+def test_end_to_end_d12_cost_fail_against_an_unsettled_f_star_is_inconclusive():
+    rng = np.random.default_rng(16)
+    # E a little better than Haiku, noisy, 30 items: D_Haiku's interval spans +delta (about
+    # [-0.08, +0.09]), so Haiku is neither shown worse than E by more than delta nor shown not to
+    # be. E costs about 3x Haiku: a cost FAIL against Haiku, INCONCLUSIVE under D12 (FAIL before).
+    chat = _systems(rng, 30, d_haiku=0.0, cost_e=0.3, d_e=0.10, noise=0.2)
+    res = analyse_endpoint("chat", chat, FAST)
+    vs = res.row(E).vs[HAIKU]
+    assert res.f_star == HAIKU
+    assert vs.r_ci[0] > 0.75 and vs.d_ci[0] <= 0.05 < vs.d_ci[1]
+    assert res.outcome == "INCONCLUSIVE"
+    assert verdict(vs.d_ci, vs.r_ci, inconclusive_if_not_shown_equal=False) == "FAIL"
+    code = _systems(rng, 30, d_haiku=0.4, cost_e=0.3, d_e=-0.05, noise=0.25)
+    assert analyse(chat, code, FAST).overall != "PASS"
+    # The same cost FAIL against a settled Haiku (200 quiet items, D near 0) stays FAIL.
+    settled = analyse_endpoint("chat", _systems(rng, 200, d_haiku=0.0, cost_e=0.3), FAST)
+    assert settled.f_star == HAIKU and settled.row(E).vs[HAIKU].d_ci[1] <= 0.05
+    assert settled.outcome == "FAIL"
+
+
 def test_f_star_fallback_when_every_fixed_model_is_shown_worse():
     rng = np.random.default_rng(15)
     base = rng.uniform(0.2, 0.4, 100)
@@ -276,6 +302,11 @@ def test_f_star_fallback_when_every_fixed_model_is_shown_worse():
     }
     res = analyse_endpoint("chat", sy, FAST)
     assert res.f_star == OPUS and res.outcome == "PASS"
+    # The fallback F* has lower(D) > +delta, so D12 never applies: a cost FAIL stays FAIL.
+    sy[E] = SystemData(sy[E].q, [30.0] * 100)
+    res = analyse_endpoint("chat", sy, FAST)
+    assert res.f_star == OPUS and res.row(E).vs[OPUS].d_ci[0] > 0.05
+    assert res.outcome == "FAIL"
 
 
 # ---------------------------------------------------------------- MDE

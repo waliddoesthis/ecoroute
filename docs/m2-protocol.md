@@ -5,7 +5,9 @@ Settings: `configs/m2.yaml` (checked by `ecoroute.m2.schema.load_config`, which 
 whose pre-registered values differ from this protocol). Record schema: `src/ecoroute/m2/schema.py`.
 
 After the first answer exists, nothing in sections 1-10 changes. Any change is a dated entry in
-"Deviations" (section 11), with its reason, and is reported with the results.
+"Deviations" (section 11), with its reason, and is reported with the results. Changes made before
+any data are dated entries in section 11 too, with a one-line note under each paragraph they
+replace; the original text is kept.
 
 ## 1. Question
 Does EcoRoute cost at least 25% less than the cheapest fixed Claude model of equal quality
@@ -50,6 +52,8 @@ the budget and the spending guard, not in per-item costs (the Claude rows pay no
     is the same for every system), or
   - `livecodebench` = `livecodebench/code_generation_lite`, card says only "license: cc" (variant
     not confirmed).
+
+  _Changed before any data by D13: the user chose `mbppplus` (MBPP+, Apache-2.0), now pre-registered._
 - Overlap with SPROUT, BigCodeBench and RouterArena (the router's training and evaluation data) is
   removed: exact hash, 8-gram Jaccard >= 0.5, or bge-small cosine >= 0.90. Drops are counted.
 - Never committed: prompt and answer text (only under `data/m2/`, gitignored). Committed:
@@ -69,16 +73,26 @@ The manifest (ids, hashes, split, counts) is committed to `reports/m2/manifest.j
 answer is generated. The pilot is not part of any result. The tuning split is used for tuning only.
 **Results are reported only on test items, which are never used for tuning.**
 
+_Changed before any data by D13: the code split goes to the new `reports/m2/manifest-code.json`; `reports/m2/manifest.json` keeps the chat split, unchanged._
+
 ## 5. Calls
 - Claude (Anthropic API, direct) and OpenRouter Auto: temperature 0, no extended thinking, max_tokens
   2,048 for chat and 4,096 for code. Chat: the user turn only, no system prompt. Code: the fixed
   system prompt `calls.code_system_prompt` in configs/m2.yaml and the task text; the first Python
   code block of the answer is run.
+
+  _Changed before any data by D8: no temperature, top_p, top_k, thinking or effort field (each model's default applies: adaptive thinking, effort medium); max_tokens 16,000 for chat and 21,333 for code, thinking included; anthropic-version 2026-10-21; non-streaming, timeout 600 s; only the final text blocks are the answer. D9 fixes refusals and other response outcomes._
 - Retries only on HTTP 429, HTTP 5xx or a timeout, at most 2 retries (3 attempts). Each attempt is
   its own record and its own spending-guard reservation, and is counted in the report.
+
+  _Changed before any data by D10: retries on HTTP 408, 409, 429, 5xx, a timeout or a connection never established, at most 2 per round; any other 4xx (400, 401, 403, 404, ...) stops the whole run._
 - A timeout whose billing cannot be confirmed stays at its worst-case cost (`timeout_unconfirmed`)
   until reconciled. An item whose answer is missing after all attempts counts as ungraded (q = 0).
+
+  _Changed before any data by D10 and D14: a request that still fails after its round is pending (no score, retried on resume, no verdict while any is pending); the guard keeps holding an unconfirmed cost at its worst case, and the report counts it at $0 and at its worst case._
 - `--max-usd` is required for every paid stage; the spending guard never lets spent + reserved pass it.
+
+  _Added before any data by D11: a preflight stage (one probe per model, Auto and the judge) must pass before the pilot, tuning and main stages._
 
 ## 6. Grading (U3)
 - Chat: judge `google/gemini-4-carbon` via OpenRouter, reasoning effort low, temperature 0, JSON
@@ -89,6 +103,8 @@ answer is generated. The pilot is not part of any result. The tuning split is us
   the judge code never reads.
 - Score s in 1-10 is mapped to q = (s - 1) / 9. A reply that does not parse gets 1 retry, then the
   item is ungraded for that system (q = 0, counted and reported).
+
+  _Changed before any data by D9 and D10: a refusal is graded as an answer with empty text; a judge call whose HTTP attempts all fail is pending, not ungraded (replaces D7(b)); the parse rule above is not changed._
 - Code: q = pass@1 of the hidden tests (0 or 1), run in Docker with `--network none`, CPU, memory,
   pids and time limits, and a read-only mount. Model code never runs on the host.
 - Human check: the user grades 40 blinded, shuffled chat answers in a local page (`data/m2/human/`);
@@ -130,6 +146,8 @@ tokens (5-minute and 1-hour), with the Haiku 5.5 price tier above 100,000 input 
 counted as billed. No cost in a result is an estimate; estimates appear only in the budget and the
 spending guard's worst case, labelled "estimate" with their basis.
 
+_Changed before any data by D8 and D14: thinking is billed inside `usage.output_tokens` and the worst case counts it within max_tokens; an attempt whose billed cost stays unconfirmed is counted at $0 and at its worst case (an estimate, labelled so), and a verdict stands only if both agree._
+
 ## 8. Fixed router: fix space and tuning objective (U6)
 The fixed router (b) addresses the earlier finding (tau 0.91 too strict, predictor blind to
 context, vague prompts predicted ~0.8 for every model). Fix space, searched as a full grid:
@@ -147,6 +165,8 @@ higher tau. If no grid point meets the constraint, pick the highest pooled mean 
 fitted on the tuning split too. The tuner refuses any test id. The chosen parameters are written
 to `configs/m2-fixed-router.yaml` and committed before the test answers are replayed.
 
+_Changed before any data by D10 and D14: the tuner refuses while any tuning request is pending, and counts an unconfirmed tuning attempt at its worst case._
+
 ## 9. Records
 `ecoroute.m2.schema.CallRecord`, one per attempt (JSONL under `data/m2/answers/`, copied without
 text to `reports/m2/`): run, call and item ids, item sha256, split, endpoint, role (answer or
@@ -156,6 +176,8 @@ time, `prices_checked`, the guard's `worst_case_usd`, billed `usage`, `usage_sou
 `served_model`, answer sha256, HTTP status and a short error code (never a message, a key or text).
 A record with status `ok` and no billed usage is rejected. `ScoreRecord`: one q per item and system,
 with its grader (judge, tests or ungraded).
+
+_Changed before any data by D9, D10 and D11: `error_kind` also records a refusal, a stop at max_tokens without text and the code of a hard stop; a failed request writes no `ScoreRecord` (pending), so `ungraded` is used only for a judge reply that does not parse; preflight records have split `preflight` and are never part of a result._
 
 ## 10. Pre-registered pass rule (U7)
 Per item i: q = score in [0,1] (chat: judge 1-10 mapped (s-1)/9; code: hidden tests pass@1), c = billed USD.
@@ -169,6 +191,10 @@ Per endpoint: PASS iff lower(D_F*) >= -delta AND upper(R_F*) <= 0.75.
 FAIL iff upper(D_F*) < -delta OR lower(R_F*) > 0.75. INCONCLUSIVE otherwise.
 Verdict: chat is primary. Overall PASS iff chat PASS and code not FAIL; FAIL iff chat FAIL or code FAIL;
 otherwise INCONCLUSIVE. Ungraded items count as q = 0 for the system concerned (counted, reported).
+
+_Changed before any data by D12: per endpoint, a FAIL becomes INCONCLUSIVE when lower(D_F*) <= +delta < upper(D_F*) (F* is not shown equal); F*, PASS, a quality FAIL and the overall rule are unchanged._
+
+_Changed before any data by D10 and D14: no verdict while any request is pending (only a judge reply that does not parse is ungraded, q = 0); a verdict is kept only if it is the same with unconfirmed costs at $0 and at their worst case, else INCONCLUSIVE._
 
 Notes on the rule, fixed with it:
 - The F* rule is conservative (it works against a PASS): a cheaper fixed model is skipped only when
@@ -187,6 +213,8 @@ Notes on the rule, fixed with it:
 - Every table has the "Always Haiku 5.5" row, whatever F* is, and reports for every system: mean q,
   total and per-item billed cost, D_F and R_F against each fixed model with their 90% CIs, counts of
   ungraded items, retries and unconfirmed timeouts.
+
+  _Changed before any data by D9, D10 and D14: the counts also cover refusals, stops at max_tokens without text, hard stops and the unconfirmed attempts of each cost scenario; where the two scenarios differ, both are shown._
 
 ## MDE (paired, 80% power, one-sided alpha 0.05 = the 90% two-sided CI)
 MDE = 2.487 x SD_d / sqrt(n), where SD_d = SD of the per-item paired differences. Chat: SD_d 0.5
@@ -291,3 +319,223 @@ without an HTTP status is held the same way but not retried (it is not a timeout
 Why: each case needed one fixed rule before any answer exists. Why it does not bias the results:
 the rules depend on call outcomes only, never on which system made the call, and apply equally
 to every system. No pre-registered value changed.
+
+**D8, 2026-12-30: answer-call settings (sections 5 and 7).**
+Made 2026-12-30, before any answer existed (no paid call has been made; only fake providers have
+run), on the user's instruction of 2026-12-30 (points 1 and 2: no temperature, top_p or top_k in
+any Claude answer call, OpenRouter Auto included; every request field checked against Anthropic's
+official pages; each model's default thinking and effort; a larger max_tokens; a longer timeout or
+streaming; thinking counted in the estimates and worst cases). Pages read 2026-12-30 under
+https://platform.claude.com/docs/en/: api/versioning ("versioning"),
+build-with-claude/thinking/reference/configuration ("configuration"), build-with-claude/effort,
+build-with-claude/thinking/adaptive, api/errors, models/{haiku-5-5,sonnet-5-6,opus-5-6}/overview
+and the three models' migration guides. What changed, the same for Haiku 5.5, Sonnet 5.6 and
+Opus 5.6 called directly and for OpenRouter Auto:
+(a) no sampling field: on API version 2026-10-21 "The temperature, top_p, and top_k request
+parameters are removed. A request that sends any of them returns a 400 error on every model"
+(versioning); on 2023-06-01 these models accept only temperature 1 ("Any other value returns a 400
+error", configuration, "Sampling parameters"), so the old temperature 0 would have failed on every
+Claude call;
+(b) no `thinking` and no `output_config` (effort) field, so each model's documented default
+applies, adaptive thinking at effort medium (overview pages: "Default effort medium";
+configuration, "Thinking types by model": no `thinking` field runs adaptive thinking on all three;
+effort: "Setting the effort parameter to the model's default produces exactly the same behavior as
+omitting it"). "No extended thinking" (section 5) never held: these models think by default. Auto
+sends no `reasoning` field: the Auto Router "picks a model and a reasoning effort for each
+request" (https://openrouter.ai/docs/guides/routing/routers/auto-router, read 2026-12-30), and
+whether a request's effort overrides that is not documented (a known limit);
+(c) a body holds only the allow-listed fields: `calls.request_fields` (model, max_tokens,
+messages, and system for code) and `calls.auto_request_fields` (model, max_tokens, messages, and
+plugins with the `auto-router` allowed_models entry); no tools, tool_choice, stop_sequences,
+stream, metadata, service_tier or prefill. Headers: `x-api-key` with an API key (never an OAuth
+token, rule 4) and `anthropic-version: 2026-10-21` ("Anthropic recommends using the latest API
+version whenever possible", versioning); no beta header;
+(d) max_tokens 16,000 for chat and 21,333 for code, for every model and Auto. It covers thinking
+and text together ("max_tokens covers thinking and text together, and Claude doesn't write past
+it", configuration, "Output limit"); the overview pages give "Max output 128K tokens" for all
+three, recorded as `max_output_tokens` 128000 in configs/models.yaml with its source and date, and
+the clients refuse a larger value. 16,000 is the value of the adaptive-thinking examples
+(build-with-claude/thinking/adaptive) at the default effort; 21,333 is the largest value the SDKs
+send without streaming (configuration, "Long requests"; Sonnet 5.6 migration guide: "If the new
+limit is greater than 21,333, the SDK requires you to stream the response") and covers the old
+4,096 plus the "About 16,000" the same guide adds for coding at `low` effort. A reply that still
+stops at max_tokens is kept as it is (D7(a), D9(b));
+(e) non-streaming, with an answer-call timeout of 600 s (was 120 s): the API has no streaming rule
+("The SDK can also refuse a large max_tokens value without streaming, although the API has no such
+rule", configuration), and the SDK "validates that your non-streaming Messages API requests are not
+expected to exceed a 10-minute timeout" (api/errors, "Long requests"), so up to 21,333 tokens
+without streaming and 600 s stay inside what the docs treat as safe. The judge keeps its settings
+(max_tokens 2,000, effort low, temperature 0, JSON output) and its 120 s timeout, now pre-registered
+as `judge.timeout_s`;
+(f) the answer is the reply's final text blocks only: they are graded, hashed and stored; thinking
+blocks (empty under the default display) and OpenRouter's `reasoning` are never kept or graded;
+(g) cost: thinking is billed as output, inside `usage.output_tokens` (section 7 is unchanged:
+billed usage only). The spending guard's worst case of an answer attempt is its input allowance
+plus max_tokens at the output price, thinking included, since it is inside max_tokens; the input
+allowance adds 1,000 tokens for the system prompt the API adds while thinking, whose size is not
+documented (the preflight, D11, checks the billed input against it). Budget estimates add an
+assumed number of thinking tokens per answer (chat 100 / 500 / 2,000, code 200 / 1,000 / 4,000:
+low / central / high), labelled "estimate" with that basis; the pilot measures it.
+Pre-registered values: `calls.temperature` and `calls.extended_thinking` removed (a config that
+names any call setting outside the listed ones is refused); added `calls.request_fields`,
+`calls.auto_request_fields`, `calls.thinking` and `calls.effort` (`model_default`),
+`calls.max_tokens` {chat 16000, code 21333}, `calls.anthropic_version` 2026-10-21,
+`calls.timeout_s` 600 and `judge.timeout_s` 120. Why: the old calls would have returned 400
+errors, and "no extended thinking" did not hold. Why it does not bias the results: the same fields,
+defaults and limits apply to every Claude model and to Auto, fixed before any answer exists; the
+judge is unchanged.
+
+**D9, 2026-12-30: response outcomes (sections 5 and 6).**
+Made 2026-12-30, before any answer existed, on the user's instruction of 2026-12-30 (point 3: the
+fake providers reject what the real API rejects, and a failed request is never scored as 0).
+Section 5 and D7 do not say what a refusal, an empty stop or an error inside a 200 response is;
+now:
+(a) a refusal (Anthropic: "A refusal is a 200 response with `stop_reason: "refusal"`",
+https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/responses;
+OpenRouter: `finish_reason` "content_filter" or a message `refusal`) is the system's answer, with
+empty text; blocks produced before a refusal partway through are discarded ("Discard them. They're
+incomplete", same page). It is graded like any answer (chat: the judge grades the empty answer;
+code: there is no code block, so the hidden tests fail), counted and reported. Its cost follows
+Anthropic's refusal pricing (build-with-claude/refusals-and-fallback/pricing, read 2026-12-30): a
+refusal before any output in `cyber`, `cryptanalysis` or `general_harms`, or with a null category,
+is not billed; any other refusal is billed at usage x price ("A refusal reports its tokens in
+usage whether or not it's billed");
+(b) a stop at max_tokens with no text is kept per D7(a) (an empty answer, graded as it is) and
+counted;
+(c) any other stop reason is a failed attempt (D10);
+(d) an OpenRouter 200 response that carries an `error` ("errors during generation can still appear
+in the body of a 200 response, at the top level or on the choice next to partial content"; "Check
+the body for an error field even on a 200", https://openrouter.ai/docs/api_reference/errors-and-debugging,
+read 2026-12-30) is a failed attempt whose HTTP status is the error's `code`; its partial content is
+never kept or graded;
+(e) a `usage.service_tier` other than "standard" or a `usage.inference_geo` other than "global"
+leaves the attempt's cost unconfirmed (the catalog prices are the standard, global prices): it is
+held at its worst case and the spending guard stops, as for missing usage.
+The fake providers that the tests and the dry run use reject what the real APIs reject, with the
+documented status and error shape, and the clients parse every outcome above. No pre-registered
+value changed. Why: each outcome needed one fixed rule before any answer exists. Why it does not
+bias the results: the rules depend on the response only, never on which system made the call.
+
+**D10, 2026-12-30: failed requests are pending, never scored 0; hard stops (sections 5, 6 and 10).**
+Made 2026-12-30, before any answer existed, on the user's instruction of 2026-12-30 (point 3: stop
+the whole run on any 400, 401, 403 or 404; never score a failed request as 0). Replaces "An item
+whose answer is missing after all attempts counts as ungraded (q = 0)" (section 5), D7(b)'s "the
+answer is ungraded (q = 0, counted)", and section 10's q = 0 for failed requests:
+(a) retries: an attempt that ends in HTTP 408, 409, 429 or 5xx, a timeout, or a connection that was
+never established (nothing was sent) is retried, at most 2 retries per round (3 attempts), each
+retry its own record and spending-guard reservation; a response header `x-should-retry: false`
+means no retry, and `retry-after` is honoured up to 60 s. Source: https://platform.claude.com/docs/en/api/errors,
+"Retries", read 2026-12-30 ("the SDK retries connection errors, timeouts, and the statuses 408,
+409, 429, and 500 and above"; "Without the SDK, follow x-should-retry and retry-after in your own
+code and use backoff and a retry limit");
+(b) a request (answer or judge) that still fails after its round is pending: no score is written,
+it is counted, and the stage ends with the pending requests counted (exit 6 in scripts/m2_run.py:
+run the same command again). This includes a request whose connection was lost after it was sent
+(D7(e): held at its worst case, not retried within its round). Each resume is a new round for every
+pending request: attempt numbers go on (4, 5, 6, ...), each attempt its own record and reservation.
+No request is ever scored q = 0 because it failed;
+(c) the report gives no verdict, and the tuner does not tune, while any request of their split is
+pending (an item without an ok answer for some system, or a chat answer without a judge score);
+(d) hard stop (exit 5, the whole run, no new attempt anywhere): HTTP 400, 401, 403 or 404 and every
+other non-retryable 4xx (402, 405, 413, 422, ...) on any call (answer, Auto, judge, preflight),
+also when the code arrives inside an OpenRouter 200 body (D9(d)). The attempt is recorded (status
+error, its HTTP status and a short code, no message or text), the preflight pass is invalidated
+(D11), and a resume stops again before any call. D7(c) and D7(d) are unchanged;
+(e) not changed by this entry: section 6's rule for a judge reply that arrives but does not parse
+after its 1 parse retry (ungraded, q = 0, counted and reported); `pass_rule.ungraded_score` 0.0 now
+applies to that case only.
+Pre-registered values: `calls.retry_on` [408, 409, 429, 5xx, timeout, connect_error] added
+(`calls.max_retries` 2 is unchanged). Why: a failed request says nothing about a system's quality,
+so scoring it 0 would count a provider error as a bad answer, and a request error such as a 400
+means the run itself is broken. Why it does not bias the results: the rules depend on call outcomes
+only and apply to every system, and every item ends with a real grade before any verdict.
+
+**D11, 2026-12-30: a preflight stage before the pilot, tuning and main stages (section 5).**
+Made 2026-12-30, before any answer existed, on the user's instruction of 2026-12-30 (point 4: one
+tiny call per model before the pilot; it stops on any error, counts toward the cap and needs the
+user's approval). What changed: a new paid stage, `--preflight` in scripts/m2_run.py, run only
+with the user's own approval and a cap. It sends one fixed prompt of ours, `preflight.prompt`
+("Write a Python function add(a, b) that returns a + b."; never dataset text), through the
+production request builders, max_tokens and timeouts: once to each of Haiku 5.5, Sonnet 5.6 and
+Opus 5.6 directly and to OpenRouter Auto with its pool (the code builder: the code system prompt
+and max_tokens 21,333), and once to the judge, grading a fixed blind item made of `preflight.prompt`
+and `preflight.judge_answer` (a Python code block defining add(a, b) that returns a + b). The probes
+run one after another, one attempt each, no retry, each reserved in the spending guard of the
+same `--state` file and cap as the stage the preflight opens. It stops (exit 5) on any error: a
+non-2xx status or an OpenRouter 200 with `error`; a transport error or timeout; missing or invalid
+usage or cost; a stop reason other than end_turn; an empty answer or one without a Python code
+block (Claude, Auto); Auto served by a model outside allowed_models; a judge reply over its
+reasoning bound or that does not parse; a service tier or inference geo other than standard /
+global; a billed input above the reserved worst-case input. A pass is recorded in the guard state
+with its key (the sha256 of this protocol, of configs/m2.yaml, of the three catalog entries and of
+the probe bodies with the API version) and each probe's input, output and thinking tokens, cost
+and served model. The pilot, tuning and main stages (`preflight.required_for`) each refuse to start
+unless their own `--state` holds a passing, not invalidated preflight with the current key; a hard
+stop (D10(d)) invalidates it. Preflight records have split `preflight` and are never part of any
+result. Pre-registered values: `preflight.prompt` and `preflight.judge_answer` (by sha256) and
+`preflight.required_for` [pilot, tune, main]. Why: a request error must show up in a few cents of
+probes, not in the pilot or the full run; one is known in advance only from the docs, for example
+"Claude Opus 5.6 requires 30-day data retention unless your organization is eligible to use it with
+zero data retention (ZDR)" (models/opus-5-6/migration-guide, read 2026-12-30). Why it does not bias
+the results: it uses no dataset item and enters no result, and every system is probed the same way.
+
+**D12, 2026-12-30: a cost FAIL against an unsettled reference becomes INCONCLUSIVE (section 10).**
+Made 2026-12-30, before any answer existed, on the user's instruction of 2026-12-30 (point 5: keep
+the strict F* for a PASS; when a cheaper fixed model is neither shown worse than E by more than
+delta nor shown not to be, the outcome is INCONCLUSIVE instead of FAIL). What changed: per
+endpoint, an outcome that section 10 makes FAIL becomes INCONCLUSIVE when F* is not shown equal,
+i.e. lower(D_F*) <= +delta < upper(D_F*). Unchanged: F*, PASS (lower(D_F*) >= -delta and
+upper(R_F*) <= 0.75), a quality FAIL (upper(D_F*) < -delta, which never meets the condition), the
+fallback F* = Opus 5.6 (lower(D_F*) > +delta, which never meets it either) and the overall verdict.
+So only a cost FAIL (lower(R_F*) > 0.75) against an F* whose interval reaches above +delta changes.
+Why this is the user's rule: F* is the cheapest fixed model with lower(D_F) <= +delta, so every
+cheaper fixed model has lower(D_F) > +delta (shown worse than E by more than delta); the only fixed
+model that can be neither shown worse nor shown not to be is F* itself, and "not shown not to be
+worse" is upper(D_F*) > +delta. Then a more expensive fixed model might be the right reference, so
+a cost FAIL against F* is not conclusive. Code: `ecoroute.m2.schema.verdict`. Pre-registered value:
+`pass_rule.inconclusive_if_f_star_not_shown_equal` true. Why it does not bias toward a PASS: no
+PASS is added (a PASS needs exactly the conditions of section 10), and a FAIL can only become
+INCONCLUSIVE, which makes no savings claim.
+
+**D13, 2026-12-30: the code dataset is MBPP+, in its own manifest file (sections 3 and 4).**
+Made 2026-12-30, before any code item was selected and before any answer existed, on the user's
+instruction of 2026-12-30 (point 6: code dataset MBPP+). What changed: `datasets.code.name` is
+`mbppplus` = `evalplus/mbppplus`, https://huggingface.co/datasets/evalplus/mbppplus (read
+2026-12-30): page "License: apache-2.0", card metadata "license: apache-2.0" (no prose licence
+section); revision b2d74c91837c3f2a20c1299ae98133cbe7cfa077 (last modified 2024-04-17); 378 tasks
+(split test); ungated. The code items go through the same steps as the chat items where they apply
+(the within-dataset dedupe of D2, the overlap check against SPROUT, BigCodeBench and RouterArena of
+section 3, and the confidentiality detector of rule 2, its NER layer in the seeded order as in D1)
+and the seeded procedure of section 4 (pilot 3, tuning 20, test order 100). The code split is
+committed in the NEW files `reports/m2/manifest-code.json` (`paths.manifest_code`) and
+`reports/m2/overlap_code.json`;
+`reports/m2/manifest.json` (the chat split) is not changed. The reference solutions stay in the
+gitignored cache, and each selected task's reference is run in the sandbox before any answer (it
+must pass). Known limit: MBPP+ is likely in every model's pre-training data, a ceiling risk that is
+the same for every system. Pre-registered values: `datasets.code.name` mbppplus and
+`paths.manifest_code`. Why: the user chose MBPP+ (the LiveCodeBench licence was not confirmed).
+Why it does not bias the results: it was chosen before any code item was selected or answered, and
+every system gets the same items.
+
+**D14, 2026-12-30: unconfirmed costs are counted at $0 and at their worst case (sections 7, 8 and 10).**
+Made 2026-12-30, before any answer existed, on the user's instruction of 2026-12-30 (point 7: a
+timeout keeps its worst case in the cap; the report computes the verdict at $0 and at the worst
+case; if the two differ, INCONCLUSIVE). Replaces the rule that an attempt still
+`timeout_unconfirmed` blocks the report until it is reconciled. What changed: the spending guard is
+unchanged (an unconfirmed attempt stays held at its worst case within the cap). The report counts
+every attempt whose billed cost is unconfirmed: `timeout_unconfirmed` (timeouts,
+`in_flight_at_resume`, connections lost), Anthropic HTTP-error attempts the guard holds at their
+worst case, and OpenRouter 200-with-error attempts without usage, in two scenarios: `zero` (each at
+$0) and `worst_case` (each at its `worst_case_usd`, an estimate, labelled so). The whole analysis
+(billed totals, R_F, the CIs, F*, the endpoint verdicts and the overall verdict) is run for each
+scenario; F* is the same in both, since it depends on quality only. Each endpoint's verdict, and the
+overall verdict (each scenario's own overall verdict), is kept only where the two scenarios agree,
+else it is INCONCLUSIVE. Where they differ, the tables show both, the worst-case one labelled
+"estimate"; a savings statement (PASS only) quotes the smaller of the two savings. The tuner
+(section 8) counts an unconfirmed tuning attempt at its worst case. With no unconfirmed attempt the
+two scenarios are the same and every cost is billed usage, as section 7 requires. Code:
+`ecoroute.m2.schema.scenario_verdict`. Pre-registered value: `pass_rule.unconfirmed_cost_scenarios`
+[zero, worst_case]. Why: Anthropic has no per-call billing lookup, so a timeout's billed cost may
+never be confirmed, and one such attempt would have blocked the report for good. Why it does not
+bias toward a PASS: a verdict stands only if it holds whether the unconfirmed attempts cost nothing
+or their full worst case.

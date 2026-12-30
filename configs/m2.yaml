@@ -46,6 +46,7 @@ judge:
   reasoning_effort: low
   max_tokens: 2000
   response_format: json
+  timeout_s: 120            # D8: the judge keeps the old call timeout (answer calls: 600 s)
   parse_retries: 1          # then the item is ungraded for that system (q = 0, counted)
   scale: [1, 10]            # mapped to q = (s - 1) / 9
   human_check_items: 40
@@ -73,19 +74,44 @@ judge:
     {answer}
     [END ANSWER]
 
-# Answer calls (Claude direct and OpenRouter Auto).
+# Answer calls (Claude direct and OpenRouter Auto), as set by D8 and D10 (docs/m2-protocol.md,
+# section 11) before any data. They replaced temperature 0, "no extended thinking", max_tokens
+# 2,048 / 4,096 and the 120 s timeout: on API version 2026-10-21 any temperature, top_p or top_k
+# returns a 400 error, and the three models think by default.
 calls:
-  temperature: 0
-  extended_thinking: false
-  max_tokens: {chat: 2048, code: 4096}
-  # Retries only on HTTP 429, HTTP 5xx or a timeout. Each attempt is its own record and its own
-  # spending-guard reservation.
-  retry_on: [429, 5xx, timeout]
+  # Body allow-lists: a request body holds only these fields (the clients refuse any other).
+  request_fields: [model, max_tokens, messages, system]         # Anthropic Messages API
+  auto_request_fields: [model, max_tokens, messages, plugins]   # OpenRouter Auto
+  # Not sent, so each model's documented default applies: adaptive thinking, effort medium.
+  thinking: model_default
+  effort: model_default
+  # The same for the three models and Auto. It covers thinking and text together (max output
+  # 128,000 tokens on each model, configs/models.yaml max_output_tokens).
+  max_tokens: {chat: 16000, code: 21333}
+  anthropic_version: "2026-10-21"
+  # Retried: HTTP 408, 409, 429, 5xx, a timeout, a connection never established. At most
+  # max_retries per round; each attempt is its own record and spending-guard reservation. Any
+  # other 4xx stops the whole run (D10).
+  retry_on: [408, 409, 429, 5xx, timeout, connect_error]
   max_retries: 2
-  timeout_s: 120
+  timeout_s: 600            # answer calls, non-streaming
   code_system_prompt: >-
     Solve the task in Python. Reply with one Python code block containing the complete solution
     (the requested function and any imports). Do not include tests or example usage.
+
+# D11: the preflight stage (paid, the user's separate approval). One fixed prompt of ours, never
+# dataset text, through the production builders: Haiku, Sonnet and Opus direct and OpenRouter
+# Auto (the code builder: code_system_prompt, max_tokens code), and one judge call grading
+# judge_answer for prompt. It stops on any error. Each stage listed in required_for refuses to
+# start unless its own --state holds a passing preflight for the current hashes.
+preflight:
+  prompt: "Write a Python function add(a, b) that returns a + b."
+  judge_answer: |-
+    ```python
+    def add(a, b):
+        return a + b
+    ```
+  required_for: [pilot, tune, main]
 
 # U4: datasets. Raw text is never committed: only ids and sha256 hashes (reports/m2/manifest.json).
 datasets:
@@ -102,10 +128,10 @@ datasets:
     detoxify_toxicity_max: 0.1     # dropped at >= this value
     local_keyword_filter: true
   code:
-    # To be chosen by the user before the pilot. The run refuses while this is null.
-    #   mbppplus      = evalplus/mbppplus, licence Apache-2.0 (recommended)
-    #   livecodebench = livecodebench/code_generation_lite, licence "cc" (variant NOT confirmed)
-    name: null
+    # D13: chosen by the user on 2026-12-30 (before any code item was selected): mbppplus =
+    # evalplus/mbppplus, licence Apache-2.0. livecodebench (licence "cc", variant NOT
+    # confirmed) is kept below for the record only. The code split goes to paths.manifest_code.
+    name: mbppplus
     choices:
       mbppplus: {hf_id: evalplus/mbppplus, licence: Apache-2.0}
       livecodebench: {hf_id: livecodebench/code_generation_lite, licence: "cc (variant unconfirmed)"}
@@ -151,7 +177,14 @@ pass_rule:
   # F is shown worse than E by more than delta, F* = this, the highest-quality fixed model.
   fallback_f_star: claude-opus-5-6
   primary_endpoint: chat
+  # Only a judge reply that does not parse after its retry is ungraded; a failed request is
+  # pending, never scored (D10).
   ungraded_score: 0.0
+  # D12: a FAIL against F* becomes INCONCLUSIVE when lower(D_F*) <= +delta < upper(D_F*).
+  inconclusive_if_f_star_not_shown_equal: true
+  # D14: unconfirmed attempt costs are counted at $0 and at their worst case; a verdict is kept
+  # only if both scenarios give the same, else INCONCLUSIVE.
+  unconfirmed_cost_scenarios: [zero, worst_case]
 
 # MDE = (z_0.95 + z_0.80) x SD_d / sqrt(n), paired, 80% power, one-sided alpha 0.05.
 mde:
@@ -165,4 +198,5 @@ paths:
   answers: data/m2/answers
   human: data/m2/human
   reports: reports/m2
-  manifest: reports/m2/manifest.json
+  manifest: reports/m2/manifest.json               # chat split (committed, never edited)
+  manifest_code: reports/m2/manifest-code.json     # code split (D13: a new file)

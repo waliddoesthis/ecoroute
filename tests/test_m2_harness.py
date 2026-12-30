@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from ecoroute.m2 import clients as m2_clients
 from ecoroute.m2 import harness as hs
 from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.billing import (
@@ -277,7 +278,7 @@ def test_paid_stages_refused_while_blockers_exist(tmp_path, no_clients, capsys):
                            environ=env)  # fmt: skip
         out = capsys.readouterr().out
         assert code == hs.EXIT_REFUSED and "refused" in out
-        assert "datasets.code.name is not set" in out
+        assert m2_schema.PREFLIGHT_BLOCKER in out  # D11: no passing preflight yet
         assert env.read == [] and no_clients == []
     assert not (tmp_path / "s.json").exists()
 
@@ -292,20 +293,25 @@ def test_stage_blockers_cover_prices_auto_shape_and_size(cfg, monkeypatch):
         assert any("request shape" in b for b in m2_schema.run_blockers(cfg, stage, today))
     assert not any("request shape" in b for b in hs.stage_blockers(cfg, "tune", today=today))
     monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", "2026-12-31")
-    assert hs.stage_blockers(cfg, "pilot", today=today) == []
+    # D11: pilot, tune and main also wait for a passing preflight (checked by the caller).
+    assert hs.stage_blockers(cfg, "pilot", today=today) == [m2_schema.PREFLIGHT_BLOCKER]
+    assert hs.stage_blockers(cfg, "preflight", today=today) == []
     late = dt.date(2027, 1, 10)
-    got = hs.stage_blockers(cfg, "pilot", today=late)
-    assert any("judge prices" in b for b in got) and any("prices checked" in b for b in got)
+    for stage in ("pilot", "preflight"):
+        got = hs.stage_blockers(cfg, stage, today=late)
+        assert any("judge prices" in b for b in got) and any("prices checked" in b for b in got)
     assert any("split.size is not set" in b for b in hs.stage_blockers(cfg, "main", "100", today))
     cfg["split"]["size"] = "200"
     assert any("differs" in b for b in hs.stage_blockers(cfg, "main", "100", today))
-    assert hs.stage_blockers(cfg, "main", "200", today) == []
+    assert hs.stage_blockers(cfg, "main", "200", today) == [m2_schema.PREFLIGHT_BLOCKER]
     assert hs.stage_blockers(cfg, "dry-run") == []
 
 
 def test_dry_run_cli_end_to_end_bills_nothing(tmp_path, capsys, no_network, monkeypatch):
     monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path)  # test-only answer root
-    code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(tmp_path / "d")],
+    # $2: with D8's max_tokens one Opus or Auto code attempt reserves about $0.43, and the four
+    # workers can hold up to about $1.4 at once (the fakes bill $0, the guard reserves anyway).
+    code = m2_run.main(["--dry-run", "--max-usd", "2", "--data-dir", str(tmp_path / "d")],
                        environ=SpyEnv())  # fmt: skip
     out = capsys.readouterr().out
     assert code == 0, out
@@ -315,7 +321,7 @@ def test_dry_run_cli_end_to_end_bills_nothing(tmp_path, capsys, no_network, monk
     assert sum(1 for r in recs if r.get("role") == "judge") == 4  # one chat item x 4 systems
     assert sum(1 for r in recs if "grader" in r) == 8
     state = tmp_path / "d" / "guard_state.json"
-    g = SpendGuard(1, state, openrouter_fee_rate=0, openrouter_fee_min_usd=0).summary()
+    g = SpendGuard(2, state, openrouter_fee_rate=0, openrouter_fee_min_usd=0).summary()
     assert g["spent_usd"] == 0 and g["held_usd"] == 0
 
 
@@ -335,18 +341,30 @@ def test_pilot_flow_and_call_settings(tmp_path, cfg):
     scores = [r for r in recs if "grader" in r]
     assert len(scores) == 12 and sbx.graded == 4
     assert {s["grader"] for s in scores} == {"judge", "tests"}
-    # Claude: temperature 0, no extended thinking, max_tokens per endpoint, one user turn.
+    # D8: Claude and Auto send only the allow-listed fields (no temperature, top_p, top_k,
+    # thinking, effort or tools: each model's default), max_tokens per endpoint, one user turn.
+    never = {"temperature", "top_p", "top_k", "thinking", "output_config", "reasoning", "tools",
+             "tool_choice", "stream", "stop_sequences"}  # fmt: skip
     for kind, b in fake.bodies:
         if kind == "anthropic":
-            assert b["temperature"] == 0 and "thinking" not in b and "tools" not in b
-            assert b["max_tokens"] == (4096 if "system" in b else 2048)
+            assert set(b) == {"model", "max_tokens", "messages"} | ({"system"} & set(b))
+            assert not never & set(b)
+            assert b["max_tokens"] == (21333 if "system" in b else 16000)
             assert len(b["messages"]) == 1
         elif kind == "auto":
+            assert set(b) == {"model", "max_tokens", "messages", "plugins"} and not never & set(b)
             assert b["plugins"] == [{"id": "auto-router", "allowed_models": SLUGS}]
-            assert b["temperature"] == 0
-        else:  # judge (F2)
+            code = b["messages"][0]["role"] == "system"
+            assert b["max_tokens"] == (21333 if code else 16000)
+        else:  # judge (F2), unchanged by D8
             assert b["model"] == "google/gemini-4-carbon" and b["max_tokens"] == 2000
             assert b["reasoning"] == {"effort": "low"} and b["temperature"] == 0
+    # D8: API version 2026-10-21, the key in x-api-key, no beta header.
+    anth_headers = [h for h in fake.headers if "anthropic-version" in h]
+    assert len(anth_headers) == fake.count("anthropic") == 9
+    for h in anth_headers:
+        assert h["anthropic-version"] == "2026-10-21" and h["x-api-key"] == "test-key"
+        assert "anthropic-beta" not in h
     assert fake.count("judge") == 8  # 2 chat items x (3 Claude + Auto); code by tests
     auto = calls_of(tmp_path / "run" / "records.jsonl", model="openrouter/auto")
     assert all(r["served_model"] == SLUGS[0] for r in auto)
@@ -558,6 +576,95 @@ def test_oauth_tokens_refused():
         OpenRouterClient("", timeout_s=1)
 
 
+# ---------------------------------------------------------------- D8: request bodies
+
+
+def test_d8_bodies_hold_only_the_allow_listed_fields(cfg):
+    calls = cfg["calls"]
+    assert m2_clients.ANTHROPIC_VERSION == calls["anthropic_version"] == "2026-10-21"
+    assert m2_clients.CLAUDE_FIELDS == tuple(calls["request_fields"])
+    assert m2_clients.AUTO_FIELDS == tuple(calls["auto_request_fields"])
+    for system, ep in ((None, "chat"), (calls["code_system_prompt"], "code")):
+        for model in (HAIKU, SONNET, OPUS):
+            b = AnthropicClient.body(cfg["_catalog_entries"][model]["api_id"], "q",
+                                     calls["max_tokens"][ep], system)  # fmt: skip
+            assert "temperature" not in b
+            assert set(b) == {"model", "max_tokens", "messages"} | ({"system"} if system else set())
+            AnthropicClient.check(b, cfg["_catalog_entries"][model]["max_output_tokens"])
+        a = OpenRouterClient.auto_body(SLUGS, "q", calls["max_tokens"][ep], system)
+        assert "temperature" not in a and set(a) == set(calls["auto_request_fields"])
+        OpenRouterClient.check_auto(a)
+
+
+@pytest.mark.parametrize("change", [
+    {"temperature": 0}, {"temperature": 1}, {"top_p": 0.99}, {"top_k": 5},
+    {"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+    {"thinking": {"type": "adaptive"}}, {"output_config": {"effort": "medium"}}, {"tools": []},
+    {"tool_choice": {"type": "auto"}}, {"stream": False}, {"stop_sequences": ["x"]},
+    {"metadata": {}}, {"service_tier": "auto"}, {"max_tokens": 2048}, {"max_tokens": 21333},
+    {"max_tokens": 128001}, {"max_tokens": "16000"}, {"max_tokens": True}, {"system": ""},
+    {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "{"}]},
+])  # fmt: skip
+def test_d8_claude_check_refuses_anything_outside_the_call_settings(change):
+    ok = AnthropicClient.body(HAIKU, "q", 16000)
+    AnthropicClient.check(ok)
+    with pytest.raises(RequestRefused):
+        AnthropicClient.check({**ok, **change})
+    sent = []
+    client = AnthropicClient("k", timeout_s=1, transport=httpx.MockTransport(
+        lambda r: sent.append(r) or httpx.Response(500)))  # fmt: skip
+    with pytest.raises(RequestRefused):
+        client.send({**ok, **change})
+    assert sent == []  # refused before anything is sent
+
+
+def test_d8_code_bodies_use_the_code_max_tokens_and_the_catalog_limit(cfg):
+    sp = cfg["calls"]["code_system_prompt"]
+    code = AnthropicClient.body(OPUS, "q", 21333, sp)
+    AnthropicClient.check(code, cfg["_catalog_entries"][OPUS]["max_output_tokens"])
+    for wrong in (16000, 4096, 21334):
+        with pytest.raises(RequestRefused, match="calls.max_tokens.code"):
+            AnthropicClient.check({**code, "max_tokens": wrong})
+    with pytest.raises(RequestRefused, match="max_output_tokens"):
+        AnthropicClient.check(code, 21332)
+    sent = []
+    limits = {e["api_id"]: e["max_output_tokens"] for e in cfg["_catalog_entries"].values()}
+    client = AnthropicClient("k", timeout_s=1, max_output_tokens={**limits, OPUS: 21332},
+                             transport=httpx.MockTransport(
+                                 lambda r: sent.append(r) or httpx.Response(500)))  # fmt: skip
+    with pytest.raises(RequestRefused, match="max_output_tokens"):
+        client.send(code)
+    with pytest.raises(RequestRefused, match="no max_output_tokens"):
+        client.send({**code, "model": "claude-unknown-model"})
+    assert sent == []
+
+
+@pytest.mark.parametrize("change", [
+    {"temperature": 0}, {"top_p": 1}, {"top_k": 1}, {"reasoning": {"effort": "low"}},
+    {"max_tokens": 2048}, {"max_tokens": 21333}, {"max_tokens": 65537}, {"stream": False},
+    {"provider": {"order": ["anthropic"]}}, {"model": "anthropic/claude-haiku-5.5"},
+    {"messages": [{"role": "system", "content": "s"}]}, {"plugins": None}, {"plugins": []},
+    {"plugins": [{"id": "auto-router", "allowed_models": []}]},
+    {"plugins": [{"id": "auto-router", "allowed_models": [""]}]},
+])  # fmt: skip
+def test_d8_auto_check_refuses_anything_outside_the_call_settings(change):
+    ok = OpenRouterClient.auto_body(SLUGS, "q", 16000)
+    OpenRouterClient.check_auto(ok)
+    with pytest.raises(RequestRefused):
+        OpenRouterClient.check_auto({**ok, **change})
+    code = OpenRouterClient.auto_body(SLUGS, "q", 21333, "Solve it.")
+    OpenRouterClient.check_auto(code)
+    with pytest.raises(RequestRefused, match="calls.max_tokens.code"):
+        OpenRouterClient.check_auto({**code, "max_tokens": 16000})
+    sent = []
+    client = OpenRouterClient("k", timeout_s=1, transport=httpx.MockTransport(
+        lambda r: sent.append(r) or httpx.Response(500)))  # fmt: skip
+    if change.get("model") is None:  # an Auto body: refused before anything is sent
+        with pytest.raises(RequestRefused):
+            client.send({**ok, **change})
+        assert sent == []
+
+
 # ---------------------------------------------------------------- F1-F8
 
 
@@ -657,7 +764,10 @@ def test_f3_a_reply_stopped_at_max_tokens_is_never_continued(tmp_path, cfg):
     assert len(judged) == 4  # graded as they are
     assert any("4 stopped at max_tokens" in x for x in lines)
     with pytest.raises(RequestRefused, match="continuation"):
-        AnthropicClient.check({"temperature": 0, "max_tokens": 2048, "messages": [
+        AnthropicClient.check({"model": HAIKU, "max_tokens": 16000, "messages": [
+            {"role": "user", "content": "q"}, {"role": "assistant", "content": "partial"}]})
+    with pytest.raises(RequestRefused, match="continuation"):
+        OpenRouterClient.check_auto({**OpenRouterClient.auto_body(SLUGS, "q", 16000), "messages": [
             {"role": "user", "content": "q"}, {"role": "assistant", "content": "partial"}]})
 
 
@@ -688,13 +798,24 @@ def test_f4_every_parse_retry_and_http_retry_reserves_its_own_worst_case(tmp_pat
 
 def test_f4_a_parse_retry_the_cap_refuses_is_never_sent(tmp_path, cfg):
     usage = {"prompt_tokens": 500, "completion_tokens": 300, "cost": 0.08}
-    fake = Fake(judge=lambda b, n: or_ok(b, "not json", b["model"], dict(usage)))
+    # The cap admits each answer's worst case (Opus: 16,000 max_tokens at $20/M, D8), but the
+    # answers bill 10,000 output tokens each, so after them and one judge attempt less than a
+    # judge attempt's worst case is left: the parse retry is refused before it is sent.
+    fake = Fake(anth=lambda b, n: anth_ok(b, "x", out=10000),
+                judge=lambda b, n: or_ok(b, "not json", b["model"], dict(usage)))  # fmt: skip
     lines = []
-    h = make(tmp_path, cfg, [chat_item(1, "tuning")], fake, stage="tune", workers=1, cap=0.15,
-             fee=False, lines=lines)  # fmt: skip
-    assert h.plan()["estimate_usd"] < 0.15
+    item = chat_item(1, "tuning")
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1, cap=0.45, fee=False,
+             lines=lines)  # fmt: skip
+    haiku_sonnet_billed = (30 * (0.1 + 2) + 10000 * (0.5 + 10)) / 1e6  # sent before Opus
+    answers_billed = haiku_sonnet_billed + (30 * 4 + 10000 * 20) / 1e6
+    assert haiku_sonnet_billed + h.answer_spec(item, OPUS).worst.usd <= 0.45  # Opus's fits
+    assert h.plan()["estimate_usd"] < 0.45
     assert h.run() == hs.EXIT_STOPPED
+    assert fake.count("anthropic") == 3
     assert fake.count("judge") == 1  # the parse retry was refused before sending
+    (j1,) = [c for c in h.records.calls() if c.role == "judge"]
+    assert answers_billed + 0.08 + j1.worst_case_usd > 0.45  # what the retry would have needed
     assert any(x.startswith("stopped at cap, $") for x in lines)
 
 
@@ -739,7 +860,7 @@ def test_f8_error_billing_quote_is_complete_and_no_auxiliary_service_is_sent(tmp
     src = (ROOT / "src" / "ecoroute" / "m2" / "billing.py").read_text(encoding="utf-8")
     assert ('"An attempt that errors is not charged for its\n# model tokens ... auxiliary '
             'services ... may still be billed"') in src
-    auto = OpenRouterClient.auto_body(SLUGS, "q", 2048)
+    auto = OpenRouterClient.auto_body(SLUGS, "q", 16000)
     check_no_auxiliary(auto)
     check_no_auxiliary({"model": "google/gemini-4-carbon", "messages": []})
     bad = [

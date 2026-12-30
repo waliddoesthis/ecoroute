@@ -5,8 +5,15 @@ Each client sends ONE attempt per send() call: retries, spending-guard reservati
 belong to ecoroute.m2.harness. No client ever continues a reply that stopped at its token limit
 (F3): there is no continuation call here at all, and a stop at the limit is returned as it is.
 
-Every request body is checked before it is sent:
-- Claude: temperature 0, no `thinking` (no extended thinking), no tools, max_tokens as given;
+Every request body is checked before it is sent (docs/m2-protocol.md, D8; the values are the
+pre-registered ones, which load_config checks configs/m2.yaml against):
+- Claude and OpenRouter Auto: only the allow-listed fields (calls.request_fields: model,
+  max_tokens, messages, system; calls.auto_request_fields: model, max_tokens, messages,
+  plugins), so no temperature, top_p, top_k, thinking, output_config (effort), reasoning or
+  tools: each model's default applies (adaptive thinking, effort medium); one user turn (code:
+  after the system prompt); max_tokens exactly calls.max_tokens for the endpoint (chat without a
+  system prompt, code with it), and never above the model's max_output_tokens when the client
+  knows it (configs/models.yaml); header anthropic-version calls.anthropic_version;
 - the judge: the pre-registered model, temperature 0, `reasoning: {"effort": "low"}` and
   max_tokens exactly 2000 (F2: OpenRouter's Gemini 4 guide says max_tokens is a total budget that
   includes reasoning, so it is the hard bound);
@@ -27,8 +34,20 @@ from typing import Any
 
 import httpx
 
+from ecoroute.m2.schema import PREREGISTERED
+
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-ANTHROPIC_VERSION = "2023-06-01"
+# D8: "Anthropic recommends using the latest API version whenever possible"
+# (https://platform.claude.com/docs/en/api/versioning, read 2026-12-30). On it, any temperature,
+# top_p or top_k "returns a 400 error on every model".
+ANTHROPIC_VERSION: str = PREREGISTERED["calls.anthropic_version"]
+# D8: the only fields an answer body may hold, and its max_tokens per endpoint.
+CLAUDE_FIELDS: tuple[str, ...] = tuple(PREREGISTERED["calls.request_fields"])
+AUTO_FIELDS: tuple[str, ...] = tuple(PREREGISTERED["calls.auto_request_fields"])
+ANSWER_MAX_TOKENS: dict[str, int] = {
+    "chat": PREREGISTERED["calls.max_tokens.chat"],
+    "code": PREREGISTERED["calls.max_tokens.code"],
+}
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_GENERATION_URL = "https://openrouter.ai/api/v1/generation"
 AUTO_MODEL = "openrouter/auto"
@@ -93,6 +112,33 @@ def check_no_auxiliary(body: Mapping[str, Any]) -> None:
         raise RequestRefused("M2 sends no plugin (only Auto's model restriction)")
 
 
+def _check_fields(body: Any, allowed: Sequence[str], who: str) -> None:
+    """D8: refuse any field outside the allow-list, and a body without model, max_tokens or
+    messages. Errors name fields only, never a value (rule 3)."""
+    if not isinstance(body, Mapping):
+        raise RequestRefused(f"{who} request body must be a mapping")
+    extra = sorted(str(k) for k in body if k not in allowed)
+    if extra:
+        raise RequestRefused(f"{who} calls send only {list(allowed)}; refused: {extra}")
+    missing = [k for k in ("model", "max_tokens", "messages") if k not in body]
+    if missing:
+        raise RequestRefused(f"{who} calls need {missing}")
+
+
+def _check_max_tokens(
+    body: Mapping[str, Any], endpoint: str, limit: int | None, who: str
+) -> None:
+    """D8: max_tokens is exactly the configured value of the endpoint, and never above the
+    model's max_output_tokens (`limit`, when known)."""
+    mt, want = body.get("max_tokens"), ANSWER_MAX_TOKENS[endpoint]
+    if isinstance(mt, bool) or not isinstance(mt, int) or mt != want:
+        raise RequestRefused(f"{who} {endpoint} calls use max_tokens {want} "
+                             f"(calls.max_tokens.{endpoint})")  # fmt: skip
+    if limit is not None and mt > limit:
+        raise RequestRefused(f"{who} max_tokens {mt} is above the model's max_output_tokens "
+                             f"{limit}")  # fmt: skip
+
+
 def _post(client: httpx.Client, url: str, headers: dict, body: dict) -> dict:
     try:
         r = client.post(url, headers=headers, json=body)
@@ -124,7 +170,10 @@ def _check_key(key: Any, name: str) -> str:
 
 
 class AnthropicClient:
-    """Anthropic Messages API, one attempt per send()."""
+    """Anthropic Messages API, one attempt per send().
+
+    `max_output_tokens` (api_id -> configs/models.yaml max_output_tokens), when given, makes
+    send() refuse a model it has no limit for and a max_tokens above the model's limit."""
 
     def __init__(
         self,
@@ -133,9 +182,11 @@ class AnthropicClient:
         timeout_s: float,
         transport: httpx.BaseTransport | None = None,
         url: str = ANTHROPIC_URL,
+        max_output_tokens: Mapping[str, int] | None = None,
     ):
         self._key = _check_key(api_key, "ANTHROPIC_API_KEY")
         self._url = url
+        self._limits = None if max_output_tokens is None else dict(max_output_tokens)
         self._http = httpx.Client(timeout=timeout_s, transport=transport)
 
     def __repr__(self) -> str:  # never show the key
@@ -143,12 +194,13 @@ class AnthropicClient:
 
     @staticmethod
     def body(api_id: str, prompt: str, max_tokens: int, system: str | None = None) -> dict:
-        """The pre-registered call: user turn only (chat) or the fixed system prompt (code),
-        temperature 0, no extended thinking, max_tokens as the protocol gives it."""
+        """The pre-registered call (D8): the user turn only (chat), or the fixed system prompt
+        and the task (code), max_tokens as the protocol gives it, and nothing else: no
+        temperature, top_p, top_k, thinking or effort field, so each model's documented default
+        applies (adaptive thinking, effort medium)."""
         b: dict[str, Any] = {
             "model": api_id,
             "max_tokens": int(max_tokens),
-            "temperature": 0,
             "messages": [{"role": "user", "content": prompt}],
         }
         if system is not None:
@@ -156,22 +208,31 @@ class AnthropicClient:
         return b
 
     @staticmethod
-    def check(body: Mapping[str, Any]) -> None:
-        if body.get("temperature") != 0:
-            raise RequestRefused("Claude calls use temperature 0")
-        if "thinking" in body:
-            raise RequestRefused("Claude calls use no extended thinking")
-        for key in ("tools", "tool_choice", "mcp_servers"):
-            if key in body:
-                raise RequestRefused(f"Claude calls send no {key}")
-        if body.get("max_tokens") not in (2048, 4096):
-            raise RequestRefused("Claude max_tokens is 2048 (chat) or 4096 (code)")
-        msgs = body.get("messages")
-        if not isinstance(msgs, list) or len(msgs) != 1 or msgs[0].get("role") != "user":
+    def check(body: Mapping[str, Any], max_output_tokens: int | None = None) -> None:
+        """Refuse a body outside the call settings (D8): a field outside calls.request_fields,
+        anything but one user turn, a max_tokens other than the endpoint's configured value
+        (code: with the system prompt; chat: without), or above `max_output_tokens`."""
+        _check_fields(body, CLAUDE_FIELDS, "Claude")
+        if not isinstance(body["model"], str) or not body["model"]:
+            raise RequestRefused("Claude calls need a model id")
+        msgs = body["messages"]
+        one_turn = (isinstance(msgs, list) and len(msgs) == 1 and isinstance(msgs[0], Mapping)
+                    and msgs[0].get("role") == "user" and isinstance(msgs[0].get("content"), str))
+        if not one_turn:
             raise RequestRefused("Claude calls send one user turn (no continuation)")
+        if "system" in body and (not isinstance(body["system"], str) or not body["system"]):
+            raise RequestRefused("Claude system prompt must be non-empty text")
+        endpoint = "code" if "system" in body else "chat"
+        _check_max_tokens(body, endpoint, max_output_tokens, "Claude")
 
     def send(self, body: dict) -> Reply:
-        self.check(body)
+        limit = None
+        if self._limits is not None:
+            model = body.get("model") if isinstance(body, Mapping) else None
+            if model not in self._limits:
+                raise RequestRefused("no max_output_tokens is known for this model")
+            limit = self._limits[model]
+        self.check(body, limit)
         headers = {"x-api-key": self._key, "anthropic-version": ANTHROPIC_VERSION}
         data = _post(self._http, self._url, headers, body)
         blocks = data.get("content")
@@ -211,7 +272,10 @@ class OpenRouterClient:
     def auto_body(
         allowed_models: Sequence[str], prompt: str, max_tokens: int, system: str | None = None
     ) -> dict:
-        """OpenRouter Auto restricted to `allowed_models`, same settings as the Claude calls."""
+        """OpenRouter Auto restricted to `allowed_models`, with the settings of the Claude calls
+        (D8): the same messages and max_tokens, and no temperature, top_p, top_k or reasoning
+        field ("When a sampling parameter is absent from your request, OpenRouter omits it
+        upstream", https://openrouter.ai/docs/api_reference/parameters, read 2026-12-30)."""
         if not allowed_models or any(not isinstance(m, str) or not m for m in allowed_models):
             raise RequestRefused("OpenRouter Auto needs the confirmed allowed_models slugs")
         msgs = [{"role": "user", "content": prompt}]
@@ -220,10 +284,38 @@ class OpenRouterClient:
         return {
             "model": AUTO_MODEL,
             "messages": msgs,
-            "temperature": 0,
             "max_tokens": int(max_tokens),
             "plugins": [{"id": AUTO_ROUTER_PLUGIN, "allowed_models": list(allowed_models)}],
         }
+
+    @staticmethod
+    def check_auto(body: Mapping[str, Any]) -> None:
+        """Refuse an Auto body outside the call settings (D8): a field outside
+        calls.auto_request_fields, no allowed_models restriction, anything but one user turn
+        (after the system prompt for code), or a max_tokens other than the endpoint's value."""
+        _check_fields(body, AUTO_FIELDS, "Auto")
+        plugins = body.get("plugins")
+        p = plugins[0] if isinstance(plugins, list) and len(plugins) == 1 else None
+        allowed = p.get("allowed_models") if isinstance(p, Mapping) else None
+        restricted = (
+            isinstance(p, Mapping) and set(p) == {"id", "allowed_models"}
+            and p["id"] == AUTO_ROUTER_PLUGIN and isinstance(allowed, list) and bool(allowed)
+            and all(isinstance(m, str) and m for m in allowed)
+        )  # fmt: skip
+        if body["model"] != AUTO_MODEL or not restricted:
+            # Rule 2: Auto may only pick from the cleared pool, so the restriction is required.
+            raise RequestRefused("Auto calls use openrouter/auto with one auto-router "
+                                 "allowed_models restriction")  # fmt: skip
+        msgs = body["messages"]
+        shaped = isinstance(msgs, list) and all(
+            isinstance(m, Mapping) and set(m) == {"role", "content"}
+            and isinstance(m["content"], str) for m in msgs
+        )  # fmt: skip
+        roles = [m["role"] for m in msgs] if shaped else None
+        if roles not in (["user"], ["system", "user"]):
+            raise RequestRefused("Auto calls send one user turn, after the system prompt for code "
+                                 "(no continuation)")  # fmt: skip
+        _check_max_tokens(body, "code" if roles[0] == "system" else "chat", None, "Auto")
 
     @staticmethod
     def check_judge(body: Mapping[str, Any], model: str, max_tokens: int) -> None:
@@ -238,8 +330,8 @@ class OpenRouterClient:
 
     def send(self, body: dict) -> Reply:
         check_no_auxiliary(body)
-        if body.get("model") == AUTO_MODEL and body.get("temperature") != 0:
-            raise RequestRefused("Auto calls use temperature 0")
+        if body.get("model") == AUTO_MODEL:
+            self.check_auto(body)
         headers = {"Authorization": f"Bearer {self._key}"}
         data = _post(self._http, self._url, headers, body)
         choices = data.get("choices")

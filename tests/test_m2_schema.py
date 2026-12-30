@@ -1,13 +1,17 @@
 import datetime as dt
+import hashlib
 import math
 import re
+from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
 from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.schema import (
+    OUTCOMES,
     PREREGISTERED,
     PREREGISTERED_SHA256,
     CallRecord,
@@ -20,6 +24,7 @@ from ecoroute.m2.schema import (
     overall_verdict,
     require_run_ready,
     run_blockers,
+    scenario_verdict,
     select_reference,
     verdict,
 )
@@ -131,36 +136,60 @@ def test_uncleared_model_is_refused(tmp_path):
         load_config(CONFIG, catalog=cp)
 
 
-def test_code_dataset_is_left_to_the_user_and_the_run_refuses(cfg):
+def test_code_dataset_is_mbppplus_and_paid_stages_wait_for_the_preflight(cfg):
+    # D13: the user chose MBPP+; D11: every paid stage but the preflight needs a passing one.
     code = cfg["datasets"]["code"]
-    assert code["name"] is None
-    assert set(code["choices"]) == {"mbppplus", "livecodebench"}
-    assert code["choices"]["mbppplus"]["licence"] == "Apache-2.0"
+    assert code["name"] == "mbppplus"
+    assert code["choices"]["mbppplus"] == {"hf_id": "evalplus/mbppplus", "licence": "Apache-2.0"}
+    assert cfg["paths"]["manifest_code"] == "reports/m2/manifest-code.json"
+    assert cfg["paths"]["manifest"] == "reports/m2/manifest.json"  # the chat split, unchanged
     for stage in ("pilot", "tune", "main"):
-        assert any("datasets.code.name" in b for b in run_blockers(cfg, stage, FRESH))
+        assert m2_schema.PREFLIGHT_BLOCKER in run_blockers(cfg, stage, FRESH)
         with pytest.raises(ConfigError, match="run refused"):
             require_run_ready(cfg, stage, FRESH)
+    assert m2_schema.PREFLIGHT_BLOCKER not in run_blockers(cfg, "preflight", FRESH)
     assert run_blockers(cfg, "dry-run") == []
 
 
 def test_run_allowed_once_choices_are_made(tmp_path, monkeypatch):
     def choose(c):
-        c["datasets"]["code"]["name"] = "mbppplus"
         c["systems"]["openrouter_auto"]["allowed_models"] = ["x/a", "x/b", "x/c"]
         c["split"]["size"] = "100"
 
     c = load_config(write_cfg(tmp_path, choose), catalog=CATALOG)
     monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", None)
-    assert run_blockers(c, "tune", FRESH) == []
+    shape = "OpenRouter Auto request shape (allowed_models) not re-read on run day"
+    assert run_blockers(c, "tune", FRESH, preflight_passed=True) == []
     for stage in ("pilot", "main"):  # the Auto stages wait for the run-day request-shape check
-        assert run_blockers(c, stage, FRESH) == [
-            "OpenRouter Auto request shape (allowed_models) not re-read on run day"
-        ]
+        assert run_blockers(c, stage, FRESH, preflight_passed=True) == [shape]
+    assert run_blockers(c, "preflight", FRESH) == [shape]  # its Auto probe waits too
     monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", "2026-12-30")
+    assert run_blockers(c, "preflight", FRESH) == []
     for stage in ("pilot", "tune", "main"):
-        assert run_blockers(c, stage, FRESH) == []
-    stale = run_blockers(c, "pilot", FRESH + dt.timedelta(days=30))
-    assert len(stale) == 3 and all("prices checked" in b for b in stale)
+        assert run_blockers(c, stage, FRESH) == [m2_schema.PREFLIGHT_BLOCKER]  # D11 gate
+        assert run_blockers(c, stage, FRESH, preflight_passed=True) == []
+        require_run_ready(c, stage, FRESH, preflight_passed=True)
+    for stage in ("preflight", "pilot"):
+        stale = run_blockers(c, stage, FRESH + dt.timedelta(days=30), preflight_passed=True)
+        assert len(stale) == 3 and all("prices checked" in b for b in stale)
+
+
+def test_preflight_stage_needs_slugs_shape_and_fresh_prices_but_no_dataset(cfg, monkeypatch):
+    # run_blockers("preflight") = Auto slugs + AUTO_SHAPE_CHECKED + price ages (no dataset check).
+    monkeypatch.setattr(m2_schema, "AUTO_SHAPE_CHECKED", None)
+    got = run_blockers(cfg, "preflight", FRESH)
+    assert len(got) == 2
+    assert any("allowed_models" in b for b in got) and any("request shape" in b for b in got)
+    no_name = {**cfg, "datasets": {**cfg["datasets"], "code": {**cfg["datasets"]["code"],
+                                                                "name": None}}}  # fmt: skip
+    assert run_blockers(no_name, "preflight", FRESH) == got  # the preflight uses no dataset item
+    assert any("datasets.code.name" in b for b in run_blockers(no_name, "tune", FRESH))
+    stale = run_blockers(cfg, "preflight", FRESH + dt.timedelta(days=8))
+    assert sum("prices checked" in b for b in stale) == 3
+    assert "preflight" in m2_schema.STAGES and "preflight" in m2_schema.AUTO_STAGES
+    assert "preflight" in m2_schema.SPLITS and "tune" not in m2_schema.AUTO_STAGES
+    with pytest.raises(ConfigError, match="unknown stage"):
+        run_blockers(cfg, "preflight-all", FRESH)
 
 
 def test_unknown_code_dataset_is_refused(tmp_path):
@@ -234,12 +263,77 @@ def test_preregistered_keys_all_checked(cfg):
         "datasets.chat.languages",
         "mde.chat_sd",
         "mde.code_discordant",
+        # D8-D14 (2026-12-30, before any data)
+        *NEW_PREREGISTERED,
     ):
         assert key in PREREGISTERED, key
-    assert "judge.prompt" in PREREGISTERED_SHA256
-    # Values the user or the run day sets are not frozen.
-    for key in ("datasets.code.name", "split.size", "systems.openrouter_auto.allowed_models"):
+    for key in ("judge.prompt", "calls.code_system_prompt", "preflight.prompt",
+                "preflight.judge_answer"):  # fmt: skip
+        assert key in PREREGISTERED_SHA256, key
+    # Values the run day or the user after the pilot sets are not frozen.
+    for key in ("split.size", "systems.openrouter_auto.allowed_models"):
         assert key not in PREREGISTERED and key not in PREREGISTERED_SHA256
+    # D8: the old call settings are gone from the config and from the freeze.
+    for key in ("calls.temperature", "calls.extended_thinking"):
+        assert key not in PREREGISTERED
+        assert key.split(".")[1] not in cfg["calls"]
+
+
+# D8-D14: every pre-registered value added on 2026-12-30, with a changed value that must be refused.
+NEW_PREREGISTERED = {
+    "calls.request_fields": ["model", "max_tokens", "messages", "system", "temperature"],
+    "calls.auto_request_fields": ["model", "max_tokens", "messages", "plugins", "reasoning"],
+    "calls.thinking": "adaptive",
+    "calls.effort": "high",
+    "calls.max_tokens.chat": 2048,
+    "calls.max_tokens.code": 4096,
+    "calls.anthropic_version": "2023-06-01",
+    "calls.retry_on": [429, "5xx", "timeout"],
+    "calls.timeout_s": 120,
+    "judge.timeout_s": 600,
+    "preflight.required_for": ["pilot"],
+    "datasets.code.name": "livecodebench",
+    "paths.manifest_code": "reports/m2/manifest.json",
+    "pass_rule.inconclusive_if_f_star_not_shown_equal": False,
+    "pass_rule.unconfirmed_cost_scenarios": ["zero"],
+}
+
+
+def test_new_preregistered_values_match_the_config(cfg):
+    want = {
+        "calls.request_fields": ["model", "max_tokens", "messages", "system"],
+        "calls.auto_request_fields": ["model", "max_tokens", "messages", "plugins"],
+        "calls.thinking": "model_default",
+        "calls.effort": "model_default",
+        "calls.max_tokens.chat": 16000,
+        "calls.max_tokens.code": 21333,
+        "calls.anthropic_version": "2026-10-21",
+        "calls.retry_on": [408, 409, 429, "5xx", "timeout", "connect_error"],
+        "calls.timeout_s": 600,
+        "judge.timeout_s": 120,
+        "preflight.required_for": ["pilot", "tune", "main"],
+        "datasets.code.name": "mbppplus",
+        "paths.manifest_code": "reports/m2/manifest-code.json",
+        "pass_rule.inconclusive_if_f_star_not_shown_equal": True,
+        "pass_rule.unconfirmed_cost_scenarios": ["zero", "worst_case"],
+    }
+    assert set(want) == set(NEW_PREREGISTERED)
+    for key, value in want.items():
+        assert PREREGISTERED[key] == value, key
+        node = cfg
+        for part in key.split("."):
+            node = node[part]
+        assert node == value and type(node) is type(value), key
+    # The judge keeps its settings (D8): only its timeout is newly frozen.
+    j = cfg["judge"]
+    assert (j["max_tokens"], j["reasoning_effort"], j["temperature"]) == (2000, "low", 0)
+    # The preflight texts are ours, short, and frozen by sha256 (D11).
+    p = cfg["preflight"]
+    assert p["prompt"] == "Write a Python function add(a, b) that returns a + b."
+    assert p["judge_answer"] == "```python\ndef add(a, b):\n    return a + b\n```"
+    for key in ("prompt", "judge_answer"):
+        digest = hashlib.sha256(p[key].encode("utf-8")).hexdigest()
+        assert digest == PREREGISTERED_SHA256[f"preflight.{key}"]
 
 
 def _set(cfg, dotted, value):
@@ -274,12 +368,62 @@ def _set(cfg, dotted, value):
         ("datasets.overlap_check.ngram", 13),
         ("mde.chat_sd", [0.3, 0.25, 0.2]),
         ("mde.code_discordant", [0.3, 0.2, 0.1]),
+        # D8-D14: each new pre-registered value, and the two preflight texts (sha256).
+        *NEW_PREREGISTERED.items(),
+        ("preflight.prompt", "Write a haiku about routers."),
+        ("preflight.judge_answer", "```python\ndef add(a, b):\n    return a - b\n```"),
     ],
 )
 def test_each_protocol_value_change_is_refused(tmp_path, key, value):
     p = write_cfg(tmp_path, lambda c: _set(c, key, value))
     with pytest.raises(ConfigError, match=re.escape(key)):
         load_config(p, catalog=CATALOG)
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [("calls.temperature", 0), ("calls.extended_thinking", False), ("calls.top_p", 0.99),
+     ("calls.top_k", 40), ("calls.output_config", {"effort": "low"}), ("calls.stream", True)],
+)
+def test_a_sampling_or_thinking_setting_in_calls_is_refused(tmp_path, key, value):
+    # D8: the clients send only calls.request_fields / calls.auto_request_fields, so a config
+    # that names any other call setting (the removed temperature 0 too) is refused.
+    p = write_cfg(tmp_path, lambda c: _set(c, key, value))
+    with pytest.raises(ConfigError, match=re.escape(key.split(".")[1])):
+        load_config(p, catalog=CATALOG)
+
+
+@pytest.mark.parametrize(
+    "edit, match",
+    [
+        (lambda m: m.pop("max_output_tokens"), "max_output_tokens"),
+        (lambda m: m.update(max_output_tokens=True), "max_output_tokens"),
+        (lambda m: m.update(max_output_tokens=21332), "calls.max_tokens.code"),
+        (lambda m: m.update(max_output_tokens=15999), "calls.max_tokens"),
+        (lambda m: m.pop("max_output_tokens_source"), "source and date"),
+        (lambda m: m.pop("max_output_tokens_checked"), "source and date"),
+    ],
+)
+def test_catalog_max_output_tokens_is_required_and_covers_max_tokens(tmp_path, edit, match):
+    cat = yaml.safe_load(CATALOG.read_text(encoding="utf-8"))
+    for m in cat["models"]:
+        if m["name"] == "claude-opus-5-6":
+            edit(m)
+    cp = tmp_path / "models.yaml"
+    cp.write_text(yaml.safe_dump(cat), encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_config(CONFIG, catalog=cp)
+
+
+def test_catalog_max_output_tokens_of_the_three_models(cfg):
+    for name in cfg["models"]:
+        e = cfg["_catalog_entries"][name]
+        assert e["max_output_tokens"] == 128000
+        assert e["max_output_tokens_source"] == (
+            f"https://platform.claude.com/docs/en/models/{name.removeprefix('claude-')}/overview"
+        )
+        assert e["max_output_tokens_checked"] == "2026-12-30"
+        assert max(cfg["calls"]["max_tokens"].values()) <= e["max_output_tokens"]
 
 
 # ---------------------------------------------------------------- pass rule
@@ -299,13 +443,26 @@ def test_reference_skips_a_cheaper_model_only_when_shown_worse():
     assert select_reference(d) == HAIKU
 
 
+def old_verdict(d_ci, r_ci, delta=0.05, cost_ratio_max=0.75):
+    """Section 10's rule before D12, as schema.verdict was at 9f2f380 (the reference)."""
+    (d_lo, d_hi), (r_lo, r_hi) = d_ci, r_ci
+    if d_lo >= -delta and r_hi <= cost_ratio_max:
+        return "PASS"
+    if d_hi < -delta or r_lo > cost_ratio_max:
+        return "FAIL"
+    return "INCONCLUSIVE"
+
+
 def test_reviewer_scenario_a_wide_cheap_interval_keeps_haiku():
     # D_Haiku = +0.02 [-0.03, +0.07]; D_Sonnet = 0.00 [-0.05, +0.05]. E costs about Haiku's price.
     d = {HAIKU: (-0.03, 0.07), SONNET: (-0.05, 0.05), OPUS: (-0.08, 0.02)}
     r = {HAIKU: (0.85, 1.05), SONNET: (0.05, 0.08), OPUS: (0.02, 0.04)}
     assert select_reference(d) == HAIKU
     f_star, out = endpoint_verdict(d, r)
-    assert f_star == HAIKU and out != "PASS"
+    # D12: a cost FAIL against Haiku, whose interval reaches above +delta (Haiku may be worse than
+    # E by more than delta), is INCONCLUSIVE: before D12 it was a FAIL.
+    assert (f_star, out) == (HAIKU, "INCONCLUSIVE")
+    assert old_verdict(d[HAIKU], r[HAIKU]) == "FAIL"
     # The old rule (upper <= +delta) would have picked Sonnet, and Sonnet would PASS.
     assert verdict(d[SONNET], r[SONNET]) == "PASS"
 
@@ -316,7 +473,7 @@ def test_reviewer_scenario_b_e_better_than_all_uses_the_cheapest():
     r = {HAIKU: (0.90, 1.10), SONNET: (0.05, 0.07), OPUS: (0.02, 0.04)}
     f_star, out = endpoint_verdict(d, r)
     assert f_star == HAIKU
-    assert out != "PASS"
+    assert out == "INCONCLUSIVE"  # D12; never a PASS
     assert verdict(d[OPUS], r[OPUS]) == "PASS"  # what the old fallback to Opus would have said
 
 
@@ -324,10 +481,97 @@ def test_verdict_three_outcomes():
     assert verdict((-0.04, 0.03), (0.50, 0.75)) == "PASS"
     assert verdict((-0.12, -0.06), (0.50, 0.60)) == "FAIL"
     assert verdict((-0.02, 0.03), (0.76, 0.90)) == "FAIL"
+    assert verdict((-0.02, 0.06), (0.76, 0.90)) == "INCONCLUSIVE"  # D12
     assert verdict((-0.08, 0.02), (0.50, 0.60)) == "INCONCLUSIVE"
     assert verdict((-0.02, 0.03), (0.60, 0.80)) == "INCONCLUSIVE"
     with pytest.raises(ValueError):
         verdict((0.1, -0.1), (0.5, 0.6))
+
+
+def test_d12_every_case_of_the_pass_rule():
+    cost_fail = {HAIKU: (0.80, 0.95), SONNET: (0.05, 0.08), OPUS: (0.02, 0.04)}
+    cost_pass = {HAIKU: (0.40, 0.60), SONNET: (0.05, 0.08), OPUS: (0.02, 0.04)}
+    others = {SONNET: (-0.03, 0.03), OPUS: (-0.04, 0.02)}
+    # An ambiguous F* (lower <= +delta < upper) with a cost FAIL: INCONCLUSIVE (was FAIL).
+    d = {HAIKU: (-0.02, 0.09), **others}
+    assert endpoint_verdict(d, cost_fail) == (HAIKU, "INCONCLUSIVE")
+    assert old_verdict(d[HAIKU], cost_fail[HAIKU]) == "FAIL"
+    # A settled F* (upper <= +delta; the boundary is settled) with a cost FAIL: FAIL.
+    for hi in (0.05, 0.03):
+        d = {HAIKU: (-0.02, hi), **others}
+        assert endpoint_verdict(d, cost_fail) == (HAIKU, "FAIL")
+    # A quality FAIL (upper < -delta) stays FAIL, with or without a cost FAIL.
+    d = {HAIKU: (-0.12, -0.06), **others}
+    assert endpoint_verdict(d, cost_fail) == (HAIKU, "FAIL")
+    assert endpoint_verdict(d, cost_pass) == (HAIKU, "FAIL")
+    # PASS is unchanged, an ambiguous F* included.
+    for d_haiku in ((-0.02, 0.09), (-0.04, 0.03), (-0.05, 0.0)):
+        assert endpoint_verdict({HAIKU: d_haiku, **others}, cost_pass) == (HAIKU, "PASS")
+    # An INCONCLUSIVE stays INCONCLUSIVE.
+    r = dict(cost_pass, **{HAIKU: (0.70, 0.90)})
+    assert endpoint_verdict({HAIKU: (-0.02, 0.09), **others}, r) == (HAIKU, "INCONCLUSIVE")
+    # The flag is the pre-registered value; off, the rule is the old one.
+    assert PREREGISTERED["pass_rule.inconclusive_if_f_star_not_shown_equal"] is True
+    d = {HAIKU: (-0.02, 0.09), **others}
+    assert endpoint_verdict(d, cost_fail, inconclusive_if_not_shown_equal=False) == (HAIKU, "FAIL")
+
+
+def test_d12_opus_as_reference_by_the_rule_and_by_the_fallback():
+    r_fail = {HAIKU: (0.10, 0.20), SONNET: (0.05, 0.10), OPUS: (0.80, 0.95)}
+    r_pass = dict(r_fail, **{OPUS: (0.40, 0.60)})
+    # Opus is F* by the rule (Haiku and Sonnet shown worse), its interval reaching above +delta:
+    # the cost FAIL is INCONCLUSIVE.
+    d = {HAIKU: (0.20, 0.40), SONNET: (0.06, 0.15), OPUS: (0.01, 0.08)}
+    assert endpoint_verdict(d, r_fail) == (OPUS, "INCONCLUSIVE")
+    # The fallback: all three shown worse (lower > +delta), F* = Opus. D12 never applies there.
+    d = {HAIKU: (0.20, 0.40), SONNET: (0.10, 0.20), OPUS: (0.051, 0.12)}
+    assert select_reference(d) == OPUS
+    assert endpoint_verdict(d, r_fail) == (OPUS, "FAIL")
+    assert old_verdict(d[OPUS], r_fail[OPUS]) == "FAIL"
+    assert endpoint_verdict(d, r_pass) == (OPUS, "PASS")
+
+
+def test_d12_equivalence_on_10000_random_interval_pairs():
+    # new == INCONCLUSIVE exactly when old == INCONCLUSIVE, or old == FAIL and
+    # lower(D) <= +delta < upper(D); otherwise new == old (PASS and quality FAIL unchanged).
+    rng = np.random.default_rng(20261230)
+    seen: Counter = Counter()
+    for k in range(10000):
+        d = np.sort(rng.uniform(-0.3, 0.3, 2))
+        r = np.sort(rng.uniform(0.3, 1.2, 2))
+        if k % 2:  # on a 0.01 grid, so the boundaries -0.05, +0.05 and 0.75 are hit exactly
+            d, r = np.round(d, 2), np.round(r, 2)
+        d_ci, r_ci = (float(d[0]), float(d[1])), (float(r[0]), float(r[1]))
+        old, new = old_verdict(d_ci, r_ci), verdict(d_ci, r_ci)
+        unsettled = d_ci[0] <= 0.05 < d_ci[1]
+        assert (new == "INCONCLUSIVE") == (old == "INCONCLUSIVE" or (old == "FAIL" and unsettled))
+        assert new == ("INCONCLUSIVE" if old == "FAIL" and unsettled else old)
+        if old == "PASS" or d_ci[1] < -0.05:  # PASS and a quality FAIL never change
+            assert new == old
+        assert verdict(d_ci, r_ci, inconclusive_if_not_shown_equal=False) == old
+        seen[(old, new)] += 1
+    assert set(seen) == {("PASS", "PASS"), ("FAIL", "FAIL"), ("FAIL", "INCONCLUSIVE"),
+                         ("INCONCLUSIVE", "INCONCLUSIVE")}  # fmt: skip
+    assert min(seen.values()) >= 300
+
+
+def test_d14_scenario_verdict_keeps_only_an_agreed_verdict():
+    assert m2_schema.COST_SCENARIOS == ("zero", "worst_case")
+    for o in OUTCOMES:
+        assert scenario_verdict({"zero": o, "worst_case": o}) == o
+    for a in OUTCOMES:
+        for b in OUTCOMES:
+            if a != b:
+                assert scenario_verdict({"zero": a, "worst_case": b}) == "INCONCLUSIVE"
+    # The overall verdict combines each scenario's own overall verdict: chat PASS in both, code
+    # INCONCLUSIVE at $0 but FAIL at worst case -> overall PASS vs FAIL -> INCONCLUSIVE.
+    zero, worst = overall_verdict("PASS", "INCONCLUSIVE"), overall_verdict("PASS", "FAIL")
+    assert scenario_verdict({"zero": zero, "worst_case": worst}) == "INCONCLUSIVE"
+    for bad in ({"zero": "PASS"}, {"zero": "PASS", "worst_case": "pass"},
+                {"zero": "PASS", "worst_case": "PASS", "held": "PASS"},
+                {"zero": "PASS", "worst_case": None}, [("zero", "PASS"), ("worst_case", "PASS")]):
+        with pytest.raises(ValueError):
+            scenario_verdict(bad)
 
 
 def test_overall_verdict_code_only_blocks_by_failing():
@@ -347,6 +591,52 @@ def test_protocol_states_conservative_reference_and_chat_only_savings():
     assert "F* named as its baseline" in text
     assert "Code can only block a pass, by failing" in text
     assert "most likely be INCONCLUSIVE" in text
+
+
+ML, MLS = re.MULTILINE, re.MULTILINE | re.DOTALL
+
+
+def test_protocol_has_the_deviations_d8_to_d14_dated_before_any_data():
+    text = PROTOCOL.read_text(encoding="utf-8")
+    assert len(re.findall(r"^\*\*D(8|9|10|11|12|13|14), 2026-12-30", text, ML)) == 7
+    assert re.findall(r"^\*\*(D\d+), ", text, ML) == [f"D{i}" for i in range(1, 15)]
+    sec11 = text.split("## 11. Deviations", 1)[1]
+    entries = {m.group(1): " ".join(m.group(0).split())
+               for m in re.finditer(r"^\*\*(D\d+), .*?(?=^\*\*D\d+, |\Z)", sec11, MLS)}
+    for i in range(8, 15):
+        e = entries[f"D{i}"]
+        assert "before any answer existed" in e and "user's instruction of 2026-12-30" in e, i
+        assert "Why it does not bias" in e, i
+    flat = " ".join(text.split())
+    for needle in ("`anthropic-version: 2026-10-21`", "max_tokens 16,000 for chat and 21,333 for code",
+                   "answer-call timeout of 600 s", "lower(D_F*) <= +delta < upper(D_F*)",
+                   "reports/m2/manifest-code.json", "evalplus/mbppplus",
+                   "b2d74c91837c3f2a20c1299ae98133cbe7cfa077", "`zero`", "`worst_case`",
+                   "is pending: no score is written", "every other non-retryable 4xx"):  # fmt: skip
+        assert needle in flat, needle
+
+
+def test_protocol_notes_under_each_superseded_paragraph_and_original_text_kept():
+    text = PROTOCOL.read_text(encoding="utf-8")
+    sections = {m.group(1): m.group(2)
+                for m in re.finditer(r"^## (\d+)\. [^\n]*\n(.*?)(?=^## )", text, MLS)}
+    want = {"3": {"D13"}, "4": {"D13"}, "5": {"D8", "D10", "D11", "D14"}, "6": {"D9", "D10"},
+            "7": {"D8", "D14"}, "8": {"D14"}, "9": {"D9", "D10", "D11"},
+            "10": {"D10", "D12", "D14"}}  # fmt: skip
+    for num, ids in want.items():
+        notes = re.findall(r"^\s*_(?:Changed|Added) before any data by ([^:]+):", sections[num],
+                           ML)  # fmt: skip
+        assert ids <= set(re.findall(r"D\d+", " ".join(notes))), num
+    flat = " ".join(text.split())
+    for original in (
+        "temperature 0, no extended thinking, max_tokens 2,048 for chat and 4,096 for code",
+        "Retries only on HTTP 429, HTTP 5xx or a timeout, at most 2 retries (3 attempts).",
+        "An item whose answer is missing after all attempts counts as ungraded (q = 0).",
+        "FAIL iff upper(D_F*) < -delta OR lower(R_F*) > 0.75. INCONCLUSIVE otherwise.",
+        "Code: **to be chosen by the user before the pilot**",
+        "is committed to `reports/m2/manifest.json` before any answer is generated.",
+    ):
+        assert original in flat, original
 
 
 # ---------------------------------------------------------------- records

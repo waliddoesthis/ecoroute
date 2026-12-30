@@ -24,6 +24,12 @@
 #                    approximately 30 percent more tokens on Claude Haiku 5.5 than on Claude
 #                    Haiku 4.5". So 1.3 for the 5.x Claude models (an approximation:
 #                    the real ratio varies with the content), 1.0 for Claude Haiku 4.5.
+# max_output_tokens: the most output tokens (thinking and text together) one request may ask
+#                    for, from max_output_tokens_source, read on max_output_tokens_checked.
+#                    The M2 clients refuse a max_tokens above it (docs/m2-protocol.md, D8).
+#                    The overview pages say "Max output 128K tokens" (read 2026-12-30), and
+#                    build-with-claude/thinking/reference/configuration ("Output limit"):
+#                    "max_tokens covers thinking and text together"; 128K is taken as 128,000.
 # energy           : Wh per 1K output tokens.
 #                    source "measured": we measure it on the GPU (NVML).
 #                    source "prior": order-of-magnitude estimate by tier; providers do not publish
@@ -131,6 +137,9 @@ models:
     provider: anthropic
     api_id: claude-haiku-5-5
     context: 1000000
+    max_output_tokens: 128000
+    max_output_tokens_source: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+    max_output_tokens_checked: "2026-12-30"
     price_in_per_mtok: 0.10
     price_out_per_mtok: 0.50
     price_cache_read_per_mtok: 0.01
@@ -192,6 +201,9 @@ models:
     provider: anthropic
     api_id: claude-sonnet-5-6
     context: 1000000
+    max_output_tokens: 128000
+    max_output_tokens_source: https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+    max_output_tokens_checked: "2026-12-30"
     price_in_per_mtok: 2.00
     price_out_per_mtok: 10.00
     price_cache_read_per_mtok: 0.10
@@ -247,6 +259,9 @@ models:
     provider: anthropic
     api_id: claude-opus-5-6
     context: 1000000
+    max_output_tokens: 128000
+    max_output_tokens_source: https://platform.claude.com/docs/en/models/opus-5-6/overview
+    max_output_tokens_checked: "2026-12-30"
     price_in_per_mtok: 4.00
     price_out_per_mtok: 20.00
     price_cache_read_per_mtok: 0.20

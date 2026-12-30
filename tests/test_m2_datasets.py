@@ -393,12 +393,13 @@ def test_committed_split_files_contain_no_prompt_text():
 
 
 def test_code_split_refused_until_the_dataset_is_chosen():
+    # D13: the user chose MBPP+, now pre-registered; the loader still refuses a config without it.
     cfg = load_config(ROOT / "configs/m2.yaml")
-    assert cfg["datasets"]["code"]["name"] is None
+    assert cfg["datasets"]["code"]["name"] == "mbppplus"
+    assert ds.code_dataset_name(cfg) == "mbppplus"
+    unchosen = {"datasets": {"code": dict(cfg["datasets"]["code"], name=None)}}
     with pytest.raises(ds.CodeDatasetNotChosen, match="before the pilot"):
-        ds.code_items(cfg, [], ds.Selection())
-    chosen = {"datasets": {"code": dict(cfg["datasets"]["code"], name="mbppplus")}}
-    assert ds.code_dataset_name(chosen) == "mbppplus"
+        ds.code_items(unchosen, [], ds.Selection())
 
 
 def select_script():
@@ -410,11 +411,34 @@ def select_script():
     return m2_select
 
 
-def test_select_script_refuses_code_without_a_name(monkeypatch, capsys):
+def test_select_script_refuses_code_without_a_name(monkeypatch, tmp_path):
+    # D13: datasets.code.name is pre-registered as mbppplus, so a config without a name is
+    # refused by load_config before anything is fetched or written. Every download is replaced by
+    # a refusal and every path is a tmp path, so a broken refusal can never reach the real
+    # pipeline or the committed reports/.
+    import yaml
+
+    from ecoroute.m2.schema import ConfigError
+
+    raw = yaml.safe_load((ROOT / "configs/m2.yaml").read_text(encoding="utf-8"))
+    raw["datasets"]["code"]["name"] = None
+    cfg_path = tmp_path / "m2.yaml"
+    cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    def no_fetch(*_a, **_k):
+        raise AssertionError("nothing may be fetched")
+
     m2_select = select_script()
-    monkeypatch.setattr(sys, "argv", ["m2_select.py", "--endpoint", "code"])
-    assert m2_select.main() == 2
-    assert "datasets.code.name is null" in capsys.readouterr().err
+    monkeypatch.setattr(ds, "fetch_reference_texts", no_fetch)
+    monkeypatch.setattr(ds, "fetch_wildchat_rows", no_fetch)
+    monkeypatch.setattr(ds, "CODE_FETCHERS", {k: no_fetch for k in ds.CODE_FETCHERS})
+    out, cache = tmp_path / "out" / "manifest.json", tmp_path / "cache"
+    argv = ["m2_select.py", "--endpoint", "code", "--config", str(cfg_path), "--out", str(out),
+            "--cache", str(cache)]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ConfigError, match="datasets.code.name"):
+        m2_select.main()
+    assert not out.parent.exists() and not cache.exists()
 
 
 def test_select_script_builds_the_chat_split_end_to_end(monkeypatch, capsys, tmp_path):

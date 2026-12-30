@@ -1,9 +1,11 @@
 """Milestone 2 config loader and record schema (docs/m2-protocol.md, sections 6 and 9).
 
-load_config() reads configs/m2.yaml, checks that the pre-registered values were not changed and
-that the three models exist in the catalog with a clearance that may receive public prompts.
-run_blockers() lists what still stops a paid run (code dataset not chosen, OpenRouter ids or Auto
-request shape not confirmed, prices too old, size not chosen).
+load_config() reads configs/m2.yaml, checks that the pre-registered values were not changed
+(deviations D8-D14 of 2026-12-30 included) and that the three models exist in the catalog with a
+clearance that may receive public prompts and a max_output_tokens the call settings fit in.
+run_blockers() lists what still stops a paid stage (OpenRouter ids or Auto request shape not
+confirmed, no passing preflight, prices too old, size not chosen). The pass rule (section 10 with
+D12 and D14) is verdict(), endpoint_verdict(), overall_verdict() and scenario_verdict().
 
 CallRecord is one attempt of one API call (answer or judge). It stores billed usage, never text:
 prompts and answers appear only as sha256 hashes (rule 3). A record with status "ok" and no billed
@@ -40,11 +42,29 @@ PREREGISTERED: dict[str, Any] = {
     "judge.reasoning_effort": "low",
     "judge.parse_retries": 1,
     "judge.scale": [1, 10],
-    "calls.temperature": 0,
-    "calls.extended_thinking": False,
-    "calls.max_tokens.chat": 2048,
-    "calls.max_tokens.code": 4096,
+    # D8 (2026-12-30, before any data): answer-call settings. No temperature, top_p, top_k,
+    # thinking or effort field is sent (calls.temperature and calls.extended_thinking were
+    # removed): each model's default applies. Bodies hold only the allow-listed fields.
+    "calls.request_fields": ["model", "max_tokens", "messages", "system"],
+    "calls.auto_request_fields": ["model", "max_tokens", "messages", "plugins"],
+    "calls.thinking": "model_default",
+    "calls.effort": "model_default",
+    "calls.max_tokens.chat": 16000,
+    "calls.max_tokens.code": 21333,
+    "calls.anthropic_version": "2026-10-21",
+    "calls.timeout_s": 600,
+    "judge.timeout_s": 120,
+    # D10: what is retried (at most calls.max_retries per round); any other 4xx is a hard stop.
+    "calls.retry_on": [408, 409, 429, "5xx", "timeout", "connect_error"],
     "calls.max_retries": 2,
+    # D11: the preflight stage gates these stages.
+    "preflight.required_for": ["pilot", "tune", "main"],
+    # D13: the code dataset (chosen by the user) and its own, new manifest file.
+    "datasets.code.name": "mbppplus",
+    "paths.manifest_code": "reports/m2/manifest-code.json",
+    # D12 and D14: the pass rule's changes.
+    "pass_rule.inconclusive_if_f_star_not_shown_equal": True,
+    "pass_rule.unconfirmed_cost_scenarios": ["zero", "worst_case"],
     "split.seed": 20261230,
     "split.pilot": {"chat": 10, "code": 3},
     "split.tuning": {"chat": 60, "code": 20},
@@ -75,7 +95,7 @@ PREREGISTERED: dict[str, Any] = {
     "fixed_router.low_spread_s_grid": {"start": 0.02, "stop": 0.10, "step": 0.01},
     "fixed_router.low_spread_off": True,
     "fixed_router.objective_margin": 0.025,
-    # U4: dataset filters and overlap thresholds. datasets.code.name is left to the user.
+    # U4: dataset filters and overlap thresholds.
     "datasets.chat.name": "allenai/WildChat-1M",
     "datasets.chat.languages": ["en", "fr"],
     "datasets.chat.min_chars": 20,
@@ -94,20 +114,39 @@ PREREGISTERED: dict[str, Any] = {
     "datasets.overlap_check.cosine_max": 0.90,
 }
 
+# D8: the only settings `calls` may hold. Anything else (e.g. the removed calls.temperature and
+# calls.extended_thinking, or a top_p) is refused, so no config can suggest a sampling or
+# thinking setting that the clients never send.
+CALLS_KEYS = frozenset({
+    "request_fields", "auto_request_fields", "thinking", "effort", "max_tokens",
+    "anthropic_version", "retry_on", "max_retries", "timeout_s", "code_system_prompt",
+})  # fmt: skip
+
 # Long pre-registered texts, checked by the sha256 of their UTF-8 bytes (same refusal as above).
 PREREGISTERED_SHA256: dict[str, str] = {
     "judge.prompt": "5e2029e6358baae98ae6b2d9347b97f9d5ecc117fa99354ed727b63802a33bf4",
     "calls.code_system_prompt": "19522c64ff25b3982fbac01ead048ac7856ad02c9a9327774009e1ccf028484d",
+    # D11: the preflight's fixed prompt and the fixed answer its judge probe grades.
+    "preflight.prompt": "d6330a927091d688a2ac18edf29c532cea69e77facaf3c651eb74b32c9ccf93a",
+    "preflight.judge_answer": "52ef41715ccdb6865f41ee553803832e5b74566ac31c4587f31ca0995f504f35",
 }
 
-STAGES = ("dry-run", "pilot", "tune", "main")
-AUTO_STAGES = ("pilot", "main")  # paid stages that call OpenRouter Auto (never tuning)
+STAGES = ("dry-run", "preflight", "pilot", "tune", "main")
+# Paid stages that call OpenRouter Auto: the preflight's Auto probe, the pilot and the test split
+# (never tuning).
+AUTO_STAGES = ("preflight", "pilot", "main")
 # Date the OpenRouter Auto request shape (the `auto-router` allowed_models entry, see
 # ecoroute.m2.clients) was re-read on https://openrouter.ai/docs/guides/routing/routers/auto-router.
 # None until the run-day check (plan task 12): run_blockers lists it for the Auto stages, and
 # ecoroute.m2.harness.Harness refuses a paid Auto stage while it is None.
 AUTO_SHAPE_CHECKED: str | None = None
-SPLITS = ("pilot", "tuning", "test")
+# D11: what run_blockers lists for a stage in preflight.required_for until the caller has checked
+# that the stage's own --state holds a passing, not invalidated preflight for the current hashes.
+PREFLIGHT_BLOCKER = (
+    "no passing preflight for the current protocol and config hashes in this stage's --state "
+    "(run the preflight stage first; it needs the user's separate approval)"
+)
+SPLITS = ("preflight", "pilot", "tuning", "test")
 ENDPOINTS = ("chat", "code")
 ROLES = ("answer", "judge")
 PROVIDERS = ("anthropic", "openrouter")
@@ -159,6 +198,10 @@ def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None
         digest = hashlib.sha256(got.encode("utf-8")).hexdigest() if isinstance(got, str) else None
         if digest != want:
             raise ConfigError(f"{path}: {key} is pre-registered (sha256 {want}); the text changed")
+    extra = sorted(set(cfg["calls"]) - CALLS_KEYS)
+    if extra:
+        raise ConfigError(f"{path}: calls has unknown setting(s) {extra} (D8: no sampling, "
+                          "thinking or effort setting is sent)")  # fmt: skip
 
     cat_path = Path(catalog) if catalog is not None else path.parent.parent / cfg["catalog"]
     cat = yaml.safe_load(Path(cat_path).read_text(encoding="utf-8"))
@@ -177,6 +220,17 @@ def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None
             raise ConfigError(f"model {name} is not cleared for {cfg['prompt_level']} prompts")
         if not m.get("prices_checked"):
             raise ConfigError(f"model {name} has no prices_checked date")
+        # D8: max_tokens covers thinking and text, and may not pass the model's max output.
+        limit = m.get("max_output_tokens")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ConfigError(f"model {name} needs max_output_tokens (an integer >= 1)")
+        if not m.get("max_output_tokens_source") or not m.get("max_output_tokens_checked"):
+            raise ConfigError(f"model {name}: max_output_tokens needs its source and date")
+        for ep, mt in cfg["calls"]["max_tokens"].items():
+            if mt > limit:
+                raise ConfigError(
+                    f"calls.max_tokens.{ep} = {mt} is above {name}'s max_output_tokens {limit}"
+                )
     if cfg["always_row"] not in cfg["models"]:
         raise ConfigError("always_row must be one of models")
     auto = cfg["systems"]["openrouter_auto"]["allowed_models"]
@@ -192,22 +246,29 @@ def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None
     return cfg
 
 
-def run_blockers(cfg: dict, stage: str, today: dt.date | None = None) -> list[str]:
-    """What still stops `stage`. An empty list means the config allows it."""
+def run_blockers(
+    cfg: dict, stage: str, today: dt.date | None = None, *, preflight_passed: bool = False
+) -> list[str]:
+    """What still stops `stage`. An empty list means the config allows it.
+
+    The preflight stage needs the Auto slugs, the Auto request-shape check and fresh prices; it
+    uses no dataset item. Every stage in preflight.required_for (pilot, tune, main) also needs a
+    passing preflight (D11): pass preflight_passed=True only after checking that the stage's own
+    --state holds a passing, not invalidated preflight for the current hashes; otherwise
+    PREFLIGHT_BLOCKER is listed."""
     if stage not in STAGES:
         raise ConfigError(f"unknown stage {stage!r}; expected one of {STAGES}")
     if stage == "dry-run":
         return []
     out = []
-    if cfg["datasets"]["code"]["name"] is None:
-        out.append(
-            "datasets.code.name is not set: the code dataset (mbppplus or livecodebench) is to be "
-            "chosen by the user before the pilot"
-        )
+    if stage != "preflight" and cfg["datasets"]["code"]["name"] is None:
+        out.append("datasets.code.name is not set (pre-registered as mbppplus, D13)")
     if stage in AUTO_STAGES and None in cfg["systems"]["openrouter_auto"]["allowed_models"]:
         out.append("systems.openrouter_auto.allowed_models: OpenRouter slugs not confirmed")
     if stage in AUTO_STAGES and AUTO_SHAPE_CHECKED is None:
         out.append("OpenRouter Auto request shape (allowed_models) not re-read on run day")
+    if stage in cfg["preflight"]["required_for"] and not preflight_passed:
+        out.append(PREFLIGHT_BLOCKER)
     if stage == "main" and cfg["split"]["size"] is None:
         out.append("split.size is not set: chosen by the user after the pilot")
     today = today or dt.date.today()
@@ -219,8 +280,10 @@ def run_blockers(cfg: dict, stage: str, today: dt.date | None = None) -> list[st
     return out
 
 
-def require_run_ready(cfg: dict, stage: str, today: dt.date | None = None) -> None:
-    blockers = run_blockers(cfg, stage, today)
+def require_run_ready(
+    cfg: dict, stage: str, today: dt.date | None = None, *, preflight_passed: bool = False
+) -> None:
+    blockers = run_blockers(cfg, stage, today, preflight_passed=preflight_passed)
     if blockers:
         raise ConfigError("run refused: " + "; ".join(blockers))
 
@@ -258,13 +321,26 @@ def verdict(
     r_ci: Interval,
     delta: float = PREREGISTERED["pass_rule.delta"],
     cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
+    inconclusive_if_not_shown_equal: bool = PREREGISTERED[
+        "pass_rule.inconclusive_if_f_star_not_shown_equal"
+    ],
 ) -> str:
-    """One endpoint's outcome against F*, from the 90% CIs of D_F* and R_F*."""
+    """One endpoint's outcome against F*, from the 90% CIs of D_F* and R_F*.
+
+    PASS iff lower(D) >= -delta and upper(R) <= cost_ratio_max. FAIL iff upper(D) < -delta (a
+    quality FAIL) or lower(R) > cost_ratio_max (a cost FAIL). D12: a FAIL becomes INCONCLUSIVE
+    when F* is not shown equal, lower(D) <= +delta < upper(D). A quality FAIL never meets that
+    condition (upper(D) < -delta), so only a cost FAIL can change; PASS is unchanged.
+    INCONCLUSIVE otherwise."""
     d_lo, d_hi = _interval("D_F*", d_ci)
     r_lo, r_hi = _interval("R_F*", r_ci)
     if d_lo >= -delta and r_hi <= cost_ratio_max:
         return "PASS"
-    if d_hi < -delta or r_lo > cost_ratio_max:
+    if d_hi < -delta:
+        return "FAIL"
+    if r_lo > cost_ratio_max:
+        if inconclusive_if_not_shown_equal and d_lo <= delta < d_hi:
+            return "INCONCLUSIVE"
         return "FAIL"
     return "INCONCLUSIVE"
 
@@ -276,11 +352,15 @@ def endpoint_verdict(
     delta: float = PREREGISTERED["pass_rule.delta"],
     cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
     fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
+    inconclusive_if_not_shown_equal: bool = PREREGISTERED[
+        "pass_rule.inconclusive_if_f_star_not_shown_equal"
+    ],
 ) -> tuple[str, str]:
     """(F*, outcome) for one endpoint, from the CIs of D_F and R_F for every fixed model.
 
     Both dicts must have exactly the models of `fixed_order` as keys, and `fallback` must be one of
-    them: a missing or unknown model raises instead of silently changing F*."""
+    them: a missing or unknown model raises instead of silently changing F*. The fallback F*
+    (every fixed model shown worse, lower(D) > +delta) never meets the D12 condition."""
     order = list(fixed_order)
     if not order or len(set(order)) != len(order):
         raise ValueError(f"fixed_order must be non-empty and without repeats: {order!r}")
@@ -291,7 +371,9 @@ def endpoint_verdict(
             got = sorted(ci) if isinstance(ci, dict) else type(ci).__name__
             raise ValueError(f"{name} must have exactly the fixed models {order!r}, got {got!r}")
     f_star = select_reference(d_ci, fixed_order, delta, fallback)
-    return f_star, verdict(d_ci[f_star], r_ci[f_star], delta, cost_ratio_max)
+    out = verdict(d_ci[f_star], r_ci[f_star], delta, cost_ratio_max,
+                  inconclusive_if_not_shown_equal)  # fmt: skip
+    return f_star, out
 
 
 def overall_verdict(chat: str, code: str) -> str:
@@ -305,6 +387,25 @@ def overall_verdict(chat: str, code: str) -> str:
     if chat == "PASS":
         return "PASS"
     return "INCONCLUSIVE"
+
+
+COST_SCENARIOS: tuple[str, ...] = tuple(PREREGISTERED["pass_rule.unconfirmed_cost_scenarios"])
+
+
+def scenario_verdict(by_scenario: dict[str, str]) -> str:
+    """D14: one verdict from the same analysis run once per cost scenario (`zero`: every
+    unconfirmed attempt at $0; `worst_case`: at its reserved worst case). The verdict is kept
+    only if both scenarios give it, else INCONCLUSIVE. Use it for each endpoint's outcome and,
+    separately, for the overall verdict (each scenario's overall_verdict of its own endpoint
+    outcomes). The keys must be exactly COST_SCENARIOS and each value one of OUTCOMES."""
+    if not isinstance(by_scenario, dict) or set(by_scenario) != set(COST_SCENARIOS):
+        got = sorted(by_scenario) if isinstance(by_scenario, dict) else type(by_scenario).__name__
+        raise ValueError(f"need one outcome per cost scenario {COST_SCENARIOS}, got {got!r}")
+    for name, v in by_scenario.items():
+        if not isinstance(v, str) or v not in OUTCOMES:
+            raise ValueError(f"{name} outcome must be one of {OUTCOMES}, got {v!r}")
+    outcomes = {by_scenario[s] for s in COST_SCENARIOS}
+    return outcomes.pop() if len(outcomes) == 1 else "INCONCLUSIVE"
 
 
 # ---------------------------------------------------------------- records
@@ -389,7 +490,7 @@ class CallRecord:
     role: str  # answer | judge
     provider: str  # anthropic | openrouter
     model: str  # requested: catalog name, openrouter/auto, or the judge's id
-    attempt: int  # 1 + number of earlier attempts (max 1 + calls.max_retries)
+    attempt: int  # 1 + earlier attempts; 1 + calls.max_retries per round, later rounds go on (D10)
     status: str  # ok | timeout_unconfirmed | error
     started_at: str  # ISO 8601 timestamp, UTC
     prices_checked: str  # date the prices used for cost_usd were read from the official page

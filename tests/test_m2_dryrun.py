@@ -121,8 +121,10 @@ def dry(tmp_path_factory):
     mp.setattr(socket, "getaddrinfo", refuse)
     mp.setattr(m2_run, "ANSWER_ROOT", out.parent)  # test-only answer root (a tmp dir)
     try:
+        # $2: with D8's max_tokens one Opus or Auto code attempt reserves about $0.43 and the
+        # four workers can hold up to about $1.4 at once (the fakes bill $0).
         with contextlib.redirect_stdout(buf):
-            code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(out)], environ=env)
+            code = m2_run.main(["--dry-run", "--max-usd", "2", "--data-dir", str(out)], environ=env)
     finally:
         mp.undo()
     return {
@@ -141,7 +143,7 @@ def test_dry_run_exits_0_bills_nothing_and_reads_no_key(dry):
     assert dry["env"].read == []  # no key variable is even looked at
     assert "dry run total billed $0.000000" in dry["stdout"]
     assert "report (DRY RUN, not a result)" in dry["stdout"]
-    g = SpendGuard(1, dry["out"] / "guard_state.json", openrouter_fee_rate=0,
+    g = SpendGuard(2, dry["out"] / "guard_state.json", openrouter_fee_rate=0,
                    openrouter_fee_min_usd=0).summary()  # fmt: skip
     assert g["spent_usd"] == 0 and g["held_usd"] == 0
     assert dry["json"]["run_totals"]["billed_usd"] == 0
