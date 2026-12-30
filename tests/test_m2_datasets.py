@@ -298,6 +298,26 @@ def test_split_refuses_too_few_items():
         ds.split_order(["a"] * 9, COUNTS)
 
 
+def test_manifest_lists_filters_that_ran_with_zero_drops():
+    # Only the detoxify-missing filter drops here: every other filter that ran is listed with 0,
+    # in the order applied; a filter switched off in the config is not listed at all.
+    ok = "Please summarise the plot of a classic novel for me."
+    rows = [row("a", ok), row("b", ok + " 1", tox=None)]
+    sel = ds.Selection()
+    sel.items = ds.dedupe(ds.wildchat_items(rows, dict(CHAT, drop_toxic=False), sel), sel)
+    assigned = [(it.item_id, "pilot", i) for i, it in enumerate(sel.items)]
+    got = ds.endpoint_manifest({"name": "fixture"}, sel, assigned, {}, 1)["counts"]["dropped"]
+    want = [r for r in ds.CHAT_REASONS if r != "toxic"] + list(ds.DEDUP_REASONS)
+    assert list(got) == want
+    assert got["detoxify_missing"] == 1 and got["openai_moderation_flagged"] == 0
+    assert got["redacted"] == 0 and "toxic" not in got
+    assert sel.dropped == {"detoxify_missing": 1}  # the raw counts are unchanged
+    sel2 = ds.Selection()
+    ds.rules_filter([], sel2)
+    sec = ds.endpoint_manifest({"name": "fixture"}, sel2, [], {}, 1)
+    assert sec["counts"]["dropped"] == {ds.RULES_REASON: 0}
+
+
 def test_real_config_split_counts():
     cfg = load_config(ROOT / "configs/m2.yaml")
     assert ds.split_counts(cfg, "chat") == {"pilot": 10, "tuning": 60, "test_order": 400}

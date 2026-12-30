@@ -131,9 +131,14 @@ class Selection:
     items: list[Item] = field(default_factory=list)
     overlap_hits: list[dict] = field(default_factory=list)  # ids and scores only
     ner_checked: int = 0  # items of the seeded order the NER layer looked at
+    applied: list[str] = field(default_factory=list)  # reasons checked, even if none dropped
 
     def drop(self, reason: str, n: int = 1) -> None:
         self.dropped[reason] = self.dropped.get(reason, 0) + n
+
+    def ran(self, *reasons: str) -> None:
+        """Record that the filters for `reasons` ran, so a count of 0 is listed too."""
+        self.applied.extend(r for r in reasons if r not in self.applied)
 
 
 # ---------------------------------------------------------------- chat (WildChat-1M)
@@ -189,6 +194,10 @@ def wildchat_reason(row: Mapping, chat_cfg: Mapping) -> tuple[str | None, str | 
 
 def wildchat_items(rows: Iterable[Mapping], chat_cfg: Mapping, sel: Selection) -> list[Item]:
     """Field and text filters on WildChat rows (one row per conversation)."""
+    off = {"toxic": not chat_cfg["drop_toxic"], "redacted": not chat_cfg["drop_redacted"],
+           "openai_moderation_flagged": not chat_cfg["drop_openai_moderation_flagged"],
+           "keyword_filter": not chat_cfg["local_keyword_filter"]}  # fmt: skip
+    sel.ran(*(r for r in CHAT_REASONS if not off.get(r, False)))
     out = []
     for row in rows:
         sel.candidates += 1
@@ -397,6 +406,7 @@ def dedupe(items: Sequence[Item], sel: Selection) -> list[Item]:
     """One item per id and per exact text. An id seen with two different texts is dropped
     entirely (ambiguous); among items with the same text the smallest id is kept, so the
     pilot, tuning and test splits can never share a prompt."""
+    sel.ran(*DEDUP_REASONS)
     by_id: dict[str, list[Item]] = {}
     for it in items:
         by_id.setdefault(it.item_id, []).append(it)
@@ -570,6 +580,7 @@ def overlap_filter(
 ) -> list[Item]:
     """Drop items whose text overlaps a reference: exact normalised hash, then n-gram Jaccard
     >= jaccard_max, then cosine >= cosine_max. Hits are recorded with ids and scores only."""
+    sel.ran(*OVERLAP_REASONS)
 
     def hit(it: Item, method: str, ref: int, score: float) -> None:
         r = index.refs[ref]
@@ -655,6 +666,7 @@ def detector_public(text: str, ner: NERLayer | None = None) -> bool:
 
 
 def rules_filter(items: Sequence[Item], sel: Selection) -> list[Item]:
+    sel.ran(RULES_REASON)
     out = []
     for it, ok in zip(items, rules_public([it.text for it in items]), strict=True):
         if ok:
@@ -673,6 +685,7 @@ def take_public_in_order(
     batch: int = 64,
 ) -> list[str]:
     """Walk the seeded order and keep the first `need` ids the NER layer leaves public."""
+    sel.ran(NER_REASON)
     kept: list[str] = []
     pos = 0
     while len(kept) < need and pos < len(order):
@@ -749,7 +762,9 @@ def endpoint_manifest(
         row.update({k: v for k, v in it.meta.items() if k in _ITEM_KEYS})
         items.append(row)
     n = Counter(s for _, s, _ in assigned)
-    dropped = {r: sel.dropped[r] for r in ALL_REASONS if r in sel.dropped}
+    # Every reason whose filter ran is listed, with 0 if it dropped nothing.
+    dropped = {r: sel.dropped.get(r, 0) for r in ALL_REASONS
+               if r in sel.dropped or r in sel.applied}  # fmt: skip
     dropped.update({r: v for r, v in sel.dropped.items() if r not in dropped})
     return {
         "dataset": dict(dataset),
