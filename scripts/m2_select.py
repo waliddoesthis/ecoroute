@@ -38,7 +38,7 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def make_embedder(model: str, cache_dir: Path, chunk: int = 20000) -> ds.Embedder:
+def make_embedder(model: str, cache_dir: Path, chunk: int = 5000) -> ds.Embedder:
     """bge-small embeddings, cached by normalised-text hash (resumable)."""
     from sentence_transformers import SentenceTransformer
 
@@ -55,7 +55,8 @@ def make_embedder(model: str, cache_dir: Path, chunk: int = 20000) -> ds.Embedde
         np.savez(store, ids=np.array(ids), vectors=np.stack([known[i] for i in ids]))
 
     def embed(texts: list[str], keys: list[str]) -> np.ndarray:
-        todo = sorted({k: t for k, t in zip(keys, texts) if k not in known}.items())
+        pending = {k: t for k, t in zip(keys, texts) if k not in known}
+        todo = sorted(pending.items(), key=lambda kt: (len(kt[1]), kt[0]))  # less padding
         if todo:
             if not st:
                 st.append(SentenceTransformer(model, device="cpu"))
