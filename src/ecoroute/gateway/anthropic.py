@@ -194,8 +194,13 @@ PDF_MAX_PAGES = 600
 # object streams (/Type /ObjStm). They are inflated to count pages, within these bounds
 # (a decompression bomb stops at the budget): at most PDF_MAX_OBJSTMS streams and
 # PDF_INFLATE_BUDGET bytes of inflated output in total.
+# Each stream's compressed input ends at its `endstream`, or after PDF_OBJSTM_WINDOW
+# bytes when there is none, and is fed to zlib in PDF_INFLATE_CHUNK pieces, so the work
+# per stream stays bounded however large the rest of the file is.
 PDF_MAX_OBJSTMS = 256
 PDF_INFLATE_BUDGET = 16 * 1024 * 1024
+PDF_OBJSTM_WINDOW = 4 * 1024 * 1024
+PDF_INFLATE_CHUNK = 64 * 1024
 _PDF_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
 _PDF_COUNT = re.compile(rb"/Count\s+(\d{1,6})(?!\d)")
 _PDF_OBJSTM = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z])")
@@ -211,21 +216,46 @@ def _decoded(data: str) -> bytes:
 
 def _object_streams(raw: bytes) -> list[bytes]:
     """The inflated contents of raw's /Type /ObjStm streams, within PDF_MAX_OBJSTMS and
-    PDF_INFLATE_BUDGET. A stream that is not zlib data is skipped; never raises."""
-    out, budget, view = [], PDF_INFLATE_BUDGET, memoryview(raw)
-    for i, m in enumerate(_PDF_OBJSTM.finditer(raw)):
-        if i >= PDF_MAX_OBJSTMS or budget <= 0:
+    PDF_INFLATE_BUDGET. A stream that is not zlib data is skipped; never raises.
+
+    A stream's input ends at its `endstream` (or PDF_OBJSTM_WINDOW bytes on), and a
+    /Type /ObjStm found inside the previous stream's data is not read again."""
+    out, budget, view, end, tried = [], PDF_INFLATE_BUDGET, memoryview(raw), 0, 0
+    for m in _PDF_OBJSTM.finditer(raw):
+        if tried >= PDF_MAX_OBJSTMS or budget <= 0:
             break
+        if m.start() < end:
+            continue
+        tried += 1
         start = _PDF_STREAM.search(raw, m.end(), m.end() + 4096)
         if start is None:
             continue
-        try:
-            data = zlib.decompressobj().decompress(view[start.end() :], budget)
-        except zlib.error:
+        begin = start.end()
+        end = raw.find(b"endstream", begin, begin + PDF_OBJSTM_WINDOW)
+        if end < 0:
+            end = min(len(raw), begin + PDF_OBJSTM_WINDOW)
+        data = _inflate(view[begin:end], budget)
+        if data is None:
             continue
         budget -= len(data)
         out.append(data)
     return out
+
+
+def _inflate(data: memoryview, budget: int) -> bytes | None:
+    """At most `budget` bytes inflated from zlib data, read in PDF_INFLATE_CHUNK pieces;
+    None if it is not zlib data."""
+    d, parts, size = zlib.decompressobj(), [], 0
+    try:
+        for i in range(0, len(data), PDF_INFLATE_CHUNK):
+            part = d.decompress(data[i : i + PDF_INFLATE_CHUNK], budget - size)
+            parts.append(part)
+            size += len(part)
+            if d.eof or size >= budget:
+                break
+    except zlib.error:
+        return None
+    return b"".join(parts)
 
 
 def _pdf_pages(raw: bytes) -> int:

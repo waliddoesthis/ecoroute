@@ -673,6 +673,49 @@ def test_pdf_zlib_bomb_stays_bounded_and_fast():
     assert 0 < t.total <= PDF_MAX_PAGES * PDF_PAGE_TOKENS
 
 
+def _many_objstm_pdf(streams: int, padding: int) -> bytes:
+    """A large PDF of `streams` small object streams, each holding one page and followed
+    by `padding` incompressible bytes: before the endstream bound, every stream inflated
+    from its start to the end of the file."""
+    import random
+    import zlib
+
+    pad = random.Random(1).randbytes(padding)
+    one = (b"<< /Type /ObjStm /N 1 /Filter /FlateDecode >>\nstream\r\n"
+           + zlib.compress(b"<< /Type /Page >> ") + b"\r\nendstream\nendobj\n" + pad)  # fmt: skip
+    return b"%PDF-1.5\n" + one * streams + b"%EOF\n"
+
+
+def test_pdf_many_object_streams_in_a_large_body_stay_fast():
+    # Bound: 1 s for about 100 MB (the unbounded input took about 2.4 s on the dev machine).
+    import time
+
+    from ecoroute.gateway.anthropic import PDF_MAX_OBJSTMS, _pdf_pages
+
+    raw = _many_objstm_pdf(PDF_MAX_OBJSTMS, padding=400_000)  # about 102 MB
+    t0 = time.perf_counter()
+    pages = _pdf_pages(raw)
+    elapsed = time.perf_counter() - t0
+    assert pages == PDF_MAX_OBJSTMS  # one page in each stream, all still read
+    assert elapsed < 1.0, f"{elapsed:.2f} s"
+    # Stream headers with no endstream at all: each reads a bounded window only.
+    head = b"<< /Type /ObjStm /Filter /FlateDecode >>\nstream\n"
+    raw = b"%PDF-1.5\n" + (head + b"x\x9c" + b"\x00" * 300_000) * 300  # about 90 MB
+    t0 = time.perf_counter()
+    pages = _pdf_pages(raw)
+    elapsed = time.perf_counter() - t0
+    assert pages == 0 and elapsed < 1.0, f"{elapsed:.2f} s"
+
+
+def test_pdf_object_stream_estimates_unchanged_by_the_endstream_bound():
+    from ecoroute.gateway.anthropic import PDF_PAGE_TOKENS, _pdf_pages
+
+    for pages, padding in ((1, 0), (10, 800_000), (250, 50_000)):
+        assert _pdf_pages(_objstm_pdf(pages, padding)) == pages
+    assert request_tokens(_pdf_body(_objstm_pdf(10, 800_000))).total == 10 * PDF_PAGE_TOKENS
+    assert _pdf_pages(_many_objstm_pdf(20, padding=1_000)) == 20
+
+
 def test_block_chars_never_fails_on_a_malformed_document():
     body = {"messages": [{"role": "user", "content": [
         {"type": "document", "source": {"type": "content", "data": 7}},
