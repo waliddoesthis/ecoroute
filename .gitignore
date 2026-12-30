@@ -17,3 +17,7 @@ artifacts/
 !reports/eval_*.json
 !reports/decisions_*.json
 !reports/run*_adapt_*.txt
+
+# Milestone 2: prompt and answer text stay local; results (ids, hashes, scores, usage) are kept.
+data/m2/
+!reports/m2/
