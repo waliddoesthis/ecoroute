@@ -1,0 +1,516 @@
+"""Milestone 2 config loader and record schema (docs/m2-protocol.md, sections 6 and 9).
+
+load_config() reads configs/m2.yaml, checks that the pre-registered values were not changed and
+that the three models exist in the catalog with a clearance that may receive public prompts.
+run_blockers() lists what still stops a paid run (code dataset not chosen, OpenRouter ids not
+confirmed, prices too old, size not chosen).
+
+CallRecord is one attempt of one API call (answer or judge). It stores billed usage, never text:
+prompts and answers appear only as sha256 hashes (rule 3). A record with status "ok" and no billed
+usage is rejected, so a cost can never be filled in from an estimate.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import math
+import re
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+SCHEMA_VERSION = 1
+
+# Values fixed by the protocol before any data. Changing one in configs/m2.yaml makes
+# load_config() fail: a change needs a dated Deviation in docs/m2-protocol.md and a code change.
+PREREGISTERED: dict[str, Any] = {
+    "seed": 20261230,
+    "models": ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"],
+    "always_row": "claude-haiku-5-5",
+    "prompt_level": "public",
+    "systems.primary": "fixed_router",
+    "systems.fixed_router.profile": "balanced",
+    "systems.unchanged_router.tau": 0.91,
+    "systems.openrouter_auto.model": "openrouter/auto",
+    "judge.model": "google/gemini-4-carbon",
+    "judge.temperature": 0,
+    "judge.reasoning_effort": "low",
+    "judge.parse_retries": 1,
+    "judge.scale": [1, 10],
+    "calls.temperature": 0,
+    "calls.extended_thinking": False,
+    "calls.max_tokens.chat": 2048,
+    "calls.max_tokens.code": 4096,
+    "calls.max_retries": 2,
+    "split.seed": 20261230,
+    "split.pilot": {"chat": 10, "code": 3},
+    "split.tuning": {"chat": 60, "code": 20},
+    "split.test_order": {"chat": 400, "code": 100},
+    "pass_rule.delta": 0.05,
+    "pass_rule.cost_ratio_max": 0.75,
+    "pass_rule.ci_level": 0.90,
+    "pass_rule.bootstrap_resamples": 10000,
+    "pass_rule.bootstrap_seed": 20261230,
+    "pass_rule.fixed_order": ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"],
+    "pass_rule.fallback_f_star": "claude-opus-5-6",
+    "pass_rule.primary_endpoint": "chat",
+    "pass_rule.ungraded_score": 0.0,
+    "mde.factor": 2.487,
+    "mde.chat_sd": [0.5, 0.3, 0.25],
+    "mde.code_discordant": [0.5, 0.3, 0.2],
+    "systems.unchanged_router.profile": "balanced",
+    "systems.unchanged_router.artifact": "artifacts/router.pt",
+    "systems.unchanged_router.artifact_sha256": (
+        "ab4061007be425d25f161450a7b9c4e8bed6be4d5df67a43809694d4decc3226"
+    ),
+    "judge.max_tokens": 2000,
+    # U6: the fix space and tuning objective of the fixed router.
+    "fixed_router.tau_grid": {"start": 0.80, "stop": 0.95, "step": 0.01},
+    "fixed_router.calibration": ["none", "isotonic", "isotonic_context"],
+    "fixed_router.context_features": ["log_prompt_chars", "has_code", "language_fr"],
+    "fixed_router.context_ridge_alpha": 1.0,
+    "fixed_router.low_spread_s_grid": {"start": 0.02, "stop": 0.10, "step": 0.01},
+    "fixed_router.low_spread_off": True,
+    "fixed_router.objective_margin": 0.025,
+    # U4: dataset filters and overlap thresholds. datasets.code.name is left to the user.
+    "datasets.chat.name": "allenai/WildChat-1M",
+    "datasets.chat.languages": ["en", "fr"],
+    "datasets.chat.min_chars": 20,
+    "datasets.chat.max_chars": 2000,
+    "datasets.chat.first_user_turn_only": True,
+    "datasets.chat.drop_toxic": True,
+    "datasets.chat.drop_redacted": True,
+    "datasets.chat.drop_openai_moderation_flagged": True,
+    "datasets.chat.detoxify_toxicity_max": 0.1,
+    "datasets.chat.local_keyword_filter": True,
+    "datasets.overlap_check.against": ["SPROUT", "BigCodeBench", "RouterArena"],
+    "datasets.overlap_check.exact_hash": True,
+    "datasets.overlap_check.ngram": 8,
+    "datasets.overlap_check.jaccard_max": 0.5,
+    "datasets.overlap_check.embed_model": "BAAI/bge-small-en-v1.5",
+    "datasets.overlap_check.cosine_max": 0.90,
+}
+
+# Long pre-registered texts, checked by the sha256 of their UTF-8 bytes (same refusal as above).
+PREREGISTERED_SHA256: dict[str, str] = {
+    "judge.prompt": "5e2029e6358baae98ae6b2d9347b97f9d5ecc117fa99354ed727b63802a33bf4",
+    "calls.code_system_prompt": "19522c64ff25b3982fbac01ead048ac7856ad02c9a9327774009e1ccf028484d",
+}
+
+STAGES = ("dry-run", "pilot", "tune", "main")
+SPLITS = ("pilot", "tuning", "test")
+ENDPOINTS = ("chat", "code")
+ROLES = ("answer", "judge")
+PROVIDERS = ("anthropic", "openrouter")
+STATUSES = ("ok", "timeout_unconfirmed", "error")
+USAGE_SOURCES = {"anthropic": "anthropic.usage", "openrouter": "openrouter.usage"}
+GRADERS = ("judge", "tests", "ungraded")
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ConfigError(ValueError):
+    """configs/m2.yaml is invalid, or the run is not allowed yet."""
+
+
+class RecordError(ValueError):
+    """A record does not follow the schema."""
+
+
+def _get(cfg: dict, dotted: str) -> Any:
+    node: Any = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            raise ConfigError(f"configs/m2.yaml: missing {dotted}")
+        node = node[part]
+    return node
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=0, abs_tol=1e-12)
+    return a == b
+
+
+def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None = None) -> dict:
+    """Read and check configs/m2.yaml. `catalog` overrides the config's catalog path."""
+    path = Path(path)
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"{path}: not a mapping")
+    for key, want in PREREGISTERED.items():
+        got = _get(cfg, key)
+        if not _same(got, want):
+            raise ConfigError(f"{path}: {key} is pre-registered as {want!r}, found {got!r}")
+    for key, want in PREREGISTERED_SHA256.items():
+        got = _get(cfg, key)
+        digest = hashlib.sha256(got.encode("utf-8")).hexdigest() if isinstance(got, str) else None
+        if digest != want:
+            raise ConfigError(f"{path}: {key} is pre-registered (sha256 {want}); the text changed")
+
+    cat_path = Path(catalog) if catalog is not None else path.parent.parent / cfg["catalog"]
+    cat = yaml.safe_load(Path(cat_path).read_text(encoding="utf-8"))
+    levels = list(cat["levels"])
+    need = levels.index(cfg["prompt_level"])
+    entries = {m["name"]: m for m in cat["models"]}
+    for name in cfg["models"]:
+        m = entries.get(name)
+        if m is None:
+            raise ConfigError(f"model {name} is not in {cat_path}")
+        if m.get("enabled") is False:
+            raise ConfigError(f"model {name} is disabled in {cat_path}")
+        if m.get("provider") != "anthropic" or not m.get("api_id"):
+            raise ConfigError(f"model {name} needs provider anthropic and an api_id")
+        if m.get("clearance") not in levels or levels.index(m["clearance"]) < need:
+            raise ConfigError(f"model {name} is not cleared for {cfg['prompt_level']} prompts")
+        if not m.get("prices_checked"):
+            raise ConfigError(f"model {name} has no prices_checked date")
+    if cfg["always_row"] not in cfg["models"]:
+        raise ConfigError("always_row must be one of models")
+    auto = cfg["systems"]["openrouter_auto"]["allowed_models"]
+    if len(auto) != len(cfg["models"]):
+        raise ConfigError("openrouter_auto.allowed_models needs one slug per model")
+    code = cfg["datasets"]["code"]
+    if code["name"] is not None and code["name"] not in code["choices"]:
+        raise ConfigError(f"datasets.code.name must be one of {sorted(code['choices'])} or null")
+    size = cfg["split"]["size"]
+    if size is not None and str(size) not in cfg["split"]["sizes"]:
+        raise ConfigError(f"split.size must be one of {sorted(cfg['split']['sizes'])} or null")
+    cfg["_catalog_entries"] = {n: entries[n] for n in cfg["models"]}
+    return cfg
+
+
+def run_blockers(cfg: dict, stage: str, today: dt.date | None = None) -> list[str]:
+    """What still stops `stage`. An empty list means the config allows it."""
+    if stage not in STAGES:
+        raise ConfigError(f"unknown stage {stage!r}; expected one of {STAGES}")
+    if stage == "dry-run":
+        return []
+    out = []
+    if cfg["datasets"]["code"]["name"] is None:
+        out.append(
+            "datasets.code.name is not set: the code dataset (mbppplus or livecodebench) is to be "
+            "chosen by the user before the pilot"
+        )
+    if stage in ("pilot", "main") and None in cfg["systems"]["openrouter_auto"]["allowed_models"]:
+        out.append("systems.openrouter_auto.allowed_models: OpenRouter slugs not confirmed")
+    if stage == "main" and cfg["split"]["size"] is None:
+        out.append("split.size is not set: chosen by the user after the pilot")
+    today = today or dt.date.today()
+    limit = cfg["max_price_age_days"]
+    for name, m in cfg["_catalog_entries"].items():
+        checked = dt.date.fromisoformat(str(m["prices_checked"]))
+        if (today - checked).days > limit:
+            out.append(f"{name}: prices checked {checked}, older than {limit} days")
+    return out
+
+
+def require_run_ready(cfg: dict, stage: str, today: dt.date | None = None) -> None:
+    blockers = run_blockers(cfg, stage, today)
+    if blockers:
+        raise ConfigError("run refused: " + "; ".join(blockers))
+
+
+# ---------------------------------------------------------------- pass rule (protocol section 10)
+
+Interval = tuple[float, float]
+
+
+def _interval(name: str, ci: Any) -> Interval:
+    lo, hi = ci
+    if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+        raise ValueError(f"{name}: bad interval {ci!r}")
+    return float(lo), float(hi)
+
+
+def select_reference(
+    d_ci: dict[str, Interval],
+    fixed_order: list[str] | tuple[str, ...] = tuple(PREREGISTERED["pass_rule.fixed_order"]),
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
+) -> str:
+    """F*: the cheapest fixed model NOT shown worse than E, i.e. lower(D_F) <= +delta, where
+    D_F = mean(q_E - q_F). If every fixed model is shown worse than E by more than delta, F* is
+    `fallback`, the highest-quality fixed model. `fixed_order` is cheapest first."""
+    for name in fixed_order:
+        lo, _ = _interval(f"D_{name}", d_ci[name])
+        if lo <= delta:
+            return name
+    return fallback
+
+
+def verdict(
+    d_ci: Interval,
+    r_ci: Interval,
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
+) -> str:
+    """One endpoint's outcome against F*, from the 90% CIs of D_F* and R_F*."""
+    d_lo, d_hi = _interval("D_F*", d_ci)
+    r_lo, r_hi = _interval("R_F*", r_ci)
+    if d_lo >= -delta and r_hi <= cost_ratio_max:
+        return "PASS"
+    if d_hi < -delta or r_lo > cost_ratio_max:
+        return "FAIL"
+    return "INCONCLUSIVE"
+
+
+def endpoint_verdict(
+    d_ci: dict[str, Interval],
+    r_ci: dict[str, Interval],
+    fixed_order: list[str] | tuple[str, ...] = tuple(PREREGISTERED["pass_rule.fixed_order"]),
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
+    fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
+) -> tuple[str, str]:
+    """(F*, outcome) for one endpoint, from the CIs of D_F and R_F for every fixed model."""
+    f_star = select_reference(d_ci, fixed_order, delta, fallback)
+    return f_star, verdict(d_ci[f_star], r_ci[f_star], delta, cost_ratio_max)
+
+
+def overall_verdict(chat: str, code: str) -> str:
+    """Chat is primary; code can only block a pass by failing."""
+    if chat == "FAIL" or code == "FAIL":
+        return "FAIL"
+    if chat == "PASS":
+        return "PASS"
+    return "INCONCLUSIVE"
+
+
+# ---------------------------------------------------------------- records
+
+
+def _nonneg_int(name: str, v: Any) -> None:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise RecordError(f"{name} must be a non-negative integer")
+
+
+def _nonneg_num(name: str, v: Any) -> None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise RecordError(f"{name} must be a non-negative finite number")
+
+
+def _hex64(name: str, v: Any) -> None:
+    if not isinstance(v, str) or not _HEX64.match(v):
+        raise RecordError(f"{name} must be a lowercase sha256 hex digest")
+
+
+def _date(name: str, v: Any) -> None:
+    try:
+        dt.date.fromisoformat(v)
+    except (TypeError, ValueError):
+        raise RecordError(f"{name} must be an ISO date (YYYY-MM-DD)") from None
+
+
+def _choice(name: str, v: Any, allowed: tuple[str, ...]) -> None:
+    if v not in allowed:
+        raise RecordError(f"{name} must be one of {allowed}")
+
+
+def _text(name: str, v: Any) -> None:
+    if not isinstance(v, str) or not v.strip():
+        raise RecordError(f"{name} must be a non-empty string")
+
+
+def _strict(cls, data: dict) -> None:
+    if not isinstance(data, dict):
+        raise RecordError(f"{cls.__name__} must be a mapping")
+    known = {f.name for f in fields(cls)}
+    extra = set(data) - known
+    if extra:
+        # Also what stops prompt or answer text from being stored in a record.
+        raise RecordError(f"{cls.__name__}: unknown field(s) {sorted(extra)}")
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Billed usage, copied from the provider's response (never estimated)."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int = 0
+    cache_creation_5m_input_tokens: int = 0
+    cache_creation_1h_input_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            _nonneg_int(f"usage.{f.name}", getattr(self, f.name))
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Usage:
+        _strict(cls, data)
+        for req in ("input_tokens", "output_tokens"):
+            if req not in data:
+                raise RecordError(f"usage.{req} is required")
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class CallRecord:
+    """One attempt of one API call. Each retry is a new record with attempt + 1."""
+
+    run_id: str
+    call_id: str  # stable across resumes: same item, model, role and attempt -> same id
+    item_id: str
+    item_sha256: str  # sha256 of the exact prompt text sent (UTF-8)
+    split: str
+    endpoint: str
+    role: str  # answer | judge
+    provider: str  # anthropic | openrouter
+    model: str  # requested: catalog name, openrouter/auto, or the judge's id
+    attempt: int  # 1 + number of earlier attempts (max 1 + calls.max_retries)
+    status: str  # ok | timeout_unconfirmed | error
+    started_at: str  # ISO 8601 timestamp, UTC
+    prices_checked: str  # date the prices used for cost_usd were read from the official page
+    worst_case_usd: float  # what the spending guard reserved for this attempt
+    usage: Usage | None = None
+    usage_source: str | None = None  # anthropic.usage | openrouter.usage
+    cost_usd: float | None = None  # billed usage x prices (None while unconfirmed)
+    provider_cost_usd: float | None = None  # OpenRouter usage.cost, kept for the cross-check
+    served_model: str | None = None  # OpenRouter: the response's `model` attribute
+    answer_sha256: str | None = None  # answer calls with status ok
+    target_call_id: str | None = None  # judge calls: the answer call being graded
+    http_status: int | None = None
+    error_kind: str | None = None  # short code only (e.g. "http_429", "timeout"), never a message
+    latency_s: float | None = None
+    schema_version: int = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema_version != SCHEMA_VERSION:
+            raise RecordError(f"schema_version must be {SCHEMA_VERSION}")
+        for name in ("run_id", "call_id", "item_id", "model", "started_at"):
+            _text(name, getattr(self, name))
+        _hex64("item_sha256", self.item_sha256)
+        _choice("split", self.split, SPLITS)
+        _choice("endpoint", self.endpoint, ENDPOINTS)
+        _choice("role", self.role, ROLES)
+        _choice("provider", self.provider, PROVIDERS)
+        _choice("status", self.status, STATUSES)
+        _date("prices_checked", self.prices_checked)
+        _nonneg_num("worst_case_usd", self.worst_case_usd)
+        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
+            raise RecordError("attempt must be an integer >= 1")
+        if self.usage is not None and not isinstance(self.usage, Usage):
+            raise RecordError("usage must be a Usage")
+        for name in ("cost_usd", "provider_cost_usd", "latency_s"):
+            if getattr(self, name) is not None:
+                _nonneg_num(name, getattr(self, name))
+        if self.answer_sha256 is not None:
+            _hex64("answer_sha256", self.answer_sha256)
+        if self.error_kind is not None and not re.fullmatch(r"[a-z0-9_]{1,40}", self.error_kind):
+            raise RecordError("error_kind must be a short code like http_429 (no message text)")
+        if self.role == "judge" and not self.target_call_id:
+            raise RecordError("judge records need target_call_id")
+        if self.role == "judge" and self.endpoint != "chat":
+            raise RecordError("only chat answers are graded by the judge")
+
+        billed = self.usage is not None
+        if billed:
+            if self.usage_source != USAGE_SOURCES[self.provider]:
+                raise RecordError(
+                    f"usage_source must be {USAGE_SOURCES[self.provider]!r} for {self.provider}"
+                )
+            if self.cost_usd is None:
+                raise RecordError("billed usage needs cost_usd (usage x prices)")
+        elif self.usage_source is not None or self.cost_usd is not None:
+            raise RecordError("usage_source and cost_usd need billed usage")
+
+        if self.status == "ok":
+            if not billed:
+                raise RecordError("status ok needs billed usage from the provider response")
+            if self.provider == "openrouter" and self.provider_cost_usd is None:
+                raise RecordError("OpenRouter records need provider_cost_usd (usage.cost)")
+            if self.role == "answer" and self.answer_sha256 is None:
+                raise RecordError("answer records with status ok need answer_sha256")
+            if self.model == "openrouter/auto" and not self.served_model:
+                raise RecordError("OpenRouter Auto records need served_model")
+        elif self.status == "timeout_unconfirmed":
+            if billed:
+                raise RecordError("timeout_unconfirmed has no usage (held at worst_case_usd)")
+        elif self.http_status is None and self.error_kind is None:
+            raise RecordError("error records need http_status or error_kind")
+
+    @property
+    def counted_usd(self) -> float:
+        """What the run counts for this attempt: billed cost, or the worst case if unconfirmed."""
+        if self.status == "timeout_unconfirmed":
+            return float(self.worst_case_usd)
+        return float(self.cost_usd or 0.0)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> CallRecord:
+        _strict(cls, data)
+        data = dict(data)
+        if data.get("usage") is not None:
+            data["usage"] = Usage.from_dict(data["usage"])
+        try:
+            return cls(**data)
+        except TypeError as e:  # a required field is missing
+            raise RecordError(f"CallRecord: {e}") from None
+
+
+@dataclass(frozen=True)
+class ScoreRecord:
+    """Quality q in [0, 1] of one system's answer to one item."""
+
+    run_id: str
+    item_id: str
+    split: str
+    endpoint: str
+    model: str  # the answering model, or openrouter/auto
+    grader: str  # judge | tests | ungraded
+    score: float | None  # None only when ungraded (counted as 0 by the pass rule)
+    raw_score: int | None = None  # judge: 1-10
+    judge_call_id: str | None = None
+    schema_version: int = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema_version != SCHEMA_VERSION:
+            raise RecordError(f"schema_version must be {SCHEMA_VERSION}")
+        for name in ("run_id", "item_id", "model"):
+            _text(name, getattr(self, name))
+        _choice("split", self.split, SPLITS)
+        _choice("endpoint", self.endpoint, ENDPOINTS)
+        _choice("grader", self.grader, GRADERS)
+        if self.grader == "ungraded":
+            if self.score is not None or self.raw_score is not None:
+                raise RecordError("ungraded records have no score")
+            return
+        _nonneg_num("score", self.score)
+        if self.score > 1:
+            raise RecordError("score must be in [0, 1]")
+        if self.grader == "judge":
+            if self.endpoint != "chat" or not self.judge_call_id:
+                raise RecordError("judge scores are for chat and need judge_call_id")
+            r = self.raw_score
+            if isinstance(r, bool) or not isinstance(r, int) or not 1 <= r <= 10:
+                raise RecordError("raw_score must be an integer 1-10")
+            if not math.isclose(self.score, (r - 1) / 9, abs_tol=1e-9):
+                raise RecordError("score must be (raw_score - 1) / 9")
+        else:
+            if self.endpoint != "code" or self.score not in (0, 1):
+                raise RecordError("test scores are pass@1 (0 or 1) on code items")
+
+    @property
+    def q(self) -> float:
+        return 0.0 if self.score is None else float(self.score)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ScoreRecord:
+        _strict(cls, data)
+        try:
+            return cls(**data)
+        except TypeError as e:
+            raise RecordError(f"ScoreRecord: {e}") from None
