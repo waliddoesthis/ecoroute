@@ -28,11 +28,12 @@ from ecoroute.routing.decision import (
     SWITCH_MIN_RUN,
     SWITCH_OUT_TOKENS,
 )
-from ecoroute.routing.pricing import RequestTokens, request_cost
+from ecoroute.routing.pricing import RequestTokens, model_tokens, request_cost, scale_tokens
 from ecoroute.service import EcoRoute
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = yaml.safe_load((ROOT / "configs/models.yaml").read_text())["models"]
+BY_NAME = {m["name"]: m for m in MODELS}
 PROVIDERS = yaml.safe_load((ROOT / "configs/providers.yaml").read_text())["providers"]
 OPUS, HAIKU45, HAIKU55 = "claude-opus-5-6", "claude-haiku-4-5", "claude-haiku-5-5"
 SECRET = "walrus-cobalt-switch"  # must never show up in any state or header
@@ -188,6 +189,12 @@ def _catalog(names):
     return [m for m in MODELS if m["name"] in names]
 
 
+def _given(uncached_in, **kw):
+    """Counts already in each model's own tokens (as PRODUCT.md's examples are), so the
+    tokenizer ratio is not applied (tests/test_tokenizer.py covers estimates)."""
+    return RequestTokens(uncached_in, estimated=False, method="given in model tokens", **kw)
+
+
 def _cls(level=Level.INTERNAL):
     return Classification(level)
 
@@ -211,7 +218,7 @@ def test_switch_product_example_warm_opus_is_already_the_cheapest(cheap, prefix,
     # 4.5 ($0.125) or a cold Haiku 5.5 just over 100k (about $0.063) costs more this very
     # turn, so the normal choice keeps Opus and there is no move to weigh.
     router = Router(_catalog({OPUS, cheap}))
-    d = _decide(router, [OPUS, cheap], RequestTokens(0, cache_write=prefix), {OPUS: 100_000})
+    d = _decide(router, [OPUS, cheap], _given(0, cache_write=prefix), {OPUS: 100_000})
     assert d.model == OPUS and d.switch is None
     assert d.chosen.cost_usd == pytest.approx(0.02 + (prefix - 100_000) * 5.00 / 1e6)
     assert next(c for c in d.candidates if c.name == cheap).cost_usd == pytest.approx(b_now)
@@ -223,7 +230,7 @@ def test_switch_product_example_stays_on_warm_opus_against_cold_haiku_5_5():
     # cold Haiku 5.5 (standard tier), and $0.50 to return to a cold Opus. Haiku 5.5 is
     # cheaper this turn, so the rule weighs the move. Input only (0 output tokens).
     router = Router(_catalog({OPUS, HAIKU55}))
-    tokens = RequestTokens(0, cache_write=100_000)
+    tokens = _given(0, cache_write=100_000)
     d = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000})
     s = d.switch
     assert d.model == OPUS and s.stayed and s.target == HAIKU55 and s.forced is None
@@ -313,8 +320,12 @@ def test_switch_moves_when_the_saving_clearly_beats_the_move():
 
 def test_switch_output_counted_at_most_the_default_not_the_max_tokens_ceiling():
     router = Router(_catalog({OPUS, HAIKU55}))
-    tokens = RequestTokens(0, cache_write=100_000)
-    small = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000}, out=SWITCH_OUT_TOKENS)
+    tokens = _given(0, cache_write=100_000)
+    # The cap is the default answer length (Haiku 4.5 basis) in each model's own tokens:
+    # SWITCH_OUT_TOKENS x 1.3 on both models here (tokens_per_estimate in the catalog).
+    cap = {scale_tokens(m, SWITCH_OUT_TOKENS) for m in _catalog({OPUS, HAIKU55})}
+    assert cap == {round(SWITCH_OUT_TOKENS * 1.3)}
+    small = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000}, out=cap.pop())
     huge = _decide(router, [OPUS, HAIKU55], tokens, {OPUS: 100_000}, out=64_000)
     assert huge.switch.saving == pytest.approx(small.switch.saving)
     assert huge.model == small.model == OPUS
@@ -431,11 +442,12 @@ def switch_counts(served, seen):
 
 def est_cost(seen):
     """The session's estimated cost: each turn's served model priced on its own cache
-    state (Candidate.tokens), with 500 output tokens a turn (max_tokens is a ceiling)."""
-    by = {m["name"]: m for m in MODELS}
+    state (Candidate.tokens, counted in that model's own tokens), with 500 output tokens a
+    turn (max_tokens is a ceiling)."""
+    by = BY_NAME
     total = 0.0
     for d in seen:
-        t = d.chosen.tokens
+        t = model_tokens(by[d.model], d.chosen.tokens)
         total += request_cost(
             by[d.model], t.uncached_in, t.cache_read, t.cache_write, 500, cache_ttl=t.cache_ttl
         ).usd
@@ -489,8 +501,11 @@ def test_switch_50k_system_one_hard_then_58_easy_moves_once():
     # (q never below 1/12, return always cold) it stayed on Opus for all 59 turns: about
     # $2.67 estimated against about $0.66 now (500 output tokens a turn; $0.63 with the
     # move at turn 3 under SWITCH_MIN_RUN = 1).
+    # Sizes in the models' own tokens (Opus 5.6 and Haiku 5.5 count characters / 4 x1.3):
+    # 153,846 characters is 38,461 estimated tokens, 50,000 of theirs; 6,154 tool
+    # characters a turn about 2,000 of theirs, as before the tokenizer ratio.
     ask = lambda t: "HARD design the cache" if t == 1 else f"step {t}: rename a variable"
-    served, seen = run_session(59, ask, system_chars=200_000)
+    served, seen = run_session(59, ask, system_chars=153_846, tool_chars=6154)
     assert served[:3] == [OPUS, OPUS, OPUS] and set(served[3:]) == {HAIKU55}
     disc, flips = switch_counts(served, seen)
     assert disc == [4] and flips == []
@@ -516,7 +531,10 @@ def test_switch_100k_session_85_percent_easy_moves_when_it_pays_never_flips(monk
     # Discretionary moves per seed (SWITCH_MIN_RUN = 2, SWITCH_MARGIN = 2): 2, 2, 2, 3, 4
     # (4, 3, 3, 3, 4 with 1 and 1.5). The cap of 4 a seed is that worst case, no margin:
     # a rule that moved on every short easy run would exceed it.
-    sizes = {"system_chars": 320_000, "tool_chars": 2000}
+    # The sizes are in the models' own tokens: Opus 5.6 and Haiku 5.5 count characters / 4
+    # x1.3 (tokenizer ratio), so 246,152 characters is 61,538 estimated tokens, 80,000 of
+    # theirs, and 1,538 tool characters a turn about 500 of theirs.
+    sizes = {"system_chars": 246_152, "tool_chars": 1538}
     total = 0.0
     for seed in range(5):
         rng = random.Random(seed)
@@ -529,7 +547,7 @@ def test_switch_100k_session_85_percent_easy_moves_when_it_pays_never_flips(monk
         for n in disc:
             s = seen[n - 1].switch
             assert s.run >= SWITCH_MIN_RUN and s.saving > SWITCH_MARGIN * s.move
-        assert seen[-1].chosen.tokens.total > 100_000
+        assert model_tokens(BY_NAME[OPUS], seen[-1].chosen.tokens).total > 100_000
         total += est_cost(seen)
     monkeypatch.setattr(decision, "SWITCH_MIN_RUN", 10**9)  # the rule never moves by choice
     served, seen = run_session(100, lambda t: "HARD fix it" if t == 1 else "rename it", **sizes)
@@ -556,25 +574,26 @@ def test_switch_return_window_counts_the_time_since_the_warm_model_was_read():
     # A user resumes after 290 s: Opus 5.6 was last read at turn 6, so its 5-minute cache
     # has 10 s left. Only a return on the very next turn (5 s later) would still find it
     # warm: W = ceil((300 - 290) / 5) - 1 = 1, p_soon = 1 - (2/3)^1 = 1/3, and the likely
-    # return is mostly a cold rewrite (move about $0.21 against a $0.09 saving): stay.
+    # return is mostly a cold rewrite (move about $0.273 against a $0.119 saving): stay.
     # Assuming the previous turn read Opus one gap (5 s) ago, as before, gave W = 10,
-    # p_soon 0.98 and a $0.054 move: it would have moved on the money alone.
+    # p_soon 0.98 and a $0.071 move: it would have moved on the money alone. (Both models
+    # count the estimate x1.3, their tokenizer ratio: $0.21, $0.09 and $0.0545 before it.)
     served, seen = _pause_session(290)
     s = seen[6].switch
     assert served[6] == OPUS and s.stayed and s.forced is None and s.current == OPUS
     assert s.age_observed and s.age_seconds == 290 and s.gap_seconds == 5
     assert s.run == 1 and s.window == 1 and s.p_soon == pytest.approx(1 / 3)
-    assert s.move == pytest.approx(0.21, abs=0.005) and s.saving < s.move
+    assert s.move == pytest.approx(0.273, abs=0.005) and s.saving < s.move
     assert "last read 290 s ago, observed" in seen[6].steps[-1]
     # Without the pause the same turn finds Opus read 5 s ago: W = 10, a cheap move.
     _served, fast = _pause_session(5)
     f = fast[6].switch
     assert f.age_seconds == 5 and f.window == 10 and f.p_soon == pytest.approx(0.983, abs=0.001)
-    assert f.move == pytest.approx(0.0545, abs=0.001) and f.saving > f.move
+    assert f.move == pytest.approx(0.0708, abs=0.001) and f.saving > f.move
     assert f.saving == pytest.approx(s.saving)
     # A library caller without timing keeps the documented assumption (one gap ago).
     router = Router(_catalog({OPUS, HAIKU55}))
-    tokens = RequestTokens(0, cache_write=100_000)
+    tokens = _given(0, cache_write=100_000)
     full = [frozenset({OPUS, HAIKU55})] * 5
     kw = {
         "tokens": tokens, "out_tokens": 0, "warm": {OPUS: 100_000}, "history": full,
@@ -591,7 +610,7 @@ def test_switch_return_is_cold_when_the_warm_model_has_already_expired():
     # Haiku 5.5 leaves a return inside its lifetime, so W = 0, p_soon = 0 and every
     # return is priced as a cold rewrite, even though all 100,000 tokens are system prompt.
     router = Router(_catalog({OPUS, HAIKU55}))
-    tokens = RequestTokens(0, cache_write=100_000)
+    tokens = _given(0, cache_write=100_000)
     full = [frozenset({OPUS, HAIKU55})] * SWITCH_HISTORY_TURNS
     kw = {
         "tokens": tokens, "out_tokens": 0, "warm": {OPUS: 100_000}, "history": full,
@@ -617,7 +636,7 @@ def test_switch_window_follows_the_observed_pace_and_the_ttl():
         ("5m", 30, 8), ("5m", 45, 5), ("5m", 60, 3), ("5m", 150, 0), ("5m", 400, 0),
         ("1h", 60, SWITCH_HORIZON_TURNS),
     ]:  # fmt: skip
-        tokens = RequestTokens(0, cache_write=100_000, cache_ttl=ttl)
+        tokens = _given(0, cache_write=100_000, cache_ttl=ttl)
         d = router.decide(
             "q", p_easy([OPUS, HAIKU55]), tokens=tokens, out_tokens=0,
             warm={OPUS: 100_000}, history=full, classification=_cls(), turn_seconds=gap,
@@ -665,7 +684,7 @@ def test_switch_return_window_uses_the_warm_models_own_entry_ttl():
     # (prompt-caching docs), so a return finds Opus cold once 5 minutes have passed,
     # whatever TTL the request asks for.
     router = Router(_catalog({OPUS, HAIKU55}))
-    tokens = RequestTokens(0, cache_write=100_000, cache_ttl="1h")
+    tokens = _given(0, cache_write=100_000, cache_ttl="1h")
     full = [frozenset({OPUS, HAIKU55})] * SWITCH_HISTORY_TURNS
     kw = {
         "tokens": tokens, "out_tokens": 0, "warm": {OPUS: 100_000}, "history": full,
@@ -684,7 +703,7 @@ def test_switch_return_window_uses_the_warm_models_own_entry_ttl():
     s = router.decide("q", easy, warm_age={OPUS: 30}, warm_ttl={OPUS: "5m"}, **kw).switch
     assert s.ttl == "5m" and s.window == 8
     # A's 1h entries on a 5m request: the entries' hour counts.
-    short = {**kw, "tokens": RequestTokens(0, cache_write=100_000, cache_ttl="5m")}
+    short = {**kw, "tokens": _given(0, cache_write=100_000, cache_ttl="5m")}
     s = router.decide("q", easy, warm_age={OPUS: 400}, warm_ttl={OPUS: "1h"}, **short).switch
     assert s.ttl == "1h" and s.window == SWITCH_HORIZON_TURNS
 

@@ -20,12 +20,20 @@ Older catalog entries have no cache prices. Their cached tokens are priced at th
 price, as before, and the result is flagged as an estimate saying so. The same holds per
 tier: a price tier without its own cache prices prices cached tokens at that tier's input
 price, and the label names the tier.
+
+Tokenizers. Token counts estimated before a request is sent (characters / 4) are on one
+basis, defined as the Claude Haiku 4.5 tokenizer (ratio 1.0). A model whose tokenizer
+produces more tokens for the same text has ``tokens_per_estimate`` in its catalog entry
+(with ``tokenizer_source`` and ``tokenizer_checked``), and ``model_tokens`` turns an
+estimate into that model's own tokens before it is priced, so price tiers count the
+model's tokens. An entry without the field is counted at ratio 1.0 and its label says the
+ratio is unknown. Billed or caller-given counts (``estimated=False``) are never rescaled.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 CACHE_TTLS = ("5m", "1h")
@@ -68,6 +76,7 @@ class RequestTokens:
     model's prompt cache. Which one applies needs the model's cache state; without it the
     prefix is given as a cache write (a cold cache), the dearer case.
     method: how the counts were made (for the explanation), e.g. "characters / 4".
+    An estimate is on the TOKENIZER_BASIS; model_tokens gives a model's own tokens.
     """
 
     uncached_in: int
@@ -75,7 +84,7 @@ class RequestTokens:
     cache_write: int = 0
     cache_ttl: str = "5m"
     estimated: bool = True
-    method: str = "characters / 4"
+    method: str = "characters / 4 (Claude Haiku 4.5 tokenizer basis)"
 
     @property
     def total(self) -> int:
@@ -93,6 +102,57 @@ class RequestTokens:
         if cached:
             text += ", of which " + " and ".join(cached)
         return text
+
+
+# What estimated token counts (characters / 4) are taken to count: tokens of this
+# tokenizer. A model's tokens_per_estimate is its tokens for the same text per basis token.
+TOKENIZER_BASIS = "Claude Haiku 4.5 tokenizer"
+
+
+def tokens_per_estimate(m: Mapping[str, Any]) -> float | None:
+    """Model m's tokens per basis token (TOKENIZER_BASIS) from its catalog entry, or None
+    when the catalog does not give it (the ratio is unknown; counted as 1.0)."""
+    value = m.get("tokens_per_estimate")
+    if value is None:
+        return None
+    ratio = float(value)
+    if not ratio > 0:
+        raise ValueError(f"tokens_per_estimate of {m.get('name', '?')} must be > 0, got {value!r}")
+    return ratio
+
+
+def scale_tokens(m: Mapping[str, Any], n: int) -> int:
+    """An estimated count n on the basis tokenizer, as model m's own tokens (rounded)."""
+    ratio = tokens_per_estimate(m)
+    return n if ratio is None or ratio == 1.0 else round(n * ratio)
+
+
+def tokenizer_note(m: Mapping[str, Any]) -> str:
+    """How model m's estimated token counts were made, for the label (rule 1)."""
+    name, ratio = m.get("name", "?"), tokens_per_estimate(m)
+    if ratio is None:
+        return f"tokenizer ratio unknown for {name}, counted x1.0"
+    checked = m.get("tokenizer_checked")
+    source = f", provider docs {checked}" if checked else ""
+    if ratio == 1.0:
+        return f"{name} tokenizer x1.0, the Haiku 4.5 basis itself{source}"
+    return f"{name} tokenizer x{ratio:g} the Haiku 4.5 basis (approximate{source})"
+
+
+def model_tokens(m: Mapping[str, Any], tokens: RequestTokens) -> RequestTokens:
+    """tokens as model m's own tokens: an estimate (estimated=True) is scaled by m's
+    tokens_per_estimate, part by part (uncached, cache reads, cache writes); billed or
+    caller-given counts are returned unchanged."""
+    ratio = tokens_per_estimate(m)
+    if not tokens.estimated or ratio is None or ratio == 1.0:
+        return tokens
+    return replace(
+        tokens,
+        uncached_in=scale_tokens(m, tokens.uncached_in),
+        cache_read=scale_tokens(m, tokens.cache_read),
+        cache_write=scale_tokens(m, tokens.cache_write),
+        method=f"{tokens.method}, x{ratio:g} for {m.get('name', '?')}'s tokenizer",
+    )
 
 
 def _tier(m: Mapping[str, Any], prompt_tokens: int) -> tuple[Mapping[str, Any], str]:
@@ -115,7 +175,8 @@ def request_cost(
     cache_ttl: str = "5m",
     tokens_estimated: bool = False,
 ) -> RequestCost:
-    """Cost of one request to catalog entry ``m``.
+    """Cost of one request to catalog entry ``m``, the counts in m's own tokens (turn an
+    estimate into them first with model_tokens, so the price tier counts m's tokens).
 
     tokens_estimated says the token counts are an estimate (for example chars/4) rather
     than the usage the provider billed; the result is then labelled an estimate.
