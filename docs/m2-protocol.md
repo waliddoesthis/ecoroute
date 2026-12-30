@@ -242,3 +242,28 @@ results: it is fixed before any answer exists, depends only on the prompt text, 
 to every system; it narrows the population to safe-for-work public chat, which the report states.
 
 **D4, 2026-12-30: a missing detoxify score drops the turn (section 3).** Made before any answer; section 3 is silent on missing scores, so a first turn whose detoxify toxicity is None or not a finite number is dropped and counted as `detoxify_missing` (it cannot be shown below 0.1); it only affects such rows, a re-scan of the cached WildChat revision found 0 of them reaching that filter (6,724 exist, all dropped earlier, by language or length), so the 470 kept items and the manifest are unchanged.
+
+**D5, 2026-12-30: the remaining tie-breaks of the tuning objective (section 8).**
+Made before any model answer was generated. Section 8 breaks cost ties by "the higher mean q, then
+the higher tau" and stops there. The exact rule (`TIE_BREAK` in `src/ecoroute/m2/replay.py`):
+mean q = pooled mean over all tuning items; remaining ties: earlier grid point (calibration in the listed order, low-spread off before on, s ascending).
+The grid order is: calibration `none`, `isotonic`, `isotonic_context`; within each, low-spread off,
+then on with s ascending (0.02 to 0.10); within each, tau ascending (0.80 to 0.95). Among feasible
+points the tuner minimises (total billed cost rounded to 12 decimals, minus pooled mean q, minus
+tau, grid position). In the no-feasible-point fallback, ties in pooled mean q also go to the earlier
+grid point in the same order (there tau ascending is the last key). Why: the tuner must return one
+point deterministically, and "mean q" needed one meaning (pooled, as in the fallback). Why it does
+not bias the results: it is fixed before any answer exists, does not depend on any data, and applies
+equally to every candidate grid point; it only decides between points equal on every
+pre-registered criterion. No pre-registered value changed.
+
+**D6, 2026-12-30: the code-presence feature of `isotonic_context` (section 8).**
+Made before any model answer was generated. Section 8 lists "code presence" as a regressor without
+defining it. The exact rule (`CODE_RE` in `src/ecoroute/m2/replay.py`, compiled with
+`re.MULTILINE`): the prompt has code if this regex matches anywhere in it:
+`` ```|^\s*(?:def|class|import|from\s+\S+\s+import|#include|function|public|private|var|let|const|return|assert|SELECT)\b|[{};]\s*$ ``
+that is, a code fence, a code keyword at the start of a line, or a line ending in `{`, `}` or `;`.
+The feature is 1 then, else 0. Why: to state exactly what the regressor measures. Why it does not
+bias the results: it is fixed before any answer exists, depends only on the prompt text, never on a
+model or an answer, and applies equally to every candidate model and grid point. No pre-registered
+value changed.

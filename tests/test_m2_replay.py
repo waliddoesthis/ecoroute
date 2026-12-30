@@ -509,3 +509,21 @@ def test_replay_a_equals_the_live_router_on_the_frozen_artifact():
         assert live.router.decide(it.text, p, models=MODELS).model == d.model
     assert all(re.fullmatch(r"claude-\S+", p.unchanged) for p in preds.values())
     assert CONNECTS == []
+
+
+def test_tie_break_and_code_presence_are_written_in_the_protocol():
+    # Deviations D5 and D6 (protocol section 11) state the code's own definitions verbatim,
+    # so the code and the protocol cannot drift apart.
+    text = (ROOT / "docs/m2-protocol.md").read_text(encoding="utf-8")
+    proto = " ".join(text.split())
+    deviations = proto[proto.index("## 11. Deviations") :]
+    assert "**D5, 2026-12-30:" in deviations
+    assert "**D6, 2026-12-30:" in deviations
+    d5 = deviations[deviations.index("**D5,") : deviations.index("**D6,")]
+    d6 = deviations[deviations.index("**D6,") :]
+    assert rp.TIE_BREAK in d5
+    assert "TIE_BREAK" in d5
+    assert "`none`, `isotonic`, `isotonic_context`" in d5
+    assert tuple(CFG["fixed_router"]["calibration"]) == rp.CALIBRATIONS
+    assert rp.CODE_RE.pattern in d6
+    assert rp.CODE_RE.flags & re.MULTILINE and "`re.MULTILINE`" in d6
