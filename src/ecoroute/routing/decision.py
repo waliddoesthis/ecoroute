@@ -237,6 +237,7 @@ class Router:
         turn_seconds: float | None = None,
         stable_prefix: int | None = None,
         warm_age: Mapping[str, float] | None = None,
+        warm_ttl: Mapping[str, str] | None = None,
     ) -> Decision:
         """Choose a model for `prompt` given predicted P(correct) per catalog model.
 
@@ -266,6 +267,8 @@ class Router:
         lifetime still reads; None or 0 prices any return as a cold rewrite. warm_age:
         model name -> seconds since that model last read or wrote this conversation's cache
         (gateway.sessions); a model left out is assumed refreshed one turn gap ago.
+        warm_ttl: model name -> the TTL of that model's own cache entries ("5m" or "1h",
+        gateway.sessions); a model left out is assumed to hold the request's TTL.
 
         models limits the choice to those catalog names (for example the models an API
         format can reach); models_reason says why, for the explanation.
@@ -343,7 +346,7 @@ class Router:
                 )
         check = self._switch(
             best, acceptable, cands, tokens, out_tokens, history, turn_seconds, stable_prefix,
-            warm_age,
+            warm_age, warm_ttl,
         )  # fmt: skip
         if check is not None and check.stayed:
             best = next(c for c in cands if c.name == check.current)
@@ -378,6 +381,7 @@ class Router:
         turn_seconds: float | None = None,
         stable_prefix: int | None = None,
         warm_age: Mapping[str, float] | None = None,
+        warm_ttl: Mapping[str, str] | None = None,
     ) -> SwitchCheck | None:
         """The switching rule: stay on the model the conversation is warm on, or move.
 
@@ -406,8 +410,11 @@ class Router:
             move to B only if r >= SWITCH_MIN_RUN and saving > SWITCH_MARGIN * move;
             otherwise stay on A.
         H = SWITCH_HORIZON_TURNS. A's cache was last read or written age seconds ago and
-        lives TTL seconds (the request's cache TTL), so a return after j turns on B finds it
-        alive when age + j * gap < TTL; with age >= TTL, W = 0 and any return is cold.
+        lives TTL seconds (the TTL of A's own entries, warm_ttl[A]: an entry keeps the TTL
+        it was written with, so a 1h request reading A's 5m entries still finds them gone
+        5 minutes on; without warm_ttl, the request's cache TTL), so a return after j turns
+        on B finds it alive when age + j * gap < TTL; with age >= TTL, W = 0 and any return
+        is cold.
         age = warm_age[A] (observed by the gateway) or, without it, one gap (assumed: the
         previous turn read A, so W = ceil(TTL / gap) - 2). gap = turn_seconds (observed by
         the gateway) or SWITCH_TURN_SECONDS (assumed). A pause before this turn thus
@@ -459,7 +466,8 @@ class Router:
         q = 1 / (run + 2)
         observed = turn_seconds is not None and turn_seconds > 0
         gap = float(turn_seconds) if observed else SWITCH_TURN_SECONDS
-        ttl = tokens.cache_ttl if tokens.cache_ttl in CACHE_TTL_SECONDS else "5m"
+        ttl = (warm_ttl or {}).get(cur.name) or tokens.cache_ttl
+        ttl = ttl if ttl in CACHE_TTL_SECONDS else "5m"
         aged = (warm_age or {}).get(cur.name)
         age_observed = aged is not None and aged >= 0
         age = float(aged) if age_observed else gap

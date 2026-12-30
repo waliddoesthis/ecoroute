@@ -163,6 +163,24 @@ class CacheState:
                 if any(e.expires > now for e in entries.values())
             }
 
+    def ttls(self, conv: bytes, now: float | None = None) -> dict[str, str]:
+        """Model name -> the TTL of that model's own live cache entries for the
+        conversation ("5m" if any of them is a 5-minute entry, else "1h"), for the models
+        with a live entry. An entry keeps its own TTL whatever later requests ask for, so
+        this, not the request's TTL, says how long a return still finds it. The shortest
+        is taken, which errs toward a cold return (a higher cost of moving)."""
+        with self._lock:
+            models = self._convs.get(conv)
+            if models is None:
+                return {}
+            now = self.clock() if now is None else now
+            out = {}
+            for name, entries in models.items():
+                live = [e.ttl for e in entries.values() if e.expires > now]
+                if live:
+                    out[name] = min(live, key=lambda t: TTL_SECONDS[t])
+            return out
+
     def remember(
         self,
         conv: bytes,

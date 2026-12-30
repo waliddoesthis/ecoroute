@@ -658,3 +658,66 @@ def test_switch_history_skips_client_pinned_turns_and_retries():
     clock[0] += 5
     client.post("/v1/messages", json=session_body(4, ask))
     assert len(state.history(conv)) == 2
+
+
+def test_switch_return_window_uses_the_warm_models_own_entry_ttl():
+    # A 1h request while Opus 5.6 holds 5-minute entries: a read keeps an entry's own TTL
+    # (prompt-caching docs), so a return finds Opus cold once 5 minutes have passed,
+    # whatever TTL the request asks for.
+    router = Router(_catalog({OPUS, HAIKU55}))
+    tokens = RequestTokens(0, cache_write=100_000, cache_ttl="1h")
+    full = [frozenset({OPUS, HAIKU55})] * SWITCH_HISTORY_TURNS
+    kw = {
+        "tokens": tokens, "out_tokens": 0, "warm": {OPUS: 100_000}, "history": full,
+        "classification": _cls(), "turn_seconds": 30, "stable_prefix": 100_000,
+    }  # fmt: skip
+    easy = p_easy([OPUS, HAIKU55])
+    for age in (300, 400):
+        s = router.decide("q", easy, warm_age={OPUS: age}, warm_ttl={OPUS: "5m"}, **kw).switch
+        assert s.ttl == "5m" and s.window == 0 and s.p_soon == 0, age
+        assert s.move == pytest.approx(s.write + s.p_return * s.ret), age
+        # Priced by the request's 1h TTL instead, the same return looked warm.
+        hour = router.decide("q", easy, warm_age={OPUS: age}, **kw).switch
+        assert hour.ttl == "1h" and hour.window == SWITCH_HORIZON_TURNS, age
+        assert s.move > hour.move, age
+    # Within the 5 minutes, the window is the 5m one (30 s turns: 8), not the horizon.
+    s = router.decide("q", easy, warm_age={OPUS: 30}, warm_ttl={OPUS: "5m"}, **kw).switch
+    assert s.ttl == "5m" and s.window == 8
+    # A's 1h entries on a 5m request: the entries' hour counts.
+    short = {**kw, "tokens": RequestTokens(0, cache_write=100_000, cache_ttl="5m")}
+    s = router.decide("q", easy, warm_age={OPUS: 400}, warm_ttl={OPUS: "1h"}, **short).switch
+    assert s.ttl == "1h" and s.window == SWITCH_HORIZON_TURNS
+
+
+def test_switch_gateway_passes_the_warm_models_entry_ttl():
+    # Turns 1-2 (hard) write Opus 5.6's cache with 5-minute breakpoints; from turn 3 the
+    # client asks for a 1h system breakpoint. Opus's entries keep their 5 minutes.
+    client, seen, clock, _up = real_client()
+    ask = lambda t: f"step {t}: " + ("HARD design the cache" if t <= 2 else "rename a variable")
+    for n in range(1, 4):
+        clock[0] += 30
+        body = session_body(n, ask, first=ask(1), system_chars=200_000)
+        if n == 3:
+            body["system"][0]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+        assert client.post("/v1/messages", json=body).status_code == 200
+    (conv,) = client.app.state.prompt_cache._accepted
+    assert client.app.state.prompt_cache.ttls(conv) == {OPUS: "5m"}
+    d = seen[-1]
+    assert d.chosen.tokens.cache_ttl == "1h"
+    assert d.switch.current == OPUS and d.switch.ttl == "5m" and d.switch.window == 8
+
+
+def test_switch_entry_ttls_hold_names_only_and_take_the_shortest():
+    clock = [0.0]
+    state = CacheState(clock=lambda: clock[0])
+    assert state.ttls(b"c") == {}
+    from ecoroute.gateway.sessions import Prefixes
+
+    mixed = Prefixes(points=((b"k1", 10), (b"k2", 20)), marks=((0, "1h"), (1, "5m")))
+    state.record(b"c", OPUS, mixed, None, started=0.0)
+    state.record(b"c", HAIKU55, Prefixes(points=((b"k1", 10),), marks=((0, "1h"),)), None, 0.0)
+    assert state.ttls(b"c") == {OPUS: "5m", HAIKU55: "1h"}
+    clock[0] = 301.0  # Opus's 5m entry is gone, its 1h entry lives
+    assert state.ttls(b"c") == {OPUS: "1h", HAIKU55: "1h"}
+    clock[0] = 3601.0
+    assert state.ttls(b"c") == {}
