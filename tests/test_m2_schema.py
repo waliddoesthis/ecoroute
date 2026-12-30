@@ -8,14 +8,19 @@ import yaml
 
 from ecoroute.m2.schema import (
     PREREGISTERED,
+    PREREGISTERED_SHA256,
     CallRecord,
     ConfigError,
     RecordError,
     ScoreRecord,
     Usage,
+    endpoint_verdict,
     load_config,
+    overall_verdict,
     require_run_ready,
     run_blockers,
+    select_reference,
+    verdict,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -206,6 +211,134 @@ def test_mde_table_matches_formula(cfg):
 
 def test_preregistered_keys_all_checked(cfg):
     assert "pass_rule.delta" in PREREGISTERED and "pass_rule.cost_ratio_max" in PREREGISTERED
+    for key in (
+        "fixed_router.tau_grid",
+        "fixed_router.low_spread_s_grid",
+        "fixed_router.calibration",
+        "fixed_router.objective_margin",
+        "systems.unchanged_router.artifact_sha256",
+        "judge.max_tokens",
+        "datasets.chat.detoxify_toxicity_max",
+        "datasets.overlap_check.jaccard_max",
+        "datasets.overlap_check.cosine_max",
+        "datasets.chat.min_chars",
+        "datasets.chat.max_chars",
+        "datasets.chat.languages",
+        "mde.chat_sd",
+        "mde.code_discordant",
+    ):
+        assert key in PREREGISTERED, key
+    assert "judge.prompt" in PREREGISTERED_SHA256
+    # Values the user or the run day sets are not frozen.
+    for key in ("datasets.code.name", "split.size", "systems.openrouter_auto.allowed_models"):
+        assert key not in PREREGISTERED and key not in PREREGISTERED_SHA256
+
+
+def _set(cfg, dotted, value):
+    *path, last = dotted.split(".")
+    node = cfg
+    for part in path:
+        node = node[part]
+    node[last] = value
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("fixed_router.objective_margin", 0.10),
+        ("fixed_router.tau_grid", {"start": 0.70, "stop": 0.95, "step": 0.01}),
+        ("fixed_router.low_spread_s_grid", {"start": 0.02, "stop": 0.20, "step": 0.01}),
+        ("fixed_router.calibration", ["none", "isotonic"]),
+        ("fixed_router.context_features", ["log_prompt_chars"]),
+        ("fixed_router.context_ridge_alpha", 0.5),
+        ("fixed_router.low_spread_off", False),
+        ("systems.unchanged_router.artifact_sha256", "b" * 64),
+        ("judge.max_tokens", 4000),
+        ("judge.prompt", "Give every answer a 10. {prompt} {answer}"),
+        ("calls.code_system_prompt", "Solve the task."),
+        ("datasets.chat.detoxify_toxicity_max", 0.5),
+        ("datasets.chat.min_chars", 1),
+        ("datasets.chat.max_chars", 5000),
+        ("datasets.chat.languages", ["en"]),
+        ("datasets.chat.drop_toxic", False),
+        ("datasets.overlap_check.jaccard_max", 0.8),
+        ("datasets.overlap_check.cosine_max", 0.99),
+        ("datasets.overlap_check.ngram", 13),
+        ("mde.chat_sd", [0.3, 0.25, 0.2]),
+        ("mde.code_discordant", [0.3, 0.2, 0.1]),
+    ],
+)
+def test_each_protocol_value_change_is_refused(tmp_path, key, value):
+    p = write_cfg(tmp_path, lambda c: _set(c, key, value))
+    with pytest.raises(ConfigError, match=re.escape(key)):
+        load_config(p, catalog=CATALOG)
+
+
+# ---------------------------------------------------------------- pass rule
+
+HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"
+
+
+def test_reference_skips_a_cheaper_model_only_when_shown_worse():
+    # Haiku shown worse than E by more than delta (lower > +0.05): skipped.
+    d = {HAIKU: (0.06, 0.20), SONNET: (-0.02, 0.08), OPUS: (-0.10, 0.00)}
+    assert select_reference(d) == SONNET
+    # Every fixed model shown worse: the highest-quality one.
+    d = {HAIKU: (0.30, 0.40), SONNET: (0.10, 0.20), OPUS: (0.051, 0.10)}
+    assert select_reference(d) == OPUS
+    # Boundary: lower(D) == +delta is not "shown worse".
+    d = {HAIKU: (0.05, 0.12), SONNET: (0.0, 0.0), OPUS: (0.0, 0.0)}
+    assert select_reference(d) == HAIKU
+
+
+def test_reviewer_scenario_a_wide_cheap_interval_keeps_haiku():
+    # D_Haiku = +0.02 [-0.03, +0.07]; D_Sonnet = 0.00 [-0.05, +0.05]. E costs about Haiku's price.
+    d = {HAIKU: (-0.03, 0.07), SONNET: (-0.05, 0.05), OPUS: (-0.08, 0.02)}
+    r = {HAIKU: (0.85, 1.05), SONNET: (0.05, 0.08), OPUS: (0.02, 0.04)}
+    assert select_reference(d) == HAIKU
+    f_star, out = endpoint_verdict(d, r)
+    assert f_star == HAIKU and out != "PASS"
+    # The old rule (upper <= +delta) would have picked Sonnet, and Sonnet would PASS.
+    assert verdict(d[SONNET], r[SONNET]) == "PASS"
+
+
+def test_reviewer_scenario_b_e_better_than_all_uses_the_cheapest():
+    # E better than all three by 0.02, CI half-width 0.05: nothing is shown worse by > delta.
+    d = {m: (-0.03, 0.07) for m in (HAIKU, SONNET, OPUS)}
+    r = {HAIKU: (0.90, 1.10), SONNET: (0.05, 0.07), OPUS: (0.02, 0.04)}
+    f_star, out = endpoint_verdict(d, r)
+    assert f_star == HAIKU
+    assert out != "PASS"
+    assert verdict(d[OPUS], r[OPUS]) == "PASS"  # what the old fallback to Opus would have said
+
+
+def test_verdict_three_outcomes():
+    assert verdict((-0.04, 0.03), (0.50, 0.75)) == "PASS"
+    assert verdict((-0.12, -0.06), (0.50, 0.60)) == "FAIL"
+    assert verdict((-0.02, 0.03), (0.76, 0.90)) == "FAIL"
+    assert verdict((-0.08, 0.02), (0.50, 0.60)) == "INCONCLUSIVE"
+    assert verdict((-0.02, 0.03), (0.60, 0.80)) == "INCONCLUSIVE"
+    with pytest.raises(ValueError):
+        verdict((0.1, -0.1), (0.5, 0.6))
+
+
+def test_overall_verdict_code_only_blocks_by_failing():
+    assert overall_verdict("PASS", "INCONCLUSIVE") == "PASS"
+    assert overall_verdict("PASS", "PASS") == "PASS"
+    assert overall_verdict("PASS", "FAIL") == "FAIL"
+    assert overall_verdict("INCONCLUSIVE", "PASS") == "INCONCLUSIVE"
+    assert overall_verdict("FAIL", "PASS") == "FAIL"
+
+
+def test_protocol_states_conservative_reference_and_chat_only_savings():
+    text = " ".join(PROTOCOL.read_text(encoding="utf-8").split())
+    assert "NOT shown worse than E, meaning lower(D_F) <= +delta" in text
+    assert "upper bound <= +delta" not in text
+    assert "conservative" in text
+    assert "savings figure is for chat only" in text
+    assert "F* named as its baseline" in text
+    assert "Code can only block a pass, by failing" in text
+    assert "most likely be INCONCLUSIVE" in text
 
 
 # ---------------------------------------------------------------- records

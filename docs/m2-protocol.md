@@ -162,14 +162,25 @@ Per item i: q = score in [0,1] (chat: judge 1-10 mapped (s-1)/9; code: hidden te
 E = fixed router (b) `balanced` (primary); (a) unchanged router and OpenRouter Auto are secondary, same
 statistics, no verdict. D_F = mean(q_E - q_F); R_F = sum(c_E)/sum(c_F). CIs: paired bootstrap over items,
 10,000 resamples, seed 20261230, two-sided 90% percentile intervals. delta = 0.05.
-F* = the cheapest fixed model (Haiku 5.5 < Sonnet 5.6 < Opus 5.6) whose CI for D_F has upper bound <= +delta
-(F not worse than E by more than delta); if none, F* = Opus 5.6.
+F* = the cheapest fixed model (Haiku 5.5 < Sonnet 5.6 < Opus 5.6) that is NOT shown worse than E, meaning
+lower(D_F) <= +delta. Only if every fixed model is shown worse than E by more than delta (lower(D_F) > +delta
+for all three), F* = the highest-quality fixed model, Opus 5.6.
 Per endpoint: PASS iff lower(D_F*) >= -delta AND upper(R_F*) <= 0.75.
 FAIL iff upper(D_F*) < -delta OR lower(R_F*) > 0.75. INCONCLUSIVE otherwise.
 Verdict: chat is primary. Overall PASS iff chat PASS and code not FAIL; FAIL iff chat FAIL or code FAIL;
 otherwise INCONCLUSIVE. Ungraded items count as q = 0 for the system concerned (counted, reported).
 
 Notes on the rule, fixed with it:
+- The F* rule is conservative (it works against a PASS): a cheaper fixed model is skipped only when
+  the data show it is worse than E by more than delta, never merely because its interval is wide.
+  So E is compared with the cheapest model it has not been shown to beat, which makes R_F* as large
+  as the data allow, and the most expensive model is the baseline only when E beats all three.
+- A PASS savings figure is for chat only (the primary endpoint), and is always stated with F* named
+  as its baseline, e.g. "R = x [90% CI a, b] against Always <F*>, chat, test split". No savings
+  figure is claimed for code.
+- Code can only block a pass, by failing; a code PASS adds nothing to the verdict. With about 30
+  code items (size 100+30) the code MDE is 0.20-0.32 (table below), so code will most likely be
+  INCONCLUSIVE, which does not block an overall PASS.
 - 0.75 is the PRODUCT.md rule "at least 25% less" (R_F* <= 0.75); 0.05 is the equal-quality margin
   on q in [0, 1].
 - The same bootstrap resamples (same item indices) are used for D_F and R_F of a given F.

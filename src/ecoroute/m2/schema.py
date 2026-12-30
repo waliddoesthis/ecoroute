@@ -13,6 +13,7 @@ usage is rejected, so a cost can never be filled in from an estimate.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import math
 import re
 from dataclasses import asdict, dataclass, fields
@@ -58,6 +59,45 @@ PREREGISTERED: dict[str, Any] = {
     "pass_rule.primary_endpoint": "chat",
     "pass_rule.ungraded_score": 0.0,
     "mde.factor": 2.487,
+    "mde.chat_sd": [0.5, 0.3, 0.25],
+    "mde.code_discordant": [0.5, 0.3, 0.2],
+    "systems.unchanged_router.profile": "balanced",
+    "systems.unchanged_router.artifact": "artifacts/router.pt",
+    "systems.unchanged_router.artifact_sha256": (
+        "ab4061007be425d25f161450a7b9c4e8bed6be4d5df67a43809694d4decc3226"
+    ),
+    "judge.max_tokens": 2000,
+    # U6: the fix space and tuning objective of the fixed router.
+    "fixed_router.tau_grid": {"start": 0.80, "stop": 0.95, "step": 0.01},
+    "fixed_router.calibration": ["none", "isotonic", "isotonic_context"],
+    "fixed_router.context_features": ["log_prompt_chars", "has_code", "language_fr"],
+    "fixed_router.context_ridge_alpha": 1.0,
+    "fixed_router.low_spread_s_grid": {"start": 0.02, "stop": 0.10, "step": 0.01},
+    "fixed_router.low_spread_off": True,
+    "fixed_router.objective_margin": 0.025,
+    # U4: dataset filters and overlap thresholds. datasets.code.name is left to the user.
+    "datasets.chat.name": "allenai/WildChat-1M",
+    "datasets.chat.languages": ["en", "fr"],
+    "datasets.chat.min_chars": 20,
+    "datasets.chat.max_chars": 2000,
+    "datasets.chat.first_user_turn_only": True,
+    "datasets.chat.drop_toxic": True,
+    "datasets.chat.drop_redacted": True,
+    "datasets.chat.drop_openai_moderation_flagged": True,
+    "datasets.chat.detoxify_toxicity_max": 0.1,
+    "datasets.chat.local_keyword_filter": True,
+    "datasets.overlap_check.against": ["SPROUT", "BigCodeBench", "RouterArena"],
+    "datasets.overlap_check.exact_hash": True,
+    "datasets.overlap_check.ngram": 8,
+    "datasets.overlap_check.jaccard_max": 0.5,
+    "datasets.overlap_check.embed_model": "BAAI/bge-small-en-v1.5",
+    "datasets.overlap_check.cosine_max": 0.90,
+}
+
+# Long pre-registered texts, checked by the sha256 of their UTF-8 bytes (same refusal as above).
+PREREGISTERED_SHA256: dict[str, str] = {
+    "judge.prompt": "5e2029e6358baae98ae6b2d9347b97f9d5ecc117fa99354ed727b63802a33bf4",
+    "calls.code_system_prompt": "19522c64ff25b3982fbac01ead048ac7856ad02c9a9327774009e1ccf028484d",
 }
 
 STAGES = ("dry-run", "pilot", "tune", "main")
@@ -107,6 +147,11 @@ def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None
         got = _get(cfg, key)
         if not _same(got, want):
             raise ConfigError(f"{path}: {key} is pre-registered as {want!r}, found {got!r}")
+    for key, want in PREREGISTERED_SHA256.items():
+        got = _get(cfg, key)
+        digest = hashlib.sha256(got.encode("utf-8")).hexdigest() if isinstance(got, str) else None
+        if digest != want:
+            raise ConfigError(f"{path}: {key} is pre-registered (sha256 {want}); the text changed")
 
     cat_path = Path(catalog) if catalog is not None else path.parent.parent / cfg["catalog"]
     cat = yaml.safe_load(Path(cat_path).read_text(encoding="utf-8"))
@@ -169,6 +214,72 @@ def require_run_ready(cfg: dict, stage: str, today: dt.date | None = None) -> No
     blockers = run_blockers(cfg, stage, today)
     if blockers:
         raise ConfigError("run refused: " + "; ".join(blockers))
+
+
+# ---------------------------------------------------------------- pass rule (protocol section 10)
+
+Interval = tuple[float, float]
+
+
+def _interval(name: str, ci: Any) -> Interval:
+    lo, hi = ci
+    if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+        raise ValueError(f"{name}: bad interval {ci!r}")
+    return float(lo), float(hi)
+
+
+def select_reference(
+    d_ci: dict[str, Interval],
+    fixed_order: list[str] | tuple[str, ...] = tuple(PREREGISTERED["pass_rule.fixed_order"]),
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
+) -> str:
+    """F*: the cheapest fixed model NOT shown worse than E, i.e. lower(D_F) <= +delta, where
+    D_F = mean(q_E - q_F). If every fixed model is shown worse than E by more than delta, F* is
+    `fallback`, the highest-quality fixed model. `fixed_order` is cheapest first."""
+    for name in fixed_order:
+        lo, _ = _interval(f"D_{name}", d_ci[name])
+        if lo <= delta:
+            return name
+    return fallback
+
+
+def verdict(
+    d_ci: Interval,
+    r_ci: Interval,
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
+) -> str:
+    """One endpoint's outcome against F*, from the 90% CIs of D_F* and R_F*."""
+    d_lo, d_hi = _interval("D_F*", d_ci)
+    r_lo, r_hi = _interval("R_F*", r_ci)
+    if d_lo >= -delta and r_hi <= cost_ratio_max:
+        return "PASS"
+    if d_hi < -delta or r_lo > cost_ratio_max:
+        return "FAIL"
+    return "INCONCLUSIVE"
+
+
+def endpoint_verdict(
+    d_ci: dict[str, Interval],
+    r_ci: dict[str, Interval],
+    fixed_order: list[str] | tuple[str, ...] = tuple(PREREGISTERED["pass_rule.fixed_order"]),
+    delta: float = PREREGISTERED["pass_rule.delta"],
+    cost_ratio_max: float = PREREGISTERED["pass_rule.cost_ratio_max"],
+    fallback: str = PREREGISTERED["pass_rule.fallback_f_star"],
+) -> tuple[str, str]:
+    """(F*, outcome) for one endpoint, from the CIs of D_F and R_F for every fixed model."""
+    f_star = select_reference(d_ci, fixed_order, delta, fallback)
+    return f_star, verdict(d_ci[f_star], r_ci[f_star], delta, cost_ratio_max)
+
+
+def overall_verdict(chat: str, code: str) -> str:
+    """Chat is primary; code can only block a pass by failing."""
+    if chat == "FAIL" or code == "FAIL":
+        return "FAIL"
+    if chat == "PASS":
+        return "PASS"
+    return "INCONCLUSIVE"
 
 
 # ---------------------------------------------------------------- records

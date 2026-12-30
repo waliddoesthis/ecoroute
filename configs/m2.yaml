@@ -147,6 +147,8 @@ pass_rule:
   bootstrap_resamples: 10000
   bootstrap_seed: 20261230
   fixed_order: [claude-haiku-5-5, claude-sonnet-5-6, claude-opus-5-6]
+  # F* = cheapest F in fixed_order with lower(D_F) <= +delta (not shown worse than E); if every
+  # F is shown worse than E by more than delta, F* = this, the highest-quality fixed model.
   fallback_f_star: claude-opus-5-6
   primary_endpoint: chat
   ungraded_score: 0.0
