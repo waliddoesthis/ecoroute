@@ -1,11 +1,13 @@
 """Milestone 2 config loader and record schema (docs/m2-protocol.md, sections 6 and 9).
 
 load_config() reads configs/m2.yaml, checks that the pre-registered values were not changed
-(deviations D8-D14 of 2026-12-30 included) and that the three models exist in the catalog with a
+(deviations D8-D16 of 2026-12-30 included) and that the three models exist in the catalog with a
 clearance that may receive public prompts and a max_output_tokens the call settings fit in.
 run_blockers() lists what still stops a paid stage (OpenRouter ids or Auto request shape not
 confirmed, no passing preflight, prices too old, size not chosen). The pass rule (section 10 with
 D12 and D14) is verdict(), endpoint_verdict(), overall_verdict() and scenario_verdict().
+classify_error() says what one error response means for the run (D10, D16): retried, its item
+dropped for every system (a documented content-policy error), or a hard stop.
 
 CallRecord is one attempt of one API call (answer or judge). It stores billed usage, never text:
 prompts and answers appear only as sha256 hashes (rule 3). A record with status "ok" and no billed
@@ -65,6 +67,17 @@ PREREGISTERED: dict[str, Any] = {
     # D12 and D14: the pass rule's changes.
     "pass_rule.inconclusive_if_f_star_not_shown_equal": True,
     "pass_rule.unconfirmed_cost_scenarios": ["zero", "worst_case"],
+    # D15 (the user's decision): a judge reply that still does not parse after its parse retry
+    # is pending, never q = 0 (pass_rule.ungraded_score now applies to no case).
+    "judge.unparsed_reply": "pending",
+    # D16 (the user's decision): the documented content-policy error of each provider; a match
+    # drops the item for every system (classify_error). Anthropic documents none (None), so
+    # every 400 and 403 from the Anthropic API stays a hard stop.
+    "calls.policy_refusal.anthropic": None,
+    "calls.policy_refusal.openrouter": {
+        "status": 403,
+        "error_types": ["content_policy_violation", "refusal"],
+    },
     "split.seed": 20261230,
     "split.pilot": {"chat": 10, "code": 3},
     "split.tuning": {"chat": 60, "code": 20},
@@ -119,7 +132,8 @@ PREREGISTERED: dict[str, Any] = {
 # thinking setting that the clients never send.
 CALLS_KEYS = frozenset({
     "request_fields", "auto_request_fields", "thinking", "effort", "max_tokens",
-    "anthropic_version", "retry_on", "max_retries", "timeout_s", "code_system_prompt",
+    "anthropic_version", "retry_on", "max_retries", "policy_refusal", "timeout_s",
+    "code_system_prompt",
 })  # fmt: skip
 
 # Long pre-registered texts, checked by the sha256 of their UTF-8 bytes (same refusal as above).
@@ -202,6 +216,9 @@ def load_config(path: str | Path = "configs/m2.yaml", catalog: str | Path | None
     if extra:
         raise ConfigError(f"{path}: calls has unknown setting(s) {extra} (D8: no sampling, "
                           "thinking or effort setting is sent)")  # fmt: skip
+    if set(cfg["calls"]["policy_refusal"]) != set(PROVIDERS):
+        raise ConfigError(f"{path}: calls.policy_refusal needs exactly one entry per provider "
+                          f"{list(PROVIDERS)} (D16)")  # fmt: skip
 
     cat_path = Path(catalog) if catalog is not None else path.parent.parent / cfg["catalog"]
     cat = yaml.safe_load(Path(cat_path).read_text(encoding="utf-8"))
@@ -408,6 +425,49 @@ def scenario_verdict(by_scenario: dict[str, str]) -> str:
     return outcomes.pop() if len(outcomes) == 1 else "INCONCLUSIVE"
 
 
+# ---------------------------------------------------------------- error responses (D10, D16)
+
+RETRYABLE, POLICY_REFUSAL, HARD_STOP = "retryable", "policy_refusal", "hard_stop"
+ERROR_CLASSES = (RETRYABLE, POLICY_REFUSAL, HARD_STOP)
+# D16: the documented content-policy error of each provider (None: the provider documents none).
+POLICY_REFUSAL_RULES: dict[str, dict[str, Any] | None] = {
+    p: PREREGISTERED[f"calls.policy_refusal.{p}"] for p in PROVIDERS
+}
+_RETRY_STATUSES = frozenset(s for s in PREREGISTERED["calls.retry_on"] if isinstance(s, int))
+_RETRY_5XX = "5xx" in PREREGISTERED["calls.retry_on"]
+
+
+def classify_error(provider: str, status: int, error_type: str | None = None) -> str:
+    """D10 and D16: what one error response means for the run, from its status and its
+    documented error type only (never its message).
+
+    `status` is the HTTP status or, for an error inside an OpenRouter 200 body (top level or
+    choices[0].error, D9(d)), that error's `code`. `error_type` is OpenRouter's
+    `error.metadata.error_type` (None when the body has none); Anthropic documents no type or code
+    that marks a policy rejection, so there it never changes the outcome. Returns
+    - RETRYABLE: a status in calls.retry_on (408, 409, 429, 5xx). Retried within its round unless
+      the response says x-should-retry false; still failing after its round, the request is
+      pending until a resume (D10(a), (b));
+    - POLICY_REFUSAL: the provider's documented content-policy error (calls.policy_refusal; only
+      OpenRouter has one: 403 with error_type content_policy_violation or refusal). The item is
+      dropped for every system in its split (D16);
+    - HARD_STOP: every other 4xx, 400, 401, 403 and 404 included. The whole run stops (D10(d)).
+    Raises ValueError for an unknown provider, a status outside 400-599 (not an error response)
+    or an error_type that is not a string."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"provider must be one of {PROVIDERS}, got {provider!r}")
+    if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+        raise ValueError(f"status must be an HTTP error status (400-599), got {status!r}")
+    if error_type is not None and not isinstance(error_type, str):
+        raise ValueError(f"error_type must be a string or None, got {type(error_type).__name__}")
+    if status in _RETRY_STATUSES or (_RETRY_5XX and status >= 500):
+        return RETRYABLE
+    rule = POLICY_REFUSAL_RULES[provider]
+    if rule is not None and status == rule["status"] and error_type in rule["error_types"]:
+        return POLICY_REFUSAL
+    return HARD_STOP
+
+
 # ---------------------------------------------------------------- records
 
 
@@ -593,8 +653,8 @@ class ScoreRecord:
     split: str
     endpoint: str
     model: str  # the answering model, or openrouter/auto
-    grader: str  # judge | tests | ungraded
-    score: float | None  # None only when ungraded (counted as 0 by the pass rule)
+    grader: str  # judge | tests | ungraded (D15: the protocol reads ungraded as pending, never 0)
+    score: float | None  # None only when ungraded
     raw_score: int | None = None  # judge: 1-10
     judge_call_id: str | None = None
     schema_version: int = SCHEMA_VERSION

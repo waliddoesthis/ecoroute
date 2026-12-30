@@ -40,6 +40,8 @@ billed `usage.cost` (no routing fee per OpenRouter's pages read 2026-12-30), and
 `model` attribute is stored as `served_model`. The 5.5% card fee on credit purchases is counted in
 the budget and the spending guard, not in per-item costs (the Claude rows pay no such fee either).
 
+_Changed before any data by D16: an item that a provider rejects with a content-policy error is dropped for every system (no further call for it), so every system is compared on the same remaining items._
+
 ## 3. Datasets and filters (U4)
 - Chat: `allenai/WildChat-1M` (licence ODC-BY, attribution given in the report). First user turn
   only, English or French, 20-2,000 characters. Dropped: conversations marked `toxic` or `redacted`;
@@ -69,6 +71,8 @@ the budget and the spending guard, not in per-item costs (the Claude rows pay no
 5. The test split of the chosen size (100+30, 200+60 or 400+100, chosen by the user after the pilot)
    is the prefix of the test order. The three parts are disjoint by construction.
 
+_Changed before any data by D16: an item dropped by a content-policy error leaves its split (pilot, tuning or test) for every system and nothing replaces it, so a result uses the n items left._
+
 The manifest (ids, hashes, split, counts) is committed to `reports/m2/manifest.json` before any
 answer is generated. The pilot is not part of any result. The tuning split is used for tuning only.
 **Results are reported only on test items, which are never used for tuning.**
@@ -86,6 +90,8 @@ _Changed before any data by D13: the code split goes to the new `reports/m2/mani
   its own record and its own spending-guard reservation, and is counted in the report.
 
   _Changed before any data by D10: retries on HTTP 408, 409, 429, 5xx, a timeout or a connection never established, at most 2 per round; any other 4xx (400, 401, 403, 404, ...) stops the whole run._
+
+  _Changed before any data by D16: an OpenRouter 403 whose `error.metadata.error_type` is `content_policy_violation` or `refusal` (Auto or the judge) drops that item for every system instead of stopping the run; every Anthropic 400 or 403 and any other 4xx still stops it._
 - A timeout whose billing cannot be confirmed stays at its worst-case cost (`timeout_unconfirmed`)
   until reconciled. An item whose answer is missing after all attempts counts as ungraded (q = 0).
 
@@ -97,6 +103,8 @@ _Changed before any data by D13: the code split goes to the new `reports/m2/mani
 ## 6. Grading (U3)
 - Chat: judge `google/gemini-4-carbon` via OpenRouter, reasoning effort low, temperature 0, JSON
   output, max_tokens 2,000. Non-Claude, and no Gemini answer is graded (no self-preference).
+
+  _Changed before any data by D16: a judge call that gets OpenRouter's content-policy error (403 with `error_type` `content_policy_violation` or `refusal`) drops the item for every system._
 - Blind: the judge sees one user message and one answer (pointwise), never a system or model name.
   Self-names in answers are masked ("As Claude", "I am GPT", vendor names). All judge payloads are
   shuffled in a seeded order (seed 20261230); the mapping from payload to system is kept in a file
@@ -105,6 +113,8 @@ _Changed before any data by D13: the code split goes to the new `reports/m2/mani
   item is ungraded for that system (q = 0, counted and reported).
 
   _Changed before any data by D9 and D10: a refusal is graded as an answer with empty text; a judge call whose HTTP attempts all fail is pending, not ungraded (replaces D7(b)); the parse rule above is not changed._
+
+  _Changed before any data by D15: a reply that still does not parse after its 1 retry is pending, not ungraded, and never q = 0; each resume grades it again in a new round (its own records and reservations, counted toward the cap); parse failures are counted per system, and no verdict is given while any grade is pending._
 - Code: q = pass@1 of the hidden tests (0 or 1), run in Docker with `--network none`, CPU, memory,
   pids and time limits, and a read-only mount. Model code never runs on the host.
 - Human check: the user grades 40 blinded, shuffled chat answers in a local page (`data/m2/human/`);
@@ -167,6 +177,8 @@ to `configs/m2-fixed-router.yaml` and committed before the test answers are repl
 
 _Changed before any data by D10 and D14: the tuner refuses while any tuning request is pending, and counts an unconfirmed tuning attempt at its worst case._
 
+_Changed before any data by D15 and D16: the tuner also refuses while any tuning grade is pending (a judge reply that does not parse), and tunes and calibrates on the tuning items left after content-policy drops._
+
 ## 9. Records
 `ecoroute.m2.schema.CallRecord`, one per attempt (JSONL under `data/m2/answers/`, copied without
 text to `reports/m2/`): run, call and item ids, item sha256, split, endpoint, role (answer or
@@ -178,6 +190,8 @@ A record with status `ok` and no billed usage is rejected. `ScoreRecord`: one q 
 with its grader (judge, tests or ungraded).
 
 _Changed before any data by D9, D10 and D11: `error_kind` also records a refusal, a stop at max_tokens without text and the code of a hard stop; a failed request writes no `ScoreRecord` (pending), so `ungraded` is used only for a judge reply that does not parse; preflight records have split `preflight` and are never part of a result._
+
+_Changed before any data by D15 and D16: a judge reply that does not parse after its retry writes no `ScoreRecord` either (pending), so `ungraded` is no longer written; an attempt rejected with a content-policy error is recorded with status `error`, `http_status` 403 and `error_kind` `policy_refusal` (no message or metadata), and that record drops its item._
 
 ## 10. Pre-registered pass rule (U7)
 Per item i: q = score in [0,1] (chat: judge 1-10 mapped (s-1)/9; code: hidden tests pass@1), c = billed USD.
@@ -195,6 +209,8 @@ otherwise INCONCLUSIVE. Ungraded items count as q = 0 for the system concerned (
 _Changed before any data by D12: per endpoint, a FAIL becomes INCONCLUSIVE when lower(D_F*) <= +delta < upper(D_F*) (F* is not shown equal); F*, PASS, a quality FAIL and the overall rule are unchanged._
 
 _Changed before any data by D10 and D14: no verdict while any request is pending (only a judge reply that does not parse is ungraded, q = 0); a verdict is kept only if it is the same with unconfirmed costs at $0 and at their worst case, else INCONCLUSIVE._
+
+_Changed before any data by D15 and D16: no item counts as q = 0: a judge reply that does not parse is pending too, and no verdict is given while any grade is pending; an item dropped by a content-policy error leaves every system, and n is the number of items left._
 
 Notes on the rule, fixed with it:
 - The F* rule is conservative (it works against a PASS): a cheaper fixed model is skipped only when
@@ -216,10 +232,14 @@ Notes on the rule, fixed with it:
 
   _Changed before any data by D9, D10 and D14: the counts also cover refusals, stops at max_tokens without text, hard stops and the unconfirmed attempts of each cost scenario; where the two scenarios differ, both are shown._
 
+  _Changed before any data by D15 and D16: the counts also give the judge replies that did not parse, per system, and the items dropped by a content-policy error, listed by item id (never text)._
+
 ## MDE (paired, 80% power, one-sided alpha 0.05 = the 90% two-sided CI)
 MDE = 2.487 x SD_d / sqrt(n), where SD_d = SD of the per-item paired differences. Chat: SD_d 0.5
 (conservative), 0.3, 0.25. Code (binary pass): SD_d = sqrt(discordant fraction), 0.5 (worst
 plausible) / 0.3 / 0.2.
+
+_Changed before any data by D16: the report computes the MDE with n = the items left after content-policy drops (the table below is for the full sizes)._
 
 | size     | chat SD .5 / .3 / .25   | code disc .5 / .3 / .2 |
 |----------|-------------------------|------------------------|
@@ -539,3 +559,108 @@ two scenarios are the same and every cost is billed usage, as section 7 requires
 never be confirmed, and one such attempt would have blocked the report for good. Why it does not
 bias toward a PASS: a verdict stands only if it holds whether the unconfirmed attempts cost nothing
 or their full worst case.
+
+**D15, 2026-12-30: a judge reply that does not parse after its parse retry is pending, never q = 0 (sections 6, 8, 9 and 10).**
+Made 2026-12-30, before any answer existed (no paid call has been made; only fake providers have
+run), on the user's decision of 2026-12-30: a judge reply that arrives but still cannot be parsed
+after its parse retry is never scored as q = 0; it stays pending, like a failed request under D10.
+Replaces section 6's "then the item is ungraded for that system (q = 0, counted and reported)",
+D10(e), which kept that rule, and section 10's "Ungraded items count as q = 0 for the system
+concerned (counted, reported)" for this case, the only case it still covered:
+(a) a judge reply that arrives (HTTP 200, billed) but whose score still does not parse after its 1
+parse retry (`judge.parse_retries`) is pending, as a failed request is under D10(b): no
+`ScoreRecord` is written, every reply that did not parse is counted, and the stage ends with its
+pending grades counted (exit 6: run the same command again). A judge reply that is a refusal in a
+200 response (OpenRouter `finish_reason` "content_filter" or a message `refusal`) holds no score,
+so it is a reply that does not parse; a judge call rejected with a content-policy error is D16;
+(b) each resume is a new round for every pending grade, as for a failed request (D10(b)): the
+judge call is sent again, with its 1 parse retry and the HTTP retries of D10(a); attempt numbers go
+on, and every attempt is its own record and its own spending-guard reservation, counted toward the
+cap;
+(c) the report gives no verdict, and the tuner does not tune, while any grade of their split is
+pending (as in D10(c)); a `ScoreRecord` with grader `ungraded`, which only code older than this
+entry writes, counts as pending, never as q = 0;
+(d) the report counts, per system, the judge replies that did not parse (in every round) and the
+grades still pending.
+No answer is scored q = 0 for want of a grade: every q in the pass rule is a real grade (the
+judge's or the hidden tests'). `pass_rule.ungraded_score` keeps its frozen value 0.0 but applies to
+no case any more. Pre-registered value: `judge.unparsed_reply` `pending` added. Why: a reply that
+does not parse says nothing about the answer it grades, so a 0 would count a judge failure as a bad
+answer, as D10 found for failed requests. Why it does not bias the results: the rule depends on the
+judge's reply only (the judge does not know the system), applies to every system alike, and every
+item ends with a real grade before any verdict. Known limit: a grade that never parses, for example
+a judge that declines the same answer in every round, keeps its split without a verdict until the
+user decides.
+
+**D16, 2026-12-30: an item that a provider rejects with a content-policy error is dropped for every system (sections 2, 4, 5, 6, 8, 9, 10 and the MDE).**
+Made 2026-12-30, before any answer existed (no paid call has been made; only fake providers have
+run), on the user's decision of 2026-12-30: when a provider refuses one prompt with a
+content-policy error (a 400 or 403), the item is dropped for all systems. Under D10(d) such an
+error stopped the whole run, and stopped it again on every resume, so the run could never finish.
+Narrows D10(d):
+(a) scope: any answer call (Claude direct or OpenRouter Auto) and the judge call, in the split
+where it happens (pilot, tuning or test). No further call is made for the item, on a resume
+either, and it leaves every result of its split for every system: quality and cost, D_F, R_F and
+their CIs, F*, the verdicts, the tuner's objective and calibration, and the human check. The
+comparisons stay paired, over the same remaining items for every system. Nothing replaces the item
+(the test prefix is not extended): n is the number of items left, and the report and its MDE use
+that n;
+(b) records: the attempt is recorded with status `error`, `http_status` 403 (the error's code for
+an error inside a 200 body, D9(d)) and `error_kind` `policy_refusal`, never the error's message or
+metadata (rule 3: OpenRouter's moderation metadata quotes up to 100 characters of the flagged
+input); the drop follows from that record. The item's other attempts keep their records; their
+billed cost stays in the spending guard and in the stage's billed total, on a line of its own, and
+in no system's cost;
+(c) report: the dropped items are counted per split and endpoint and listed by item id (never
+prompt text), each with the system, the role (answer or judge) and the status of the call that
+dropped it;
+(d) the matching rule (pages read 2026-12-30); nothing else counts as a content-policy error.
+OpenRouter Chat Completions (OpenRouter Auto and the judge),
+https://openrouter.ai/docs/api_reference/errors-and-debugging: status 403 and
+`error.metadata.error_type` `content_policy_violation` or `refusal`. The status is the HTTP status
+or, for an error inside a 200 body (at the top level or on `choices[0]`, D9(d)), that error's
+`code`: "The status is the same for every provider and skin, whether the block is the HTTP
+response or arrives mid-stream (in which case it is the `code` inside the error body, since the
+HTTP line was already committed)". The page's "Content policy" table has
+"`content_policy_violation` | 403 | The input or output was flagged by a content filter that runs
+separately from the model (provider- or OpenRouter-level), such as Gemini's `SAFETY` block" and
+"`refusal` | 403 | The provider reported a model refusal as an error rather than as output"; the
+page adds "Both policy types share one status: the request was understood and declined, so it is
+a 403 regardless of whether the model or a filter around it made the call, and regardless of the
+provider's own wire status", and of `error_type`: "Use this value, not the HTTP status code alone,
+to programmatically distinguish error categories". Every other OpenRouter 400 or 403 stays a hard
+stop: a guardrail block (`permission_denied`: "the request was blocked by a guardrail"), a budget
+or region block, a moderation flag whose body has no `error_type` (the page's moderation metadata
+shape has none), and a policy `error_type` with any status other than 403. Anthropic Messages API
+(Haiku 5.5, Sonnet 5.6 and Opus 5.6 called directly): no rule, so every 400 and 403 stays a hard
+stop (D10(d)), a policy rejection included, because the docs give no reliable way to tell a policy
+rejection apart from the other 400 and 403 errors. The "Kinds of decline" table of
+https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/responses
+has "Input or copyright validation rejects the request | 400 error", with no error type or code;
+https://platform.claude.com/docs/en/api/errors gives every 400 one type, "400 -
+`invalid_request_error`: There's an issue with the format or content of your request. The API
+might also use this error type for other 4XX status codes not listed in this section. The API also
+returns a 400 when usage reaches an organization or workspace spend limit you set", and 403 only
+"403 - `permission_error`: Your API key does not have permission to use the specified resource";
+it documents no `error.details.error_code` for a policy rejection, nor does the full list of codes
+it links to (`ErrorDetails`, https://platform.claude.com/docs/en/api/$shared, whose one policy
+code, `workspace_policy_violation`, is a rule of the organization's own Workspace Policy). A
+safety classifier's decline is "200, with `stop_reason: "refusal"`" (the same table) and stays as
+D9(a): an empty answer, graded. The other refusals pages read
+(build-with-claude/refusals-and-fallback, with its reference, categories, pricing and
+troubleshooting pages, and test-and-evaluate/strengthen-guardrails/handle-streaming-refusals)
+describe only that 200 refusal;
+(e) unchanged: any other 400, 401, 403 or 404 and every other non-retryable 4xx still stops the
+whole run (D10(d)); a 200 refusal stays as D9(a), since this entry is only about error responses;
+the preflight (D11) sends no dataset item, so any error there, a policy error included, still
+stops it.
+Pre-registered value: `calls.policy_refusal` added (`anthropic`: null; `openrouter`: `status` 403
+and `error_types` [`content_policy_violation`, `refusal`]). Code:
+`ecoroute.m2.schema.classify_error` (retryable, policy_refusal or hard_stop, from the status and
+the error type only). Why: a prompt that a provider will not take would stop the run on every
+resume, so the run could never finish. Why it does not bias the results: the drop never looks at a
+score or a cost, and the item leaves every system together, so every comparison stays paired over
+one set of items; a drop can depend on one system's answer (the judge reads it), so the dropped
+items are counted and listed by id. Known limits: the results cover the items every call could
+take, not the whole drawn prefix; a policy rejection by the Anthropic API still stops the run, and
+the user decides each time.

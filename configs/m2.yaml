@@ -47,7 +47,11 @@ judge:
   max_tokens: 2000
   response_format: json
   timeout_s: 120            # D8: the judge keeps the old call timeout (answer calls: 600 s)
-  parse_retries: 1          # then the item is ungraded for that system (q = 0, counted)
+  parse_retries: 1          # D15: then the grade is pending (never q = 0), graded again on resume
+  # D15 (the user's decision, 2026-12-30): a reply that still does not parse after parse_retries
+  # is pending, like a failed request (D10): no score is written, and each resume sends a new
+  # grading round (new records and spending-guard reservations, counted toward the cap).
+  unparsed_reply: pending
   scale: [1, 10]            # mapped to q = (s - 1) / 9
   human_check_items: 40
   prompt: |
@@ -74,10 +78,10 @@ judge:
     {answer}
     [END ANSWER]
 
-# Answer calls (Claude direct and OpenRouter Auto), as set by D8 and D10 (docs/m2-protocol.md,
-# section 11) before any data. They replaced temperature 0, "no extended thinking", max_tokens
-# 2,048 / 4,096 and the 120 s timeout: on API version 2026-10-21 any temperature, top_p or top_k
-# returns a 400 error, and the three models think by default.
+# Answer calls (Claude direct and OpenRouter Auto), as set by D8, D10 and D16
+# (docs/m2-protocol.md, section 11) before any data. They replaced temperature 0, "no extended
+# thinking", max_tokens 2,048 / 4,096 and the 120 s timeout: on API version 2026-10-21 any
+# temperature, top_p or top_k returns a 400 error, and the three models think by default.
 calls:
   # Body allow-lists: a request body holds only these fields (the clients refuse any other).
   request_fields: [model, max_tokens, messages, system]         # Anthropic Messages API
@@ -94,6 +98,16 @@ calls:
   # other 4xx stops the whole run (D10).
   retry_on: [408, 409, 429, 5xx, timeout, connect_error]
   max_retries: 2
+  # D16 (the user's decision, 2026-12-30): a content-policy error on one prompt, on an answer call
+  # or the judge call, drops that item for every system in its split; any other 400, 401, 403 or
+  # 404 still stops the whole run (D10). retry_on, max_retries and this also apply to the judge.
+  # The documented error per provider (docs/m2-protocol.md, D16): OpenRouter status 403 with
+  # error.metadata.error_type content_policy_violation or refusal (for an error inside a 200 body,
+  # the error's code). Anthropic documents no type or code for it: null, so every 400 and 403 from
+  # the Anthropic API stays a hard stop.
+  policy_refusal:
+    anthropic: null
+    openrouter: {status: 403, error_types: [content_policy_violation, refusal]}
   timeout_s: 600            # answer calls, non-streaming
   code_system_prompt: >-
     Solve the task in Python. Reply with one Python code block containing the complete solution
@@ -177,8 +191,9 @@ pass_rule:
   # F is shown worse than E by more than delta, F* = this, the highest-quality fixed model.
   fallback_f_star: claude-opus-5-6
   primary_endpoint: chat
-  # Only a judge reply that does not parse after its retry is ungraded; a failed request is
-  # pending, never scored (D10).
+  # D10 and D15: nothing is ungraded any more (a failed request and a judge reply that does not
+  # parse after its retry are both pending, never scored), so this applies to no case; it stays
+  # frozen at its pre-registered value.
   ungraded_score: 0.0
   # D12: a FAIL against F* becomes INCONCLUSIVE when lower(D_F*) <= +delta < upper(D_F*).
   inconclusive_if_f_star_not_shown_equal: true

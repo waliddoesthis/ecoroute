@@ -19,6 +19,7 @@ from ecoroute.m2.schema import (
     RecordError,
     ScoreRecord,
     Usage,
+    classify_error,
     endpoint_verdict,
     load_config,
     overall_verdict,
@@ -265,6 +266,8 @@ def test_preregistered_keys_all_checked(cfg):
         "mde.code_discordant",
         # D8-D14 (2026-12-30, before any data)
         *NEW_PREREGISTERED,
+        # D15-D16 (the user's decisions of 2026-12-30, before any data)
+        *D15_D16_PREREGISTERED,
     ):
         assert key in PREREGISTERED, key
     for key in ("judge.prompt", "calls.code_system_prompt", "preflight.prompt",
@@ -297,6 +300,17 @@ NEW_PREREGISTERED = {
     "pass_rule.inconclusive_if_f_star_not_shown_equal": False,
     "pass_rule.unconfirmed_cost_scenarios": ["zero"],
 }
+
+# D15-D16 (the user's decisions of 2026-12-30): each new pre-registered value, with a changed value
+# that must be refused (the old "ungraded, q = 0" rule; an Anthropic policy rule the docs do not
+# give; an OpenRouter rule that also matches a guardrail block).
+POLICY_TYPES = ["content_policy_violation", "refusal"]
+D15_D16_PREREGISTERED = {
+    "judge.unparsed_reply": "ungraded",
+    "calls.policy_refusal.anthropic": {"status": 400, "error_types": ["invalid_request_error"]},
+    "calls.policy_refusal.openrouter": {"status": 403,
+                                        "error_types": [*POLICY_TYPES, "permission_denied"]},
+}  # fmt: skip
 
 
 def test_new_preregistered_values_match_the_config(cfg):
@@ -336,6 +350,56 @@ def test_new_preregistered_values_match_the_config(cfg):
         assert digest == PREREGISTERED_SHA256[f"preflight.{key}"]
 
 
+def test_d15_d16_values_match_the_config(cfg):
+    want = {
+        "judge.unparsed_reply": "pending",
+        "calls.policy_refusal.anthropic": None,
+        "calls.policy_refusal.openrouter": {"status": 403, "error_types": POLICY_TYPES},
+    }
+    assert set(want) == set(D15_D16_PREREGISTERED)
+    for key, value in want.items():
+        assert key in PREREGISTERED and PREREGISTERED[key] == value, key
+        node = cfg
+        for part in key.split("."):
+            node = node[part]
+        assert node == value and type(node) is type(value), key
+    assert set(cfg["calls"]["policy_refusal"]) == {"anthropic", "openrouter"}
+    assert type(cfg["calls"]["policy_refusal"]["openrouter"]["status"]) is int
+    # classify_error applies exactly the frozen rules.
+    assert m2_schema.POLICY_REFUSAL_RULES == {"anthropic": None,
+                                              "openrouter": want["calls.policy_refusal.openrouter"]}
+    # D15 keeps the parse retry itself; ungraded_score stays frozen at 0.0 but applies to no case.
+    assert cfg["judge"]["parse_retries"] == 1 == PREREGISTERED["judge.parse_retries"]
+    assert cfg["pass_rule"]["ungraded_score"] == 0.0 == PREREGISTERED["pass_rule.ungraded_score"]
+
+
+@pytest.mark.parametrize(
+    "edit, match",
+    [
+        (lambda pr: pr.update(google={"status": 403, "error_types": ["refusal"]}), "exactly one"),
+        (lambda pr: pr.pop("anthropic"), "calls.policy_refusal.anthropic"),
+        (lambda pr: pr.pop("openrouter"), "calls.policy_refusal.openrouter"),
+        (lambda pr: pr["openrouter"].update(status=400), "calls.policy_refusal.openrouter"),
+        (lambda pr: pr["openrouter"].update(error_types=["refusal"]),
+         "calls.policy_refusal.openrouter"),
+        (lambda pr: pr["openrouter"].update(field="error.message"),
+         "calls.policy_refusal.openrouter"),
+    ],
+)  # fmt: skip
+def test_d16_policy_refusal_rule_is_frozen_per_provider(tmp_path, edit, match):
+    # D16: only the documented rule of each provider; no extra provider, no looser match.
+    p = write_cfg(tmp_path, lambda c: edit(c["calls"]["policy_refusal"]))
+    with pytest.raises(ConfigError, match=re.escape(match)):
+        load_config(p, catalog=CATALOG)
+
+
+def test_d15_d16_settings_cannot_be_removed(tmp_path):
+    for parent, key in (("calls", "policy_refusal"), ("judge", "unparsed_reply")):
+        p = write_cfg(tmp_path, lambda c, parent=parent, key=key: c[parent].pop(key))
+        with pytest.raises(ConfigError, match=re.escape(f"missing {parent}.{key}")):
+            load_config(p, catalog=CATALOG)
+
+
 def _set(cfg, dotted, value):
     *path, last = dotted.split(".")
     node = cfg
@@ -372,6 +436,9 @@ def _set(cfg, dotted, value):
         *NEW_PREREGISTERED.items(),
         ("preflight.prompt", "Write a haiku about routers."),
         ("preflight.judge_answer", "```python\ndef add(a, b):\n    return a - b\n```"),
+        # D15-D16: each new pre-registered value.
+        *D15_D16_PREREGISTERED.items(),
+        ("calls.policy_refusal.openrouter", {"status": 400, "error_types": POLICY_TYPES}),
     ],
 )
 def test_each_protocol_value_change_is_refused(tmp_path, key, value):
@@ -582,6 +649,89 @@ def test_overall_verdict_code_only_blocks_by_failing():
     assert overall_verdict("FAIL", "PASS") == "FAIL"
 
 
+# ---------------------------------------------------------------- error responses (D10, D16)
+
+# Every `error_type` in the "Typed error codes" tables of
+# https://openrouter.ai/docs/api_reference/errors-and-debugging, and every error `type` in the
+# "HTTP errors" list of https://platform.claude.com/docs/en/api/errors (both read 2026-12-30).
+OPENROUTER_ERROR_TYPES = (
+    "context_length_exceeded", "max_tokens_exceeded", "token_limit_exceeded", "string_too_long",
+    "authentication", "permission_denied", "payment_required", "rate_limit_exceeded",
+    "provider_overloaded", "provider_unavailable", "invalid_request", "invalid_prompt",
+    "not_found", "precondition_failed", "payload_too_large", "unprocessable",
+    "content_policy_violation", "refusal", "invalid_image", "image_too_large", "image_too_small",
+    "unsupported_image_format", "image_not_found", "image_download_failed", "server", "timeout",
+    "unmapped",
+)  # fmt: skip
+ANTHROPIC_ERROR_TYPES = (
+    "invalid_request_error", "authentication_error", "billing_error", "permission_error",
+    "not_found_error", "conflict_error", "request_too_large", "rate_limit_error", "api_error",
+    "timeout_error", "overloaded_error",
+)  # fmt: skip
+
+
+def test_d16_classify_error_documented_cases():
+    r, p, h = m2_schema.RETRYABLE, m2_schema.POLICY_REFUSAL, m2_schema.HARD_STOP
+    assert m2_schema.ERROR_CLASSES == (r, p, h) == ("retryable", "policy_refusal", "hard_stop")
+    # OpenRouter's two content-policy types at their documented status 403 (an HTTP 403, or the
+    # code of an error inside a 200 body): the item is dropped for every system.
+    for et in POLICY_TYPES:
+        assert classify_error("openrouter", 403, et) == p
+    # Any other OpenRouter 403 stays a hard stop: a guardrail block (permission_denied), a budget
+    # or region block or a moderation flag without error_type, a near-miss spelling.
+    for et in (None, "permission_denied", "authentication", "Refusal", "content_policy",
+               "content-policy-violation", " refusal", ""):  # fmt: skip
+        assert classify_error("openrouter", 403, et) == h, et
+    # A policy type at any other status does not match (the docs give 403 for both).
+    for status in (400, 401, 402, 404, 413, 422):
+        for et in (*POLICY_TYPES, None):
+            assert classify_error("openrouter", status, et) == h, (status, et)
+    # Anthropic documents no type or code for a policy rejection: every 400 and 403 (and every
+    # other non-retryable 4xx) stays a hard stop, whatever the error type says.
+    for status in (400, 401, 402, 403, 404, 405, 413, 422):
+        for et in (None, *ANTHROPIC_ERROR_TYPES, *POLICY_TYPES):
+            assert classify_error("anthropic", status, et) == h, (status, et)
+    # D10's retry set, on both providers, whatever the error type.
+    for provider in ("anthropic", "openrouter"):
+        for status in (408, 409, 429, 500, 502, 503, 504, 529, 599):
+            for et in (None, *POLICY_TYPES, "rate_limit_exceeded"):
+                assert classify_error(provider, status, et) == r, (provider, status, et)
+    # Not an error response, or an undocumented input: refused, never guessed.
+    for bad in (200, 299, 399, 600, True, 403.0, "403", None):
+        with pytest.raises(ValueError):
+            classify_error("openrouter", bad, "refusal")
+    with pytest.raises(ValueError):
+        classify_error("google", 403, "refusal")
+    with pytest.raises(ValueError):
+        classify_error("openrouter", 403, 403)
+
+
+def test_d16_only_openrouter_403_with_a_policy_type_drops_an_item():
+    # Every status 400-599 x every documented error type (and none) x both providers, against the
+    # rule written in D16 and D10(a)/(d): exactly two combinations drop an item.
+    drops = set()
+    for provider in ("anthropic", "openrouter"):
+        for status in range(400, 600):
+            for et in (None, *OPENROUTER_ERROR_TYPES, *ANTHROPIC_ERROR_TYPES):
+                got = classify_error(provider, status, et)
+                if status in (408, 409, 429) or status >= 500:
+                    want = "retryable"
+                elif provider == "openrouter" and status == 403 and et in POLICY_TYPES:
+                    want = "policy_refusal"
+                else:
+                    want = "hard_stop"
+                assert got == want, (provider, status, et)
+                if got == "policy_refusal":
+                    drops.add((provider, status, et))
+    assert drops == {("openrouter", 403, t) for t in POLICY_TYPES}
+    # The record D16 writes for the attempt that drops the item fits the schema (short code only).
+    rec = CallRecord.from_dict(ok_answer(
+        provider="openrouter", model="openrouter/auto", status="error", usage=None,
+        usage_source=None, cost_usd=None, answer_sha256=None, http_status=403,
+        error_kind=m2_schema.POLICY_REFUSAL))  # fmt: skip
+    assert rec.error_kind == "policy_refusal" and rec.counted_usd == 0.0
+
+
 def test_protocol_states_conservative_reference_and_chat_only_savings():
     text = " ".join(PROTOCOL.read_text(encoding="utf-8").split())
     assert "NOT shown worse than E, meaning lower(D_F) <= +delta" in text
@@ -599,7 +749,8 @@ ML, MLS = re.MULTILINE, re.MULTILINE | re.DOTALL
 def test_protocol_has_the_deviations_d8_to_d14_dated_before_any_data():
     text = PROTOCOL.read_text(encoding="utf-8")
     assert len(re.findall(r"^\*\*D(8|9|10|11|12|13|14), 2026-12-30", text, ML)) == 7
-    assert re.findall(r"^\*\*(D\d+), ", text, ML) == [f"D{i}" for i in range(1, 15)]
+    # Every deviation, in order: D1-D14, then the user's decisions D15 and D16.
+    assert re.findall(r"^\*\*(D\d+), ", text, ML) == [f"D{i}" for i in range(1, 17)]
     sec11 = text.split("## 11. Deviations", 1)[1]
     entries = {m.group(1): " ".join(m.group(0).split())
                for m in re.finditer(r"^\*\*(D\d+), .*?(?=^\*\*D\d+, |\Z)", sec11, MLS)}
@@ -635,6 +786,79 @@ def test_protocol_notes_under_each_superseded_paragraph_and_original_text_kept()
         "FAIL iff upper(D_F*) < -delta OR lower(R_F*) > 0.75. INCONCLUSIVE otherwise.",
         "Code: **to be chosen by the user before the pilot**",
         "is committed to `reports/m2/manifest.json` before any answer is generated.",
+    ):
+        assert original in flat, original
+
+
+def _entries(text: str) -> dict[str, str]:
+    sec11 = text.split("## 11. Deviations", 1)[1]
+    return {m.group(1): " ".join(m.group(0).split())
+            for m in re.finditer(r"^\*\*(D\d+), .*?(?=^\*\*D\d+, |\Z)", sec11, MLS)}  # fmt: skip
+
+
+def test_protocol_has_d15_and_d16_the_users_decisions_before_any_data():
+    text = PROTOCOL.read_text(encoding="utf-8")
+    assert len(re.findall(r"^\*\*D(15|16), 2026-12-30: ", text, ML)) == 2
+    entries = _entries(text)
+    for i in (15, 16):
+        e = entries[f"D{i}"]
+        assert "before any answer existed" in e and "user's decision of 2026-12-30" in e, i
+        assert "Why it does not bias" in e and "Pre-registered value:" in e, i
+    d15, d16 = entries["D15"], entries["D16"]
+    for needle in ("is never scored as q = 0", "pending", "new round", "spending-guard reservation",
+                   "counted toward the cap", "per system", "no verdict", "D10(e)",
+                   "then the item is ungraded for that system (q = 0, counted and reported)",
+                   "`judge.unparsed_reply` `pending`", "`pass_rule.ungraded_score`",
+                   "counts as pending, never as q = 0"):  # fmt: skip
+        assert needle in d15, needle
+    for needle in (
+        # The exact matching rule, with the pages and the date read.
+        "pages read 2026-12-30", "https://openrouter.ai/docs/api_reference/errors-and-debugging",
+        "status 403 and `error.metadata.error_type` `content_policy_violation` or `refusal`",
+        "that error's `code`", "https://platform.claude.com/docs/en/api/errors",
+        "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/responses",
+        # Anthropic: no reliable way to tell a policy rejection apart, so it stays a hard stop.
+        "no reliable way", "every 400 and 403 stays a hard stop",
+        # Scope, pairing, report and n.
+        "any answer call (Claude direct or OpenRouter Auto) and the judge call",
+        "(pilot, tuning or test)", "for every system", "paired", "listed by item id",
+        "never prompt text", "the report and its MDE use that n",
+        # What does not change.
+        "any other 400, 401, 403 or 404", "D10(d)", "stays as D9(a)", "only about error responses",
+        "`calls.policy_refusal`", "`ecoroute.m2.schema.classify_error`",
+    ):
+        assert needle in d16, needle
+    # The rule the code applies is the one the protocol states.
+    rule = PREREGISTERED["calls.policy_refusal.openrouter"]
+    assert f"`status` {rule['status']}" in d16
+    assert all(f"`{t}`" in d16 for t in rule["error_types"])
+    assert PREREGISTERED["calls.policy_refusal.anthropic"] is None and "`anthropic`: null" in d16
+
+
+def test_protocol_notes_for_d15_and_d16_and_original_text_kept():
+    text = PROTOCOL.read_text(encoding="utf-8")
+    sections = {m.group(1): m.group(2)
+                for m in re.finditer(r"^## (\d+)\. [^\n]*\n(.*?)(?=^## )", text, MLS)}
+    note = re.compile(r"^\s*_(?:Changed|Added) before any data by ([^:]+):", ML)
+    want = {"2": {"D16"}, "4": {"D16"}, "5": {"D16"}, "6": {"D15", "D16"}, "8": {"D15", "D16"},
+            "9": {"D15", "D16"}, "10": {"D15", "D16"}}  # fmt: skip
+    for num, ids in want.items():
+        assert ids <= set(re.findall(r"D\d+", " ".join(note.findall(sections[num])))), num
+    mde = text.split("\n## MDE", 1)[1].split("\n## 11. Deviations", 1)[0]
+    assert "D16" in " ".join(note.findall(mde))
+    six = " ".join(sections["6"].split())
+    assert ("_Changed before any data by D15: a reply that still does not parse after its 1 retry "
+            "is pending, not ungraded, and never q = 0") in six  # fmt: skip
+    flat = " ".join(text.split())
+    for original in (
+        ("A reply that does not parse gets 1 retry, then the item is ungraded for that system "
+         "(q = 0, counted and reported)."),
+        "Ungraded items count as q = 0 for the system concerned (counted, reported).",
+        "Every model answers every item once (billed usage saved).",
+        "is the prefix of the test order. The three parts are disjoint by construction.",
+        "Tuning objective, on the tuning split only (60 chat + 20 code, all three models' saved",
+        "MDE = 2.487 x SD_d / sqrt(n)",
+        "(e) not changed by this entry: section 6's rule for a judge reply",
     ):
         assert original in flat, original
 
