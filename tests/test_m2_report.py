@@ -440,3 +440,54 @@ def test_main_report_passes_the_stage_guard_state_to_the_report(cfg, tmp_path, m
     code = m2_run._main_report(cfg, "main-100", tmp_path, [], {}, Guard(), state)
     assert code == 0
     assert seen["guard_state"] == content
+
+
+# ---------------------------------------------------------------- round 2, task 24c
+
+
+def _measured_only_as_not_measured(text):
+    low = text.lower()
+    return low.count("measured") == low.count("not measured")
+
+
+def test_zero_scenario_saving_quoted_is_an_estimate_with_its_baseline_never_measured(cfg):
+    calls, scores, rows = world(0.5, "smart")
+    # Unconfirmed attempt on the F* baseline: its worst case lowers R, so the $0 scenario's R is
+    # the larger one and is quoted; it rests on the attempt being $0, an assumption.
+    calls.append(_timeout("chat-000", SONNET, worst=0.005))
+    rep = build(cfg, (calls, scores, rows))
+    chat = rep["endpoints"]["chat"]
+    assert chat["scenarios_differ"] is True and rep["overall"] == "PASS"
+    rz = _row(chat, "fixed_router")["vs"][SONNET]["r"]
+    rw = _row(chat, "fixed_router", chat["worst_case_estimate"]["rows"])["vs"][SONNET]["r"]
+    assert rz > rw
+    st = rep["statement"]
+    assert f"R = {rz:.3f}" in st and f"R = {rw:.3f}" not in st
+    assert st.startswith("Overall PASS. Estimated on the chat test split (the $0 scenario")
+    base = rpt.system_label(SONNET, cfg)
+    assert f"an estimated saving of {1 - rz:.1%}" in st and f"with that baseline ({base})" in st
+    assert "Estimate, not measured" in st and "at $0, an assumption" in st
+    assert _measured_only_as_not_measured(st)
+    assert st in rpt.render_markdown(rep)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [("chat-000", SONNET, 0.005)],  # $0 scenario quoted
+        [("chat-000", HAIKU, 0.005)],  # worst-case scenario quoted
+        [("chat-000", SONNET, 0.0)],  # unconfirmed, but both scenarios identical
+        [("code-000", SONNET, 0.005)],  # unconfirmed on code only
+        [("chat-001", HAIKU, 0.002), ("chat-002", SONNET, 0.002)],
+    ],
+)
+def test_any_unconfirmed_attempt_statement_never_says_measured(cfg, extra):
+    calls, scores, rows = world(0.5, "smart")
+    for item, model, worst in extra:
+        calls.append(_timeout(item, model, worst=worst))
+    rep = build(cfg, (calls, scores, rows))
+    assert sum(v["attempts"] for v in rep["counts"]["unconfirmed"].values()) > 0
+    assert rep["overall"] == "PASS"  # the branch that quotes a figure
+    st = rep["statement"]
+    assert "R = " in st and "estimated saving" in st
+    assert _measured_only_as_not_measured(st), st

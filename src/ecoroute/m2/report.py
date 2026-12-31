@@ -530,7 +530,10 @@ def _primary_vs_f_star(e: Mapping[str, Any]) -> dict[str, Any]:
     return row["vs"][e["f_star"]]
 
 
-def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: bool) -> str:
+def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: bool,
+               unconfirmed: int = 0) -> str:
+    """``unconfirmed``: attempts in the run whose billing is unconfirmed (D14). "Measured" is
+    used only when there is none and the chat cost scenarios are identical (CLAUDE.md rule 1)."""
     base = ("Per docs/PRODUCT.md (Milestone 2), marketing of savings continues only on PASS. "
             "FAIL: we say so plainly and stop at Milestone 2; the chat product then competes on "
             "simplicity, not savings. INCONCLUSIVE: no savings claim is made.")  # fmt: skip
@@ -539,30 +542,38 @@ def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: boo
     if overall == "PASS":
         f = chat["f_star"]
         c = _primary_vs_f_star(chat)
-        how = "billed costs"
-        estimated = False
         w = chat.get("worst_case_estimate")
-        if w is not None:  # D14: quote the smaller of the two savings (the larger R)
+        baseline = system_label(f, cfg)
+        if w is None and not unconfirmed:  # every cost billed: a measured figure
+            lo, hi = c["r_ci"]
+            return (f"Overall PASS. Measured on the chat test split (billed costs): "
+                    f"R = {c['r']:.3f} [90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. a "
+                    f"measured saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] "
+                    "with that baseline. No savings figure is claimed for code. " + base)  # fmt: skip
+        # CLAUDE.md rule 1: with any unconfirmed attempt, whichever scenario is quoted, the
+        # figure rests on an assumption about those attempts: an estimate, with its baseline.
+        if w is None:
+            how = ("billed costs; the chat cost scenarios are identical, but the run has "
+                   "attempts whose billing is unconfirmed")
+            why = (f"the run has {unconfirmed} attempt(s) whose billing is unconfirmed (D14), "
+                   "so its costs are not all billed")
+        else:  # D14: quote the smaller of the two savings (the larger R)
             cw = _primary_vs_f_star(w)
             if cw["r"] > c["r"]:
-                c, estimated = cw, True
-                how = ("billed costs, with the unconfirmed attempts at their worst case: an "
-                       "estimate for those attempts; the smaller of the two scenario savings")
-            else:
-                how = ("billed costs, with the unconfirmed attempts at $0: the smaller of the two "
+                c = cw
+                how = ("the worst-case scenario: billed costs, with the unconfirmed attempts at "
+                       "their worst case: an estimate for those attempts; the smaller of the two "
                        "scenario savings")
+                why = "it counts every attempt whose billing is unconfirmed at its reserved worst case (D14)"
+            else:
+                how = ("the $0 scenario: billed costs, with the unconfirmed attempts at $0; the "
+                       "smaller of the two scenario savings")
+                why = "it counts every attempt whose billing is unconfirmed at $0, an assumption (D14)"
         lo, hi = c["r_ci"]
-        baseline = system_label(f, cfg)
-        if estimated:  # CLAUDE.md rule 1: a figure from the worst-case scenario is an estimate
-            return (f"Overall PASS. Estimated on the chat test split ({how}): R = {c['r']:.3f} "
-                    f"[90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. an estimated "
-                    f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that "
-                    f"baseline ({baseline}). Estimate, not measured: it counts every attempt whose "
-                    "billing is unconfirmed at its reserved worst case (D14). "
-                    "No savings figure is claimed for code. " + base)  # fmt: skip
-        return (f"Overall PASS. Measured on the chat test split ({how}): R = {c['r']:.3f} "
-                f"[90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. a measured "
-                f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that baseline. "
+        return (f"Overall PASS. Estimated on the chat test split ({how}): R = {c['r']:.3f} "
+                f"[90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. an estimated "
+                f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that "
+                f"baseline ({baseline}). Estimate, not measured: {why}. "
                 "No savings figure is claimed for code. " + base)  # fmt: skip
     if overall == "FAIL":
         return ("Overall FAIL: EcoRoute did not meet the pre-registered rule. No saving is "
@@ -647,6 +658,7 @@ def build_report(
     protocol_path = Path(protocol_path)
     protocol_text = protocol_path.read_text(encoding="utf-8")
     g = dict(guard_summary or {})
+    counts = _counts(calls, scores, split, known, dropped)
     return {
         "report_version": REPORT_VERSION,
         "run_id": run_id,
@@ -670,7 +682,8 @@ def build_report(
         "overall_by_scenario": overall_by,
         "cost_scenarios": {ZERO: "every unconfirmed attempt at $0",
                            WORST: "estimate: every unconfirmed attempt at its reserved worst case"},
-        "statement": _statement(overall, endpoints["chat"], cfg, dry_run),
+        "statement": _statement(overall, endpoints["chat"], cfg, dry_run,
+                                sum(v["attempts"] for v in counts["unconfirmed"].values())),
         "cost_basis": ("usage returned by the provider x prices checked on the record's "
                        "date, summed over every answer attempt of the item (retries included); "
                        "OpenRouter Auto: billed usage.cost; judge cost is grading cost, reported "
@@ -684,7 +697,7 @@ def build_report(
                            "never part of a result"),
             "max_usd": g.get("max_usd"),
         },
-        "counts": _counts(calls, scores, split, known, dropped),
+        "counts": counts,
         "prices": price_sources(cfg, judge_prices),
         "deviations": deviations(protocol_text),
         "known_limits": list(KNOWN_LIMITS),
