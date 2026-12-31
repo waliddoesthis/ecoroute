@@ -5,8 +5,9 @@ inside every resample), two-sided percentile intervals. One endpoint uses ONE se
 indices for every system and every fixed model, so all its comparisons are paired the same way.
 The outcome comes from the verdict functions of ecoroute.m2.schema; nothing here re-implements them.
 
-Ungraded items count as q = 0 (`pass_rule.ungraded_score`) for the system concerned, and are counted.
-Every result table has the "Always Haiku 5.5" row (`always_row`), whatever F* is.
+An ungraded item (q None) is pending (D10(b), D15(c)): it is never scored 0, and any pending item
+refuses the analysis (PendingError), so no verdict is computed while a grade is missing.
+`pass_rule.ungraded_score` keeps its frozen value 0.0 but applies to no case. Every result table has the "Always Haiku 5.5" row (`always_row`), whatever F* is.
 
 Numpy only. No network.
 """
@@ -95,7 +96,7 @@ def settings_from_config(cfg: dict, **overrides: Any) -> Settings:
 class SystemData:
     """One system's per-item scores and billed costs on one endpoint, in the shared item order.
 
-    `q`: score in [0, 1] per item, or None when ungraded (counted as `ungraded_score`, i.e. 0).
+    `q`: score in [0, 1] per item. None (ungraded) is pending and refused (D15(c), never 0).
     `cost`: billed USD per item (never an estimate). `retries` and `timeouts_unconfirmed` are
     counts for the report."""
 
@@ -105,15 +106,21 @@ class SystemData:
     timeouts_unconfirmed: int = 0
 
 
+class PendingError(ValueError):
+    """An item has no real grade yet (pending, D10(b), D15): no verdict is computed."""
+
+
 def quality_array(q: Sequence[float | None], ungraded_score: float = 0.0) -> tuple[np.ndarray, int]:
-    """(q as floats with ungraded items set to `ungraded_score`, number of ungraded items)."""
+    """(q as floats, number of ungraded items: always 0). An ungraded item (None) is pending
+    (D10(b), D15(c)) and raises PendingError: it is never scored as `ungraded_score` or 0.
+    `ungraded_score` stays in the signature only (frozen at 0.0, it applies to no case)."""
     out = np.empty(len(q), dtype=float)
     ungraded = 0
     for i, v in enumerate(q):
         if v is None:
-            out[i] = ungraded_score
-            ungraded += 1
-            continue
+            raise PendingError(
+                f"q[{i}] is pending (ungraded): no verdict while any grade is pending (D15(c))"
+            )
         if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
             raise TypeError(f"q[{i}] must be a number in [0, 1] or None, got {v!r}")
         if not (math.isfinite(v) and 0.0 <= v <= 1.0):
@@ -364,7 +371,8 @@ def mde_table(settings: Settings | None = None) -> list[dict[str, Any]]:
 def paired_sd(
     q_a: Sequence[float | None], q_b: Sequence[float | None], ungraded_score: float = 0.0
 ) -> float:
-    """Sample SD (ddof 1) of the per-item paired differences q_a - q_b (ungraded = q 0)."""
+    """Sample SD (ddof 1) of the per-item paired differences q_a - q_b (a pending item raises
+    PendingError)."""
     a, _ = quality_array(q_a, ungraded_score)
     b, _ = quality_array(q_b, ungraded_score)
     if len(a) != len(b) or len(a) < 2:

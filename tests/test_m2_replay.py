@@ -256,8 +256,18 @@ def test_cost_sums_billed_retries_and_unconfirmed_timeout_refused(world):
         prices_checked="2026-12-29",
         worst_case_usd=0.05,
     )
-    with pytest.raises(rp.ReplayError, match="timeout_unconfirmed"):
-        rp.saved_outcomes([*calls, bad], scores, MODELS, manifest)
+    # D14 (replaces the old refusal): the tuner's scenario counts the unconfirmed attempt at
+    # its worst case; scenario zero at $0; both count it as unconfirmed.
+    billed = out[(it.item_id, HAIKU)].cost_usd
+    worst = rp.saved_outcomes([*calls, bad], scores, MODELS, manifest)  # default: worst_case
+    assert worst.scenario == "worst_case"
+    assert worst[(it.item_id, HAIKU)].cost_usd == pytest.approx(billed + 0.05)
+    assert worst[(it.item_id, HAIKU)].unconfirmed == 1
+    zero = rp.saved_outcomes([*calls, bad], scores, MODELS, manifest, scenario="zero")
+    assert zero[(it.item_id, HAIKU)].cost_usd == pytest.approx(billed)
+    assert zero[(it.item_id, HAIKU)].unconfirmed == 1
+    with pytest.raises(rp.ReplayError, match="scenario"):
+        rp.saved_outcomes(calls, scores, MODELS, manifest, scenario="median")
 
 
 def test_records_must_match_the_manifest(world):
@@ -527,3 +537,74 @@ def test_tie_break_and_code_presence_are_written_in_the_protocol():
     assert tuple(CFG["fixed_router"]["calibration"]) == rp.CALIBRATIONS
     assert rp.CODE_RE.pattern in d6
     assert rp.CODE_RE.flags & re.MULTILINE and "`re.MULTILINE`" in d6
+
+
+# ---------------------------------------------------------------- D14, D15, D16 (task 24)
+
+
+def _rec(it, m, attempt, **kw):
+    base = {"run_id": "fixture", "call_id": f"{it.item_id}-{m}-x{attempt}", "item_id": it.item_id,
+            "item_sha256": sha(it.text), "split": it.split, "endpoint": it.endpoint,
+            "role": "answer", "provider": "anthropic", "model": m, "attempt": attempt,
+            "started_at": "2026-12-30T00:00:00Z", "prices_checked": "2026-12-29",
+            "worst_case_usd": 0.05}  # fmt: skip
+    return CallRecord(**{**base, **kw})
+
+
+def test_tuner_uses_the_worst_case_of_an_unconfirmed_attempt(world):
+    _items, manifest, calls, scores, eco = world
+    tun, preds, _ = tuning_inputs(world)
+    it = tun[0]
+    t_calls = [c for c in calls if c.split == "tuning"]
+    t_scores = [s for s in scores if s.split == "tuning"]
+    plain = rp.saved_outcomes(t_calls, t_scores, MODELS, manifest)
+    t_calls.append(_rec(it, OPUS, 9, status="timeout_unconfirmed", error_kind="timeout"))
+    outcomes = rp.saved_outcomes(t_calls, t_scores, MODELS, manifest)  # the tuner's default
+    assert outcomes[(it.item_id, OPUS)].cost_usd == pytest.approx(
+        plain[(it.item_id, OPUS)].cost_usd + 0.05)
+    params = rp.tune(CFG, manifest, eco.router, tun, preds, outcomes)
+    assert params["cost_scenario"] == "worst_case"
+    zero = rp.saved_outcomes(t_calls, t_scores, MODELS, manifest, scenario="zero")
+    assert zero[(it.item_id, OPUS)].cost_usd == pytest.approx(plain[(it.item_id, OPUS)].cost_usd)
+    with pytest.raises(rp.ReplayError, match="worst case"):
+        rp.tune(CFG, manifest, eco.router, tun, preds, zero)
+
+
+def test_pending_answer_or_ungraded_score_refuses_the_replay(world):
+    items, manifest, calls, scores, _ = world
+    it = items[0]
+    # An answer with only a failed attempt: pending, never scored 0.
+    failed = _rec(it, HAIKU, 1, status="error", http_status=503, error_kind="http_503")
+    rest = [c for c in calls if not (c.item_id == it.item_id and c.model == HAIKU)]
+    with pytest.raises(rp.ReplayError, match="pending"):
+        rp.saved_outcomes([*rest, failed], scores, MODELS, manifest)
+    # An `ungraded` score record (older code): pending.
+    sc = [s if not (s.item_id == it.item_id and s.model == HAIKU)
+          else ScoreRecord("fixture", s.item_id, s.split, s.endpoint, s.model, "ungraded", None)
+          for s in scores]  # fmt: skip
+    with pytest.raises(rp.ReplayError, match="pending"):
+        rp.saved_outcomes(calls, sc, MODELS, manifest)
+
+
+def test_policy_refusal_drops_the_item_for_every_model_and_the_tuner(world):
+    _items, manifest, calls, scores, eco = world
+    tun, preds, _ = tuning_inputs(world)
+    it = next(i for i in tun if i.endpoint == "chat")
+    t_calls = [c for c in calls if c.split == "tuning"]
+    t_scores = [s for s in scores if s.split == "tuning"]
+    # Every model's answer was already scored; a judge call is then rejected with a
+    # content-policy error (D16): the item leaves every model.
+    judge = CallRecord(
+        run_id="fixture", call_id=f"{it.item_id}-judge-1", item_id=it.item_id,
+        item_sha256=sha(it.text), split="tuning", endpoint="chat", role="judge",
+        provider="openrouter", model="google/gemini-4-carbon", attempt=1, status="error",
+        started_at="2026-12-30T00:00:00Z", prices_checked="2026-12-30", worst_case_usd=0.1,
+        http_status=403, error_kind="policy_refusal", target_call_id=f"{it.item_id}-{HAIKU}-1",
+    )  # fmt: skip
+    out = rp.saved_outcomes([*t_calls, judge], t_scores, MODELS, manifest)
+    assert set(out.dropped) == {it.item_id}
+    assert out.dropped[it.item_id]["role"] == "judge"
+    assert not any(k[0] == it.item_id for k in out)  # gone for all three models
+    params = rp.tune(CFG, manifest, eco.router, tun, preds, out)
+    assert params["dropped_items"] == [it.item_id]
+    assert params["tuning_items"] == {"chat": 7, "code": 5}

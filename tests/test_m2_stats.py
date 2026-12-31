@@ -15,6 +15,7 @@ from ecoroute.m2.schema import (
     verdict,
 )
 from ecoroute.m2.stats import (
+    PendingError,
     Settings,
     SystemData,
     analyse,
@@ -115,15 +116,25 @@ def test_ci_coverage_about_90_percent():
 # ---------------------------------------------------------------- inputs
 
 
-def test_ungraded_counts_as_zero_and_is_counted():
-    q, k = quality_array([1.0, None, 0.5, None])
-    assert q.tolist() == [1.0, 0.0, 0.5, 0.0] and k == 2
+def test_ungraded_is_pending_never_zero():
+    # D10(b), D15(c): an ungraded item is pending; it is never scored as ungraded_score (0).
+    with pytest.raises(PendingError, match="pending"):
+        quality_array([1.0, None, 0.5])
+    with pytest.raises(PendingError):
+        quality_array([None], ungraded_score=0.0)
+    q, k = quality_array([1.0, 0.0, 0.5])
+    assert q.tolist() == [1.0, 0.0, 0.5] and k == 0
     sy = {m: SystemData([0.5] * 4, [1.0] * 4) for m in (HAIKU, SONNET, OPUS)}
-    sy[E] = SystemData([1.0, None, 0.5, None], [0.5] * 4, retries=3, timeouts_unconfirmed=1)
+    sy[E] = SystemData([1.0, None, 0.5, 0.0], [0.5] * 4, retries=3, timeouts_unconfirmed=1)
+    with pytest.raises(PendingError):
+        analyse_endpoint("chat", sy, FAST)  # no verdict while a grade is pending
+    sy[E] = SystemData([1.0, 0.0, 0.5, 0.0], [0.5] * 4, retries=3, timeouts_unconfirmed=1)
     row = analyse_endpoint("chat", sy, FAST).row(E)
-    assert row.mean_q == pytest.approx(0.375) and row.ungraded == 2
+    assert row.mean_q == pytest.approx(0.375) and row.ungraded == 0
     assert (row.retries, row.timeouts_unconfirmed) == (3, 1)
     assert row.vs[HAIKU].d == pytest.approx(0.375 - 0.5)
+    with pytest.raises(PendingError):
+        paired_sd([1.0, None], [0.0, 0.0])
 
 
 @pytest.mark.parametrize("bad", [[1.2], [-0.1], [float("nan")], ["0.5"], [True]])
@@ -344,7 +355,7 @@ def test_mde_from_measured_sd_after_the_pilot():
     a, b = rng.uniform(size=10).tolist(), rng.uniform(size=10).tolist()
     sd = paired_sd(a, b)
     assert sd == pytest.approx(float(np.std(np.subtract(a, b), ddof=1)))
-    assert paired_sd([1.0, None], [0.0, 0.0]) == pytest.approx(np.std([1.0, 0.0], ddof=1))
+    assert paired_sd([1.0, 0.0], [0.0, 0.0]) == pytest.approx(np.std([1.0, 0.0], ddof=1))
     rows = mde_from_measured_sd(0.3, 0.5)
     assert [r["size"] for r in rows] == ["100+30", "200+60", "400+100"]
     assert rows[0]["chat"] == pytest.approx(0.075, abs=5e-4)

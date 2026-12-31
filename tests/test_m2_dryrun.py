@@ -213,7 +213,7 @@ def test_dry_run_report_has_rows_cis_verdict_mde_hash_prices_deviations(dry):
     for d in js["deviations"]:
         assert f"- {d['id']}, {d['date']}: " in md
     # Counts of ungraded and hard-stopped calls; known limits.
-    assert "hard-stopped calls 0" in md and "ungraded answers 0" in md
+    assert "hard-stopped calls 0" in md and "pending requests or grades: 0" in md
     assert "## Known limits" in md and len(js["known_limits"]) >= 4
 
 
@@ -227,7 +227,8 @@ def test_dry_run_report_has_no_prompt_answer_or_key_text(dry):
         assert k not in blob
     # Items appear by id and sha256 only.
     chat = dry["json"]["items"]["chat"][0]
-    assert set(chat) == {"item_id", "item_sha256", "q", "billed_usd", "choice"}
+    assert set(chat) == {"item_id", "item_sha256", "q", "billed_usd", "choice",
+                         "unconfirmed_worst_case_usd_estimate"}
     assert chat["item_sha256"] == hs.dry_run_items()[0].sha256
 
 
@@ -419,31 +420,47 @@ def test_mixed_chat_and_code_outcomes(cfg, chat_w, code_w, chat_o, code_o, overa
         assert "measured saving" not in md
 
 
-def test_costs_are_billed_answer_attempts_and_ungraded_counts(cfg):
-    w = world(0.5, "smart", ungraded=("chat-030", SONNET), retry="chat-001")
+def test_costs_are_billed_answer_attempts(cfg):
+    w = world(0.5, "smart", retry="chat-001")
     rep = build(cfg, w)
     chat = rep["endpoints"]["chat"]
     son = next(r for r in chat["rows"] if r["system"] == SONNET)
     # Billed: every answer attempt (the failed 529 attempt too); judge cost in no system's cost.
     assert son["billed_total_usd"] == pytest.approx(40 * 0.01 + 0.0005)
-    assert son["retries"] == 1 and son["ungraded"] == 1
-    assert son["mean_q"] == pytest.approx(39 / 40 * 8 / 9)  # ungraded counts as q = 0
-    e = next(r for r in chat["rows"] if r["system"] == "fixed_router")
-    assert e["ungraded"] == 1  # E picked Sonnet on the ungraded hard item
+    assert son["retries"] == 1 and son["ungraded"] == 0
+    assert son["mean_q"] == pytest.approx(8 / 9)
     k = rep["counts"]
-    assert k["ungraded"] == 1 and k["ungraded_by_system"][SONNET] == 1
+    assert k["pending"] == 0
     assert k["judge_billed_usd"] == pytest.approx(40 * 3 * 0.02)
     assert k["http_errors"] == 3 and k["retries"] == 3 and k["hard_stopped"] == 0
     md = rpt.render_markdown(rep)
-    assert "ungraded answers 1" in md and "hard-stopped calls 0" in md
+    assert "pending requests or grades: 0" in md and "hard-stopped calls 0" in md
 
 
-def test_unconfirmed_timeout_blocks_the_report(cfg):
+def test_ungraded_score_is_pending_and_refuses_the_report(cfg):
+    # D15(c): an `ungraded` ScoreRecord (older code) is pending, never q = 0.
+    w = world(0.5, "smart", ungraded=("chat-030", SONNET))
+    with pytest.raises(rpt.ReportError, match="pending"):
+        build(cfg, w)
+
+
+def test_unconfirmed_timeout_is_counted_in_both_scenarios(cfg):
+    # D14 (replaces the old refusal): the report is built; the attempt is $0 in one scenario and
+    # its worst case (an estimate) in the other.
     calls, scores, rows = world(0.5, "smart")
     calls.append(_call("chat-005", "chat", HAIKU, 2, cost=None, status="timeout_unconfirmed",
                        kind="timeout"))  # fmt: skip
-    with pytest.raises(rpt.ReportError, match="timeout_unconfirmed"):
-        build(cfg, (calls, scores, rows))
+    rep = build(cfg, (calls, scores, rows))
+    chat = rep["endpoints"]["chat"]
+    assert chat["scenarios_differ"] is True
+    hz = next(r for r in chat["rows"] if r["system"] == HAIKU)
+    hw = next(r for r in chat["worst_case_estimate"]["rows"] if r["system"] == HAIKU)
+    assert hw["billed_total_usd"] - hz["billed_total_usd"] == pytest.approx(0.05)
+    assert hz["timeouts_unconfirmed"] == 1 == hw["timeouts_unconfirmed"]
+    u = rep["counts"]["unconfirmed"]["answer"]
+    assert u["attempts"] == 1 and u["worst_case"]["usd_estimate"] == pytest.approx(0.05)
+    md = rpt.render_markdown(rep)
+    assert "unconfirmed at worst case (estimate)" in md and "Worst-case scenario (estimate" in md
 
 
 def test_router_rows_must_match_saved_outcomes(cfg):
