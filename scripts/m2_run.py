@@ -207,6 +207,7 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
         cfg, out / "records.jsonl", items, manifest, eco, params, split="pilot",
         run_id="m2-dry-run", protocol_path=ROOT / cfg["protocol_doc"], dry_run=True,
         guard_summary=guard.summary(), judge_prices=hs.JUDGE_PRICES, notes=notes,
+        guard_state=rpt.read_guard_state(state),
     )  # fmt: skip
     md, _ = rpt.write_report(rep, out, "report-DRY-RUN", REPORTS_ROOT)
     ep = rep["endpoints"]
@@ -302,7 +303,11 @@ def _main_prerequisites(cfg: dict) -> list[str]:
     return out
 
 
-def _main_report(cfg: dict, run: str, out: Path, items: list, manifest: dict, guard) -> int:
+def _main_report(cfg: dict, run: str, out: Path, items: list, manifest: dict, guard,
+                 state: Path) -> int:
+    """The main stage's report. `state` is the stage's spending-guard state file: its settled
+    entries give the billed cost of an attempt the records leave without one (e.g. a
+    200-with-error settled from the OpenRouter generation lookup), so it is not unconfirmed."""
     from ecoroute.m2 import harness as hs
     from ecoroute.m2 import replay as rp
     from ecoroute.m2 import report as rpt
@@ -315,6 +320,7 @@ def _main_report(cfg: dict, run: str, out: Path, items: list, manifest: dict, gu
             cfg, out / "records.jsonl", items, manifest, eco, params, split="test",
             run_id=f"m2-{run}", protocol_path=ROOT / cfg["protocol_doc"],
             guard_summary=guard.summary(), judge_prices=hs.JUDGE_PRICES,
+            guard_state=rpt.read_guard_state(state),
         )  # fmt: skip
         date = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
         md, js = rpt.write_report(rep, ROOT / cfg["paths"]["reports"], f"{run}-{date}",
@@ -400,7 +406,7 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     )  # fmt: skip
     code = h.run()
     if stage == "main" and code == hs.EXIT_OK:
-        return _main_report(cfg, run, out, items, manifest, guard)
+        return _main_report(cfg, run, out, items, manifest, guard, args.state)
     return code
 
 

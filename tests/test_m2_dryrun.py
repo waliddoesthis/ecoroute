@@ -586,3 +586,15 @@ def test_main_refuses_before_any_call_without_report_prerequisites(monkeypatch, 
     assert "the main stage's report needs" in capsys.readouterr().out
     assert env.read == []  # refused before any key is read
     assert not (ROOT / "data" / "m2" / "guard" / "never.json").exists()
+
+
+def test_dry_run_shows_the_d8_worst_case_basis_and_judge_unparsed_counts(dry):
+    # D8: the reserved max_tokens include thinking: chat 16,000, code 21,333 (never 2,048/4,096).
+    assert "chat 16,000 / code 21,333" in hs.WORST_BASIS and "thinking included" in hs.WORST_BASIS
+    assert "2,048" not in hs.WORST_BASIS and "4,096" not in hs.WORST_BASIS
+    assert f"({hs.WORST_BASIS})" in dry["stdout"]
+    assert "2,048" not in dry["stdout"] and "4,096" not in dry["stdout"]
+    # D15(d): the judge replies that did not parse, per system (the fakes always parse).
+    u = dry["json"]["counts"]["judge_unparsed"]
+    assert u and set(u.values()) == {0}
+    assert "- judge replies that did not parse (D15(d)" in dry["md"]

@@ -456,6 +456,26 @@ def _mde(ep: str, res: Mapping[str, Any], sysdata: Mapping[str, stats.SystemData
             "measured_e_vs_f_star": measured}  # fmt: skip
 
 
+def judge_unparsed(calls: Sequence[CallRecord], scores: Sequence[ScoreRecord],
+                   split: str) -> dict[str, int]:
+    """D15(d): per system, the judge replies of `split` that did not parse, in every round.
+
+    Read from the records, nothing else persisted (no judge text): a judge attempt with status
+    ok returned a reply; the reply that parsed is the judge_call_id of its ScoreRecord, so every
+    other ok judge attempt is a reply that did not parse (parse retries and later rounds alike).
+    The system is the answer call the judge graded (target_call_id); every system that answered
+    a chat item of the split is listed, 0 included."""
+    cs = [c for c in calls if c.split == split]
+    answers = {c.call_id: c.model for c in cs if c.role == "answer"}
+    parsed = {s.judge_call_id for s in scores if s.grader == "judge" and s.judge_call_id}
+    out = {c.model: 0 for c in cs if c.role == "answer" and c.endpoint == "chat"}
+    for c in cs:
+        if c.role == "judge" and c.status == "ok" and c.call_id not in parsed:
+            m = answers.get(c.target_call_id or "", "unknown")
+            out[m] = out.get(m, 0) + 1
+    return dict(sorted(out.items()))
+
+
 def _counts(calls: Sequence[CallRecord], scores: Sequence[ScoreRecord], split: str,
             known: Mapping[str, float | None], dropped: Mapping[str, Any]) -> dict:  # fmt: skip
     cs = [c for c in calls if c.split == split]
@@ -497,6 +517,7 @@ def _counts(calls: Sequence[CallRecord], scores: Sequence[ScoreRecord], split: s
         "policy_refusals": sum(1 for c in cs if c.error_kind == rp.POLICY_REFUSAL_KIND),
         "dropped_items": len(dropped),
         "scores": len(sc),
+        "judge_unparsed": judge_unparsed(calls, scores, split),  # D15(d), per system
         "pending": 0,  # the report refuses while any request or grade is pending
         "judge_billed_usd": billed(c for c in judge if c.item_id not in dropped),
         "answers_billed_usd": billed(c for c in kept if c.role == "answer"),
@@ -519,19 +540,28 @@ def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: boo
         f = chat["f_star"]
         c = _primary_vs_f_star(chat)
         how = "billed costs"
+        estimated = False
         w = chat.get("worst_case_estimate")
         if w is not None:  # D14: quote the smaller of the two savings (the larger R)
             cw = _primary_vs_f_star(w)
             if cw["r"] > c["r"]:
-                c = cw
+                c, estimated = cw, True
                 how = ("billed costs, with the unconfirmed attempts at their worst case: an "
                        "estimate for those attempts; the smaller of the two scenario savings")
             else:
                 how = ("billed costs, with the unconfirmed attempts at $0: the smaller of the two "
                        "scenario savings")
         lo, hi = c["r_ci"]
+        baseline = system_label(f, cfg)
+        if estimated:  # CLAUDE.md rule 1: a figure from the worst-case scenario is an estimate
+            return (f"Overall PASS. Estimated on the chat test split ({how}): R = {c['r']:.3f} "
+                    f"[90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. an estimated "
+                    f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that "
+                    f"baseline ({baseline}). Estimate, not measured: it counts every attempt whose "
+                    "billing is unconfirmed at its reserved worst case (D14). "
+                    "No savings figure is claimed for code. " + base)  # fmt: skip
         return (f"Overall PASS. Measured on the chat test split ({how}): R = {c['r']:.3f} "
-                f"[90% CI {lo:.3f}, {hi:.3f}] against {system_label(f, cfg)}, i.e. a measured "
+                f"[90% CI {lo:.3f}, {hi:.3f}] against {baseline}, i.e. a measured "
                 f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that baseline. "
                 "No savings figure is claimed for code. " + base)  # fmt: skip
     if overall == "FAIL":
@@ -806,6 +836,8 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
             (f"- content-policy drops (D16): {k['dropped_items']} item(s), "
             f"{k['policy_refusals']} policy-refusal record(s); billed for dropped items (in no "
             f"system's cost) {_usd(k['dropped_billed_usd'])}."),
+            (f"- judge replies that did not parse (D15(d), every round, never scored q = 0), per "
+            f"system: {_unparsed(k, lab)}."),
             "- pending requests or grades: 0 (the report refuses while any is pending).",
             (f"- billed in this split: answers {_usd(k['answers_billed_usd'])}, judge (grading, in "
             f"no system's cost) {_usd(k['judge_billed_usd'])}."),
@@ -841,6 +873,11 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
             ("- This report holds item ids and sha256 hashes only (per-item rows in the JSON file); "
             "no prompt or answer text."), ""]  # fmt: skip
     return "\n".join(out)
+
+
+def _unparsed(k: Mapping[str, Any], lab: Mapping[str, str]) -> str:
+    u = k.get("judge_unparsed") or {}
+    return "; ".join(f"{lab.get(m, m)} {n}" for m, n in u.items()) or "none (no chat answer)"
 
 
 def _result_tables(rows: Sequence[Mapping[str, Any]], fixed: Sequence[str], lab: Mapping[str, str],
