@@ -320,6 +320,8 @@ class CallSpec:
 def _retryable(rec: CallRecord) -> bool:
     if rec.status == "timeout_unconfirmed":
         return rec.error_kind in ("timeout", "in_flight_at_resume")
+    if rec.status == "error" and rec.error_kind == "connect_error":
+        return True  # calls.retry_on connect_error: nothing was sent
     return rec.http_status is not None and (rec.http_status == 429 or rec.http_status >= 500)
 
 
@@ -491,7 +493,12 @@ class Harness:
             reply = client.send(spec.body)
         except ClientError as err:
             lat = time.monotonic() - t0
-            if err.http_status is None:  # timeout or connection lost: billing unknown
+            if not err.sent:  # connect_error: never connected, nothing sent, nothing billed
+                self.guard.cancel(res)
+                self._count("connect_errors")
+                rec = self._record(spec, n, started, status="error",
+                                   error_kind=err.kind, latency_s=lat)  # fmt: skip
+            elif err.http_status is None:  # timeout or connection lost: billing unknown
                 self.guard.hold(res, err.kind)
                 self._count("timeouts_unconfirmed" if err.kind == "timeout" else "network_errors")
                 rec = self._record(spec, n, started, status="timeout_unconfirmed",
@@ -747,6 +754,7 @@ class Harness:
             "attempts": len(calls),
             "retries": sum(1 for c in calls if c.attempt > 1),
             "timeouts_unconfirmed": sum(1 for c in calls if c.status == "timeout_unconfirmed"),
+            "connect_errors": sum(1 for c in calls if c.error_kind == "connect_error"),
             "http_errors": sum(1 for c in calls
                                if c.status == "error" and (c.http_status or 0) >= 400),
             "stopped_at_limit": sum(1 for c in calls if c.error_kind == "stop_at_limit"),

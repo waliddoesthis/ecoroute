@@ -522,6 +522,51 @@ def test_resume_after_a_crash_in_flight_never_resends_that_attempt(tmp_path, cfg
     assert SpendGuard(50, tmp_path / "state.json").summary()["held_usd"] >= 0.1
 
 
+def test_connect_error_is_retried_with_its_reservation_cancelled(tmp_path, cfg):
+    # Task 20: a connection never established sent nothing: the reservation is cancelled
+    # (not held at the worst case) and the attempt is retryable.
+    item = chat_item(1, "tuning")
+    fake = Fake(anth=lambda b, n: httpx.ConnectError("refused")
+                if b["model"] == HAIKU and n < 3 else None)  # fmt: skip
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1)
+    assert h.run() == 0
+    recs = sorted(calls_of(tmp_path / "run" / "records.jsonl", model=HAIKU, role="answer"),
+                  key=lambda r: r["attempt"])  # fmt: skip
+    assert [(r["attempt"], r["status"], r["http_status"], r["error_kind"]) for r in recs] == [
+        (1, "error", None, "connect_error"), (2, "error", None, "connect_error"),
+        (3, "ok", 200, None)]  # fmt: skip
+    assert fake.count("anthropic", HAIKU) == 3
+    prefix = f"m2-tune:{item.item_id}:{HAIKU}:answer:a"
+    entries = _state_entries(tmp_path / "state.json")
+    assert f"{prefix}1" not in entries and f"{prefix}2" not in entries
+    assert entries[f"{prefix}3"]["status"] == "settled"
+    g = SpendGuard(50, tmp_path / "state.json").summary()
+    assert g["held_usd"] == 0 and g["reserved_usd"] == 0
+    s = h.summary()
+    assert s["connect_errors"] == 2 and s["retries"] == 2
+    assert s.get("timeouts_unconfirmed", 0) == 0 and s.get("network_errors", 0) == 0
+
+
+def test_resume_retries_after_a_recorded_connect_error(tmp_path, cfg):
+    item = chat_item(1, "tuning")
+
+    def anth(b, n):
+        if b["model"] != HAIKU:
+            return None
+        return httpx.ConnectError("refused") if n == 1 else RuntimeError("process ended")
+
+    with pytest.raises(RuntimeError):
+        make(tmp_path, cfg, [item], Fake(anth=anth), stage="tune", workers=1).run()
+    fake = Fake()
+    assert make(tmp_path, cfg, [item], fake, stage="tune", workers=1).run() == 0
+    recs = sorted(calls_of(tmp_path / "run" / "records.jsonl", model=HAIKU, role="answer"),
+                  key=lambda r: r["attempt"])  # fmt: skip
+    assert [(r["attempt"], r["status"], r["error_kind"]) for r in recs] == [
+        (1, "error", "connect_error"), (2, "timeout_unconfirmed", "in_flight_at_resume"),
+        (3, "ok", None)]  # fmt: skip
+    assert fake.count("anthropic", HAIKU) == 1
+
+
 def test_marker_key_prompt_and_answer_never_logged_or_recorded(tmp_path, cfg, caplog):
     caplog.set_level(logging.DEBUG)
 
