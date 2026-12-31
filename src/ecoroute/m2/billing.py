@@ -16,6 +16,8 @@ Every BilledCost keeps the raw usage fields (numbers only: no text can ride alon
 - Anthropic refusals (D9(a)) are priced per REFUSAL_PRICING_SOURCE (see anthropic_cost).
 - A ``usage.service_tier`` other than "standard" or a ``usage.inference_geo`` other than
   "global" leaves the cost unconfirmed (D9(e)): the catalog prices are standard, global prices.
+  A null or missing field counts as "other than" (TIER_GEO_SOURCE): the docs give null no
+  meaning and do not say that a missing field means standard or global.
 
 The OpenRouter credit purchase fee (5.5% on card, $0.80 minimum, https://openrouter.ai/docs/faq
 read 2026-12-30) is never part of a per-request cost. The guard counts it as a separate overhead
@@ -98,10 +100,25 @@ OPENROUTER_REASONING_LIMIT_BASIS = (
     "parameters, Max Tokens, read 2026-12-31)"
 )
 _SHORT_CODE = re.compile(r"^[a-z0-9_]{1,40}$")
+# https://platform.claude.com/docs/en/api/messages, read 2026-12-31, response `usage`:
+#   "`inference_geo: string or null` The geographic region where inference was performed for
+#    this request."
+#   "`service_tier: "standard" or "priority" or "batch" or null` If the request used the
+#    priority, standard, or batch tier."
+# Neither field is marked optional and no meaning is given to null. The request's
+# `inference_geo` says "If not specified, the workspace's `default_inference_geo` is used", and
+# that default can be a geo other than global. So a null or missing field proves neither
+# "standard" nor "global": the cost is unconfirmed, held at its worst case, the guard stops.
+TIER_GEO_SOURCE = "https://platform.claude.com/docs/en/api/messages (usage, read 2026-12-31)"
+TIER_GEO_FLAGS = frozenset({
+    "service_tier_not_standard", "service_tier_null", "service_tier_missing",
+    "inference_geo_not_global", "inference_geo_null", "inference_geo_missing",
+})  # fmt: skip
 
 _Q = Decimal("1e-12")  # accounting unit: 1e-12 USD
 _CALL_ID = re.compile(r"^[A-Za-z0-9_.:/=-]{1,200}$")
 _PROVIDERS = ("anthropic", "openrouter")
+_STOP_REASON = re.compile(r"^[A-Za-z0-9_ .:=$/-]{1,200}$")
 
 
 class SpendCapError(ValueError):
@@ -226,14 +243,17 @@ class BilledCost:
 
 def _tier_geo_flags(usage: Mapping) -> list[str]:
     """D9(e): a service tier other than "standard" or an inference geo other than "global" is
-    not priced by the catalog (standard, global prices). A field that is absent or null makes
-    no claim and is not flagged."""
+    not priced by the catalog (standard, global prices). A null or missing field is not
+    "standard" or "global" either (TIER_GEO_SOURCE), so it is flagged the same way."""
     flags = []
-    tier, geo = usage.get("service_tier"), usage.get("inference_geo")
-    if tier is not None and tier != "standard":
-        flags.append("service_tier_not_standard")
-    if geo is not None and geo != "global":
-        flags.append("inference_geo_not_global")
+    for key, want, name in (("service_tier", "standard", "service_tier_not_standard"),
+                            ("inference_geo", "global", "inference_geo_not_global")):  # fmt: skip
+        if key not in usage:
+            flags.append(f"{key}_missing")
+        elif usage[key] is None:
+            flags.append(f"{key}_null")
+        elif usage[key] != want:
+            flags.append(name)
     return flags
 
 
@@ -275,7 +295,8 @@ def anthropic_cost(
     before any output in cyber, cryptanalysis, general_harms or a null category costs $0; any
     other refusal is billed at usage x price, and an unrecognised category is flagged
     (REFUSAL_PRICING_SOURCE). A service tier other than standard or an inference geo other than
-    global gives usd None (unconfirmed, flagged): the guard then holds it and stops."""
+    global, null or missing included (TIER_GEO_SOURCE), gives usd None (unconfirmed, flagged):
+    the guard then holds it and stops."""
     src = USAGE_SOURCES["anthropic"]
     if not isinstance(usage, Mapping):
         return BilledCost("anthropic", None, {}, None, src, flags=("missing_usage",))
@@ -960,6 +981,21 @@ class SpendGuard:
             self._flag(cid, "held_at_worst_case")
             self._save()
             return float(e.worst)
+
+    def stop(self, reason: str) -> str:
+        """Stop the guard for every worker (a hard stop, D10(d): no new attempt anywhere). Every
+        reservation waiting now wakes and raises SpendStop, and every later reserve() raises
+        SpendStop, so none of them returns a reservation. The first reason is kept and returned.
+        Like every guard stop it is not written to the state file: a resumed run finds the
+        hard stop in its records and stops again before any call. Call it before settling or
+        cancelling the attempt that caused the stop, so the room that frees is never used.
+        `reason` is a short code or phrase ([A-Za-z0-9_ .:=$/-], at most 200 characters), never
+        a prompt, answer or message text."""
+        if not isinstance(reason, str) or not _STOP_REASON.match(reason):
+            raise ValueError("reason must be 1-200 characters of [A-Za-z0-9_ .:=$/-]")
+        with self._lock:
+            self._stop(reason)
+            return self._stopped
 
     def cancel(self, res: Reservation | str) -> None:
         """Release a reservation whose request was never sent (only while still reserved)."""

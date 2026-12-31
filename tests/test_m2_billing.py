@@ -40,15 +40,49 @@ JUDGE = {"name": "google/gemini-4-carbon", "price_in_per_mtok": 4.0, "price_out_
          "price_reasoning_per_mtok": 20.0, "prices_checked": "2026-12-30"}  # fmt: skip
 
 
+# api/messages lists both usage fields without "optional"; a missing or null one is unconfirmed
+# (billing.TIER_GEO_SOURCE), so every usage below that should be priced carries them.
+STD = {"service_tier": "standard", "inference_geo": "global"}
+WAIT_BOUND_S = 15.0
+
+
+class _BoundedCondition(threading.Condition):
+    """The guard's condition variable in these tests: a wait without a timeout fails after
+    WAIT_BOUND_S instead of hanging, so a broken guard fails the test (main thread too)."""
+
+    def wait(self, timeout=None):
+        if timeout is not None:
+            return super().wait(timeout)
+        if not super().wait(WAIT_BOUND_S):
+            raise AssertionError("SpendGuard.reserve() still waiting after the hard timeout")
+        return True
+
+
+@pytest.fixture(autouse=True)
+def bounded_guard_waits(monkeypatch):
+    init = SpendGuard.__init__
+
+    def bounded_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._cond = _BoundedCondition(self._lock)
+
+    monkeypatch.setattr(SpendGuard, "__init__", bounded_init)
+
+
 def close(a, b):
     return math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-15)
+
+
+def test_every_guard_in_these_tests_has_a_bounded_wait():
+    g = SpendGuard(1.0)
+    assert isinstance(g._cond, _BoundedCondition) and g._cond._lock is g._lock
 
 
 # ---------------------------------------------------------------- billed cost
 
 
 def test_anthropic_cost_is_usage_times_catalog_price():
-    c = anthropic_cost(HAIKU, {"input_tokens": 1000, "output_tokens": 500})
+    c = anthropic_cost(HAIKU, {"input_tokens": 1000, "output_tokens": 500, **STD})
     assert close(c.usd, (1000 * 0.10 + 500 * 0.50) / 1e6)
     assert c.usage.input_tokens == 1000 and c.usage_source == "anthropic.usage"
     assert c.flags == ()
@@ -58,7 +92,7 @@ def test_anthropic_cost_with_cache_reads_and_both_cache_lifetimes():
     usage = {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 2000,
              "cache_creation_input_tokens": 400,
              "cache_creation": {"ephemeral_5m_input_tokens": 100,
-                                "ephemeral_1h_input_tokens": 300}}  # fmt: skip
+                                "ephemeral_1h_input_tokens": 300}, **STD}  # fmt: skip
     c = anthropic_cost(SONNET, usage)
     want = (100 * 2.0 + 200 * 10.0 + 2000 * 0.10 + 100 * 2.50 + 300 * 4.00) / 1e6
     assert close(c.usd, want)
@@ -68,21 +102,22 @@ def test_anthropic_cost_with_cache_reads_and_both_cache_lifetimes():
 
 def test_haiku_long_context_tier_counts_cache_tokens():
     # 90k uncached + 20k cache reads = 110k > 100k: every token pays the higher tier.
-    usage = {"input_tokens": 90_000, "output_tokens": 1000, "cache_read_input_tokens": 20_000}
+    usage = {"input_tokens": 90_000, "output_tokens": 1000, "cache_read_input_tokens": 20_000,
+             **STD}
     c = anthropic_cost(HAIKU, usage)
     assert close(c.usd, (90_000 * 0.50 + 1000 * 2.50 + 20_000 * 0.05) / 1e6)
     assert any("over 100000" in b for b in c.basis)
 
 
 def test_cache_writes_without_ttl_breakdown_priced_at_1h_and_flagged():
-    usage = {"input_tokens": 10, "output_tokens": 10, "cache_creation_input_tokens": 1000}
+    usage = {"input_tokens": 10, "output_tokens": 10, "cache_creation_input_tokens": 1000, **STD}
     c = anthropic_cost(OPUS, usage)
     assert close(c.usd, (10 * 4.0 + 10 * 20.0 + 1000 * 8.0) / 1e6)
     assert "cache_ttl_unknown_priced_1h" in c.flags
 
 
 def test_raw_usage_is_kept_numbers_only():
-    usage = {"input_tokens": 5, "output_tokens": 7, "service_tier": "standard",
+    usage = {"input_tokens": 5, "output_tokens": 7, **STD,
              "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}}
     c = anthropic_cost(HAIKU, usage)
     assert c.raw_usage == {"input_tokens": 5, "output_tokens": 7, "cache_creation": {
@@ -182,7 +217,7 @@ def test_exact_stop_at_cap():
 def test_settle_releases_the_unused_reservation():
     g = SpendGuard(1.0)
     r = g.reserve("a1", 0.9, provider="anthropic")
-    g.settle(r, anthropic_cost(HAIKU, {"input_tokens": 1000, "output_tokens": 0}))
+    g.settle(r, anthropic_cost(HAIKU, {"input_tokens": 1000, "output_tokens": 0, **STD}))
     s = g.summary()
     assert close(s["spent_usd"], 1e-4) and s["reserved_usd"] == 0
     g.reserve("a2", 0.9999, provider="anthropic")  # fits: 0.0001 + 0.9999 = 1.0
@@ -222,7 +257,7 @@ class FakeProvider:
 
     def __init__(self, name, script=(), usage=None):
         self.name, self.script, self.calls = name, list(script), 0
-        self.usage = usage or ({"input_tokens": 100, "output_tokens": 100}
+        self.usage = usage or ({"input_tokens": 100, "output_tokens": 100, **STD}
                                if name == "anthropic" else
                                {"prompt_tokens": 100, "completion_tokens": 100, "cost": 0.002})
 
@@ -473,7 +508,7 @@ def test_no_key_or_prompt_in_logs_or_state(tmp_path, caplog):
     p = Echo("anthropic")
     worst = anthropic_worst_case(HAIKU, estimate_tokens(prompt), 2048)
     call_with_retries(g, p, "item1", worst.usd)
-    c = anthropic_cost(HAIKU, {"input_tokens": 1, "output_tokens": 1, "echo": prompt})
+    c = anthropic_cost(HAIKU, {"input_tokens": 1, "output_tokens": 1, "echo": prompt, **STD})
     assert "echo" not in c.raw_usage
     with pytest.raises(SpendStop):
         for n in range(1000):
@@ -490,13 +525,13 @@ def test_no_key_or_prompt_in_logs_or_state(tmp_path, caplog):
 
 
 def test_thinking_tokens_are_kept_as_reasoning_tokens_inside_output():
-    usage = {"input_tokens": 100, "output_tokens": 505,
+    usage = {"input_tokens": 100, "output_tokens": 505, **STD,
              "output_tokens_details": {"thinking_tokens": 163}}  # fmt: skip
     c = anthropic_cost(SONNET, usage)
     assert c.usage.reasoning_tokens == 163 and c.usage.output_tokens == 505
     assert close(c.usd, (100 * 2.0 + 505 * 10.0) / 1e6)  # thinking is inside output_tokens
     assert c.raw_usage["output_tokens_details"] == {"thinking_tokens": 163}
-    plain = anthropic_cost(SONNET, {"input_tokens": 1, "output_tokens": 2})
+    plain = anthropic_cost(SONNET, {"input_tokens": 1, "output_tokens": 2, **STD})
     assert plain.usage.reasoning_tokens == 0
     for bad in (-1, "7", True, 506):
         b = anthropic_cost(SONNET, {**usage, "output_tokens_details": {"thinking_tokens": bad}})
@@ -504,7 +539,7 @@ def test_thinking_tokens_are_kept_as_reasoning_tokens_inside_output():
         assert close(b.usd, c.usd)  # billed output is unchanged
 
 
-USAGE_R = {"input_tokens": 1000, "output_tokens": 40}
+USAGE_R = {"input_tokens": 1000, "output_tokens": 40, **STD}
 FULL_R = (1000 * 0.10 + 40 * 0.50) / 1e6  # Haiku 5.5
 
 # (category, content blocks before the refusal, billed, unknown category flagged)
@@ -572,9 +607,19 @@ def test_refusal_pricing_quote_is_in_the_source():
     ({"inference_geo": "us"}, "inference_geo_not_global"),
     ({"inference_geo": "eu"}, "inference_geo_not_global"),
     ({"service_tier": "priority", "inference_geo": "us"}, "inference_geo_not_global"),
+    # Review fix: null has no documented meaning (api/messages types both fields "or null"), and
+    # a workspace's default_inference_geo can be a geo other than global: null is unconfirmed.
+    ({"service_tier": None}, "service_tier_null"),
+    ({"inference_geo": None}, "inference_geo_null"),
+    ({"service_tier": None, "inference_geo": None}, "inference_geo_null"),
+    # The docs never say a missing field means standard or global: missing is unconfirmed too.
+    ({"service_tier": "<drop>"}, "service_tier_missing"),
+    ({"inference_geo": "<drop>"}, "inference_geo_missing"),
+    ({"service_tier": "<drop>", "inference_geo": "<drop>"}, "service_tier_missing"),
 ])  # fmt: skip
 def test_tier_or_geo_not_standard_global_is_unconfirmed_and_stops(extra, flag):
     usage = {**USAGE_R, **extra}
+    usage = {k: v for k, v in usage.items() if v != "<drop>"}
     c = anthropic_cost(HAIKU, usage)
     assert c.usd is None and not c.confirmed and flag in c.flags
     assert c.usage is not None and c.usage.input_tokens == 1000  # usage recorded, not priced
@@ -591,12 +636,19 @@ def test_tier_or_geo_not_standard_global_is_unconfirmed_and_stops(extra, flag):
         g.reserve("a2", 0.001, provider="anthropic")
 
 
-@pytest.mark.parametrize("extra", [{}, {"service_tier": "standard"}, {"inference_geo": "global"},
-                                   {"service_tier": "standard", "inference_geo": "global"},
-                                   {"service_tier": None, "inference_geo": None}])  # fmt: skip
-def test_standard_tier_and_global_geo_are_priced(extra):
-    c = anthropic_cost(HAIKU, {**USAGE_R, **extra})
+def test_standard_tier_and_global_geo_are_priced():
+    assert USAGE_R["service_tier"] == "standard" and USAGE_R["inference_geo"] == "global"
+    c = anthropic_cost(HAIKU, USAGE_R)
     assert close(c.usd, FULL_R) and c.flags == ()
+
+
+def test_tier_geo_docs_are_cited_in_the_source():
+    src = (ROOT / "src" / "ecoroute" / "m2" / "billing.py").read_text(encoding="utf-8")
+    for quote in ('`service_tier: "standard" or "priority" or "batch" or null`',
+                  "`inference_geo: string or null`",
+                  "If not specified, the workspace's `default_inference_geo` is used",
+                  "https://platform.claude.com/docs/en/api/messages"):  # fmt: skip
+        assert quote in src
 
 
 # ---------------------------------------------------------------- task 19: worst-case basis
@@ -934,3 +986,72 @@ def test_parallel_workers_stop_once_settled_and_held_fill_the_cap():
     s = _check_peak(g)
     assert "ok" in out and g.stopped and s["reserved_usd"] == 0
     assert out.count("stop") == 12  # every worker ended on the stop, none hung
+
+
+# ---------------------------------------------------------------- review fix: stop() wakes waiters
+
+
+def test_without_a_stop_the_waiter_gets_the_room_a_settle_frees():
+    # The reviewer's scenario without stop(): this is what a hard stop must prevent.
+    g = SpendGuard(1.0)
+    a = _reserved_elsewhere(g, "a1", 0.6)
+    t, box = _start(lambda: g.reserve("b1", 0.6, provider="anthropic"))
+    _until(lambda: g.waiting == 1)
+    g.settle(a, 0.01)
+    _join(t)
+    assert "value" in box and g.status_of("b1") == "reserved"
+
+
+@pytest.mark.parametrize("release", ["settle", "settle_error_openrouter", "cancel"])
+def test_stop_before_the_settle_wakes_the_waiter_without_a_reservation(release):
+    # A reserves 0.6 of 1.0, B waits on 0.6, a hard stop, then A settles at 0.01 (or is
+    # cancelled): B must raise SpendStop and never hold a reservation.
+    g = SpendGuard(1.0, openrouter_fee_rate=0.0, openrouter_fee_min_usd=0.0)
+    provider = "openrouter" if release == "settle_error_openrouter" else "anthropic"
+    a = _reserved_elsewhere(g, "a1", 0.6, provider)
+    t, box = _start(lambda: g.reserve("b1", 0.6, provider="anthropic"))
+    _until(lambda: g.waiting == 1)
+    assert g.stop("hard stop: judge_reasoning_over_bound") == (
+        "hard stop: judge_reasoning_over_bound")  # fmt: skip
+    {"settle": lambda: g.settle(a, 0.01), "cancel": lambda: g.cancel(a),
+     "settle_error_openrouter": lambda: g.settle_error(a, 400)}[release]()  # fmt: skip
+    _join(t)
+    assert isinstance(box.get("error"), SpendStop) and "value" not in box
+    assert box["error"].reason == "hard stop: judge_reasoning_over_bound"
+    assert g.status_of("b1") is None and g.waiting == 0
+    assert g.summary()["reserved_usd"] == 0 and g.stopped.startswith("hard stop")
+
+
+def test_stop_wakes_every_waiter_at_once():
+    g = SpendGuard(1.0)
+    _reserved_elsewhere(g, "a1", 0.9)
+    waiters = [_start(lambda n=n: g.reserve(f"w{n}", 0.2, provider="anthropic"))
+               for n in range(4)]  # fmt: skip
+    _until(lambda: g.waiting == 4)
+    t0 = time.monotonic()
+    g.stop("hard stop: request_refused")  # nothing settles: the stop alone must wake them
+    for t, _ in waiters:
+        _join(t)
+    assert time.monotonic() - t0 < WAIT_BOUND_S
+    assert all(isinstance(b.get("error"), SpendStop) for _, b in waiters)
+    assert all(g.status_of(f"w{n}") is None for n in range(4))
+
+
+def test_after_stop_every_reserve_refuses_and_settling_still_works():
+    g = SpendGuard(1.0)
+    r = g.reserve("a1", 0.1, provider="anthropic")
+    g.stop("hard stop: http_400")
+    g.stop("hard stop: later")  # the first reason is kept
+    assert g.stopped == "hard stop: http_400"
+    with pytest.raises(SpendStop) as stop:
+        g.reserve("a2", 0.001, provider="anthropic")
+    assert stop.value.reason == "hard stop: http_400"
+    assert g.settle(r, 0.05) == 0.05 and g.summary()["spent_usd"] == 0.05
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 201, "line\nbreak", "PROMPT: tell me {secret}", None, 5])
+def test_stop_reason_is_a_short_code(bad):
+    g = SpendGuard(1.0)
+    with pytest.raises(ValueError):
+        g.stop(bad)
+    assert g.stopped is None

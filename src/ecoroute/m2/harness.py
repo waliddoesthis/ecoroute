@@ -45,6 +45,7 @@ import httpx
 from ecoroute.m2 import schema as m2_schema
 from ecoroute.m2.billing import (
     OPENROUTER_CARD_FEE_MIN_USD,
+    TIER_GEO_FLAGS,
     SpendGuard,
     SpendStop,
     WorstCase,
@@ -441,6 +442,15 @@ class Harness:
         self.records.add_call(rec)
         return rec
 
+    def _hard_stop(self, code: str) -> HardStop:
+        """D10(d): no new attempt anywhere. Halt the workers and stop the guard, which wakes
+        every reservation waiting in it with SpendStop. Called on every hard stop path, before
+        the attempt that caused it is settled or cancelled, so the room that frees is never
+        used. Returns the HardStop to raise."""
+        self._halt.set()
+        self.guard.stop(f"hard stop: {code}")
+        return HardStop(code)
+
     def _check_running(self) -> None:
         if self._halt.is_set():
             raise _Cancelled()
@@ -471,7 +481,10 @@ class Harness:
         cid = f"{spec.prefix}{n}"
         if res is None:
             res = self._reserve(spec, n)
-        client = self.anthropic if spec.provider == "anthropic" else self.openrouter
+        if self._halt.is_set():  # a hard stop came while reserve() waited: never send
+            self.guard.cancel(res)
+            raise _Cancelled()
+        client =self.anthropic if spec.provider == "anthropic" else self.openrouter
         started, t0 = _now(), time.monotonic()
         self._count("attempts")
         try:
@@ -491,6 +504,7 @@ class Harness:
             log.info("attempt %s failed: %s", cid, err.kind)
             return None, rec, err.retryable
         except RequestRefused:
+            self._hard_stop("request_refused")  # before the cancel frees room for a waiter
             self.guard.cancel(res)  # checked before sending: nothing was sent
             raise HardStop("request_refused") from None
         except BaseException:
@@ -500,9 +514,16 @@ class Harness:
         entry = spec.entry
         if spec.system == AUTO_MODEL and spec.role == "answer":
             entry = self.auto_entry.get(reply.served_model or "")
-        billed = usage_cost(spec.provider, reply.usage, entry)
+        refusal = {}
+        if spec.provider == "anthropic":  # D9(a): a refusal before any output may be $0
+            refusal = {"stop_reason": reply.stop,
+                       "refusal_category": getattr(reply, "refusal_category", None),
+                       "output_blocks": getattr(reply, "output_blocks", None)}  # fmt: skip
+        billed = usage_cost(spec.provider, reply.usage, entry, **refusal)
         if not billed.confirmed or billed.usage is None:
-            kind = "missing_usage" if not billed.confirmed else "missing_token_counts"
+            kind = ("unconfirmed_tier_geo" if TIER_GEO_FLAGS.intersection(billed.flags)
+                    else "missing_usage" if not billed.confirmed
+                    else "missing_token_counts")  # fmt: skip
             rec = self._record(spec, n, started, status="error", http_status=reply.http_status,
                                error_kind=kind, latency_s=lat)  # fmt: skip
             self.guard.settle(res, billed)  # unconfirmed: held at worst case, the guard stops
@@ -514,6 +535,8 @@ class Harness:
             hard = HARD_JUDGE_OVER_BOUND  # F2: hard stop, not a flag
         elif spec.system == AUTO_MODEL and spec.role == "answer" and reply.served_model not in self.slugs:
             hard = HARD_AUTO_OUTSIDE  # clearance: the text is dropped, never stored or judged
+        if hard is not None:
+            self._hard_stop(hard)  # D10(d): before the settle frees room for a waiter
         answer_sha = None
         if spec.role == "answer" and hard is None:
             answer_sha = self.texts.put(reply.text)
@@ -545,10 +568,11 @@ class Harness:
             known = self._known(spec, n)
             if isinstance(known, CallRecord):
                 if known.error_kind in HARD_STOP_KINDS:
-                    raise HardStop(known.error_kind)
+                    raise self._hard_stop(known.error_kind)
                 if known.status == "ok":
                     if spec.system == AUTO_MODEL and known.served_model not in self.slugs:
-                        raise HardStop(HARD_AUTO_OUTSIDE)  # never judged, whatever its status
+                        # never judged, whatever its status
+                        raise self._hard_stop(HARD_AUTO_OUTSIDE)
                     return known
                 if not _retryable(known):
                     return None
@@ -576,7 +600,7 @@ class Harness:
         spec = self._judge_spec(item, system, bi, entry["answer_call_id"])
         for c in self.records.calls():
             if c.call_id.startswith(spec.prefix) and c.error_kind in HARD_STOP_KINDS:
-                raise HardStop(c.error_kind)  # D7(c): no further judge attempt on resume
+                raise self._hard_stop(c.error_kind)  # D7(c): no further judge attempt on resume
         prior_ok = sum(1 for c in self.records.calls()
                        if c.call_id.startswith(spec.prefix) and c.status == "ok")  # fmt: skip
         remaining = 1 + self.judge.parse_retries - prior_ok  # parse failures already spent
@@ -762,7 +786,7 @@ class Harness:
     def _run(self) -> int:
         for c in self.records.calls():  # a resume after a hard stop stops again, before any call
             if c.error_kind in HARD_STOP_KINDS:
-                raise HardStop(c.error_kind)
+                raise self._hard_stop(c.error_kind)
         p = self.plan()
         self.say(f"pre-run estimate: ${p['estimate_usd']:.2f} ({p['estimate_basis']})")
         self.say(f"worst case: ${p['worst_usd']:.2f} ({p['worst_basis']})")
@@ -857,7 +881,8 @@ def dry_run_transports() -> tuple[httpx.MockTransport, httpx.MockTransport]:
         return httpx.Response(200, json={
             "model": body["model"], "stop_reason": "end_turn",
             "content": [{"type": "text", "text": text}],
-            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "usage": {"input_tokens": 0, "output_tokens": 0, "service_tier": "standard",
+                      "inference_geo": "global"},
         })  # fmt: skip
 
     def openrouter(request: httpx.Request) -> httpx.Response:
