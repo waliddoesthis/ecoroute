@@ -675,8 +675,11 @@ class SpendGuard:
         self._flags: list[dict] = []
         self._stopped: str | None = None
         self._preflight: dict | None = None
-        self._inflight: dict[str, int] = {}  # reserved call id -> thread that reserved it
-        self._waiting: dict[int, int] = {}  # thread id -> reservations it is waiting to make
+        # Owners are per-thread token objects, never thread ids: an OS reuses the id of a
+        # thread that has ended (Linux does), and a reservation outlives the thread that made it.
+        self._tls = threading.local()
+        self._inflight: dict[str, object] = {}  # reserved call id -> token of its thread
+        self._waiting: dict[object, int] = {}  # thread token -> reservations it waits to make
         self._res_other = Decimal(0)  # reserved (in flight) worst cases, not OpenRouter
         self._res_openrouter = Decimal(0)
         self._path = Path(state_path) if state_path is not None else None
@@ -826,10 +829,18 @@ class SpendGuard:
                 self._res_other -= e.worst
         self._cond.notify_all()
 
-    def _live_inflight(self, me: int) -> bool:
+    def _owner(self) -> object:
+        """This thread's owner token: a fresh object per thread, kept alive by the guard while a
+        reservation or a wait refers to it, so it is never equal to another thread's token."""
+        token = getattr(self._tls, "token", None)
+        if token is None:
+            token = self._tls.token = object()
+        return token
+
+    def _live_inflight(self, me: object) -> bool:
         """True if some reservation in flight belongs to a thread that is neither this one nor
         waiting itself, so it can still settle and free room."""
-        return any(t != me and t not in self._waiting for t in self._inflight.values())
+        return any(t is not me and t not in self._waiting for t in self._inflight.values())
 
     def _entry(self, res: Reservation | str, want: str) -> tuple[str, _Entry]:
         cid = res.call_id if isinstance(res, Reservation) else res
@@ -859,7 +870,7 @@ class SpendGuard:
         worst = _up(_dec(usd, "worst_case_usd"))
         if worst <= 0:
             raise ValueError("worst_case_usd must be > 0")
-        me = threading.get_ident()
+        me = self._owner()
         add_or = worst if provider == "openrouter" else Decimal(0)
         add_other = worst - add_or
         with self._cond:

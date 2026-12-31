@@ -924,6 +924,46 @@ def test_all_threads_waiting_on_each_other_do_not_deadlock():
     assert all(isinstance(b.get("error"), SpendStop) for _, b in started)
 
 
+
+# ------------------------------------------------- CI fix: owners are not reusable thread ids
+
+
+@pytest.fixture
+def reused_thread_ids(monkeypatch):
+    """Every thread reports the same thread id to the guard, as Linux can when a thread has
+    ended and a new one starts: the guard must not take the new thread for the old one."""
+    import types
+
+    from ecoroute.m2 import billing
+
+    fake = types.SimpleNamespace(**{k: getattr(threading, k) for k in dir(threading)
+                                    if not k.startswith("__")})  # fmt: skip
+    fake.get_ident = lambda: 4242
+    monkeypatch.setattr(billing, "threading", fake)
+
+
+def test_waiter_with_the_id_of_an_ended_reserving_thread_still_waits(reused_thread_ids):
+    g = SpendGuard(1.0)
+    r1 = _reserved_elsewhere(g, "a1", 0.6)  # that thread has ended; its id is free again
+    t2, b2 = _start(lambda: g.reserve("b1", 0.6, provider="anthropic"))
+    _until(lambda: g.waiting == 1 or not t2.is_alive())
+    assert "error" not in b2 and not g.stopped  # old code: "no reservation in flight" stop
+    g.settle(r1, 0.1)
+    _join(t2)
+    assert "value" in b2 and g.status_of("b1") == "reserved"
+
+
+def test_same_thread_still_decides_at_once_with_reused_ids(reused_thread_ids):
+    g = SpendGuard(1.0)
+    g.reserve("a1", 0.6, provider="anthropic")
+    with pytest.raises(SpendStop) as stop:
+        g.reserve("b1", 0.6, provider="anthropic")
+    assert "no reservation in flight" in stop.value.reason
+
+
+def test_threads_waiting_on_each_other_do_not_deadlock_with_reused_ids(reused_thread_ids):
+    test_all_threads_waiting_on_each_other_do_not_deadlock()
+
 @pytest.mark.parametrize("provider", ["anthropic", "openrouter"])
 def test_parallel_workers_wait_and_never_exceed_the_cap(provider):
     # The dry run's shape: worst cases far above what is billed, many workers, a small cap.
