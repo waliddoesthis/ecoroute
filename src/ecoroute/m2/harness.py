@@ -71,6 +71,7 @@ from ecoroute.m2.billing import (
 )
 from ecoroute.m2.blinding import AnswerRef, make_blind_set, write_mapping
 from ecoroute.m2.clients import (
+    ANSWER_MAX_TOKENS,
     AUTO_MODEL,
     RETRY_AFTER_MAX_S,
     ClientError,
@@ -78,6 +79,8 @@ from ecoroute.m2.clients import (
     RequestRefused,
 )
 from ecoroute.m2.grading import (
+    JUDGE_MAX_TOKENS,
+    JUDGE_REASONING_MAX_TOKENS,
     BlindItem,
     JudgeSettings,
     grade,
@@ -134,8 +137,10 @@ ESTIMATE_BASIS = (
     "card fee as the guard counts it; code graded by tests ($0)"
 )
 WORST_BASIS = (
-    "estimate, worst case of the first attempt of every planned call: max_tokens output (chat "
-    "2,048 / code 4,096; judge 2,000 + 2,000 reasoning), input chars/4 x tokenizer ratio + "
+    "estimate, worst case of the first attempt of every planned call: max_tokens output, thinking "
+    f"included (D8: chat {ANSWER_MAX_TOKENS['chat']:,} / code {ANSWER_MAX_TOKENS['code']:,}; "
+    f"judge {JUDGE_MAX_TOKENS:,} + {JUDGE_REASONING_MAX_TOKENS:,} reasoning), input chars/4 x "
+    "tokenizer ratio + "
     f"{FRAMING_TOKENS} framing tokens (judge: ratio unknown, x1.0, answer counted at its "
     "max_tokens); each retry reserves its own worst case on top"
 )

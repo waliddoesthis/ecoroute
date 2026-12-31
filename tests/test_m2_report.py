@@ -335,3 +335,159 @@ def test_protocol_d8e_correction_note_and_sandbox_docstring():
     doc = (root / "scripts" / "m2_sandbox_check.py").read_text(encoding="utf-8")
     assert "with only the memory raised" not in doc
     assert "per-case timeout also raised to 60 s" in " ".join(doc.split())
+
+
+# ---------------------------------------------------------------- round 2, task 24b
+
+
+def test_worst_case_saving_is_labelled_an_estimate_with_its_baseline_never_measured(cfg):
+    calls, scores, rows = world(0.5, "smart")
+    calls.append(_timeout("chat-000", HAIKU, worst=0.005))  # the worst-case R is the larger one
+    rep = build(cfg, (calls, scores, rows))
+    chat = rep["endpoints"]["chat"]
+    rw = _row(chat, "fixed_router", chat["worst_case_estimate"]["rows"])["vs"][SONNET]["r"]
+    st = rep["statement"]
+    assert f"R = {rw:.3f}" in st  # the figure depends on the worst-case scenario
+    assert "Measured on" not in st and "measured saving" not in st
+    assert st.startswith("Overall PASS. Estimated on the chat test split")
+    base = rpt.system_label(SONNET, cfg)
+    assert f"an estimated saving of {1 - rw:.1%}" in st
+    assert f"with that baseline ({base})" in st and "Estimate, not measured" in st
+    md = rpt.render_markdown(rep)
+    assert st in md and "a measured saving" not in md
+    # No unconfirmed attempt: the billed figure is still called measured.
+    st = build(cfg, world(0.5, "smart"))["statement"]
+    assert "Measured on the chat test split" in st and "a measured saving of" in st
+
+
+def _linked_world():
+    """world() with each judge record linked to the answer it graded, and each judge
+    ScoreRecord to the judge reply that parsed (as the harness writes them)."""
+    calls, scores, rows = world(0.5, "smart", n_chat=10, n_code=4)
+    out = []
+    for c in calls:
+        if c.role == "judge":
+            m = c.call_id.split(":judge:")[1].rsplit(":", 1)[0]
+            c = dataclasses.replace(c, target_call_id=f"{c.item_id}:{m}:answer:1")
+        out.append(c)
+    sc = []
+    for s in scores:
+        if s.grader == "judge":
+            jid = f"{s.item_id}:{JUDGE}:judge:{s.model}:1" if s.model != AUTO else s.judge_call_id
+            s = dataclasses.replace(s, judge_call_id=jid)
+        sc.append(s)
+    return out, sc, rows
+
+
+def test_judge_replies_that_did_not_parse_are_counted_per_system_in_the_report(cfg):
+    calls, scores, rows = _linked_world()
+    assert set(rpt.judge_unparsed(calls, scores, "test").values()) == {0}
+    # Haiku on chat-001: 2 replies that did not parse (a round's first reply and its parse
+    # retry), then a later round whose reply parsed and is the one the ScoreRecord names.
+    jid = f"chat-001:{JUDGE}:judge:{HAIKU}:"
+    calls = [c for c in calls if not c.call_id.startswith(jid)]
+    for n in (1, 2, 3):
+        c = _call("chat-001", "chat", JUDGE, n, cost=0.02, tag=f":{HAIKU}")
+        calls.append(dataclasses.replace(c, target_call_id=f"chat-001:{HAIKU}:answer:1"))
+    scores = [dataclasses.replace(s, judge_call_id=f"{jid}3")
+              if (s.item_id, s.model, s.grader) == ("chat-001", HAIKU, "judge") else s
+              for s in scores]  # fmt: skip
+    # Opus on chat-002: one unparsed reply, and one HTTP error (no reply: not counted).
+    for n, st in ((2, "ok"), (3, "error")):
+        c = _call("chat-002", "chat", JUDGE, n, cost=0.02, tag=f":{OPUS}", status=st,
+                  http=529 if st == "error" else None, kind="http_529" if st == "error" else None)
+        calls.append(dataclasses.replace(c, target_call_id=f"chat-002:{OPUS}:answer:1"))
+    u = rpt.judge_unparsed(calls, scores, "test")
+    assert u == {AUTO: 0, HAIKU: 2, OPUS: 1, SONNET: 0}
+    assert rpt.judge_unparsed(calls, scores, "pilot") == {}  # per split
+    rep = build(cfg, (calls, scores, rows))
+    assert rep["counts"]["judge_unparsed"] == u
+    md = rpt.render_markdown(rep)
+    lab = rep["labels"]
+    line = next(x for x in md.splitlines() if x.startswith("- judge replies that did not parse"))
+    for m, n in u.items():
+        assert f"{lab[m]} {n}" in line
+    assert "per system" in line and "D15(d)" in line
+
+
+def test_main_report_passes_the_stage_guard_state_to_the_report(cfg, tmp_path, monkeypatch):
+    import json
+
+    from ecoroute.m2 import replay as rp_mod
+    from tests.test_m2_dryrun import m2_run
+
+    state = tmp_path / "main.json"
+    content = {"entries": {"m2-main-100:chat-010:openrouter/auto:answer:2":
+                           {"status": "settled", "billed": "0.003"}}}  # fmt: skip
+    state.write_text(json.dumps(content), encoding="utf-8")
+    seen = {}
+
+    def fake_report(*a, **kw):
+        seen.update(kw)
+        return {"endpoints": {"chat": {"outcome": "PASS"}, "code": {"outcome": "PASS"}},
+                "overall": "PASS"}  # fmt: skip
+
+    monkeypatch.setattr(rp_mod, "load_unchanged", lambda cfg, root: object())
+    monkeypatch.setattr(rp_mod, "load_params", lambda path: {})
+    monkeypatch.setattr(rpt, "report_from_run", fake_report)
+    md = m2_run.ROOT / "reports" / "x.md"
+    monkeypatch.setattr(rpt, "write_report", lambda *a, **k: (md, md.with_suffix(".json")))
+
+    class Guard:
+        def summary(self):
+            return {"spent_usd": 0.0, "held_usd": 0.0, "max_usd": 5.0}
+
+    code = m2_run._main_report(cfg, "main-100", tmp_path, [], {}, Guard(), state)
+    assert code == 0
+    assert seen["guard_state"] == content
+
+
+# ---------------------------------------------------------------- round 2, task 24c
+
+
+def _measured_only_as_not_measured(text):
+    low = text.lower()
+    return low.count("measured") == low.count("not measured")
+
+
+def test_zero_scenario_saving_quoted_is_an_estimate_with_its_baseline_never_measured(cfg):
+    calls, scores, rows = world(0.5, "smart")
+    # Unconfirmed attempt on the F* baseline: its worst case lowers R, so the $0 scenario's R is
+    # the larger one and is quoted; it rests on the attempt being $0, an assumption.
+    calls.append(_timeout("chat-000", SONNET, worst=0.005))
+    rep = build(cfg, (calls, scores, rows))
+    chat = rep["endpoints"]["chat"]
+    assert chat["scenarios_differ"] is True and rep["overall"] == "PASS"
+    rz = _row(chat, "fixed_router")["vs"][SONNET]["r"]
+    rw = _row(chat, "fixed_router", chat["worst_case_estimate"]["rows"])["vs"][SONNET]["r"]
+    assert rz > rw
+    st = rep["statement"]
+    assert f"R = {rz:.3f}" in st and f"R = {rw:.3f}" not in st
+    assert st.startswith("Overall PASS. Estimated on the chat test split (the $0 scenario")
+    base = rpt.system_label(SONNET, cfg)
+    assert f"an estimated saving of {1 - rz:.1%}" in st and f"with that baseline ({base})" in st
+    assert "Estimate, not measured" in st and "at $0, an assumption" in st
+    assert _measured_only_as_not_measured(st)
+    assert st in rpt.render_markdown(rep)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [("chat-000", SONNET, 0.005)],  # $0 scenario quoted
+        [("chat-000", HAIKU, 0.005)],  # worst-case scenario quoted
+        [("chat-000", SONNET, 0.0)],  # unconfirmed, but both scenarios identical
+        [("code-000", SONNET, 0.005)],  # unconfirmed on code only
+        [("chat-001", HAIKU, 0.002), ("chat-002", SONNET, 0.002)],
+    ],
+)
+def test_any_unconfirmed_attempt_statement_never_says_measured(cfg, extra):
+    calls, scores, rows = world(0.5, "smart")
+    for item, model, worst in extra:
+        calls.append(_timeout(item, model, worst=worst))
+    rep = build(cfg, (calls, scores, rows))
+    assert sum(v["attempts"] for v in rep["counts"]["unconfirmed"].values()) > 0
+    assert rep["overall"] == "PASS"  # the branch that quotes a figure
+    st = rep["statement"]
+    assert "R = " in st and "estimated saving" in st
+    assert _measured_only_as_not_measured(st), st
