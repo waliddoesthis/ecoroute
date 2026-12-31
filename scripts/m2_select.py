@@ -1,21 +1,25 @@
 """Milestone 2: select the items, check overlap, and write the seeded split (no paid call).
 
     python scripts/m2_select.py --endpoint chat --out reports/m2/manifest.json
-    python scripts/m2_select.py --endpoint code --out reports/m2/manifest.json   # once chosen
+    HF_HUB_OFFLINE=1 python scripts/m2_select.py --endpoint code --out reports/m2/manifest-code.json
 
-Downloads (free, ungated, from huggingface.co): WildChat-1M ~3.4 GB; reference sets SPROUT
-~0.6 GB, BigCodeBench ~2 MB, RouterArena ~4 MB; MBPP+ ~1 MB or LiveCodeBench ~4.5 GB. The
-models BAAI/bge-small-en-v1.5 and the PII NER model are downloaded on first use.
+Downloads (free, ungated, from huggingface.co; none with HF_HUB_OFFLINE=1 and a filled cache):
+WildChat-1M ~3.4 GB; reference sets SPROUT ~0.6 GB, BigCodeBench ~2 MB, RouterArena ~4 MB;
+MBPP+ ~1 MB or LiveCodeBench ~4.5 GB. The models BAAI/bge-small-en-v1.5 and the PII NER model
+are downloaded on first use.
 
 Writes, per endpoint:
-- reports/m2/manifest.json: ids, sha256 of the exact text sent, split, counts, licence (no text);
-- reports/m2/overlap_<endpoint>.json: overlap drops by method and source (ids and scores only);
-- data/m2/cache/<endpoint>_items.jsonl: the selected texts (gitignored, never committed).
+- the manifest (default: paths.manifest for chat, paths.manifest_code for code, D13): ids,
+  sha256 of the exact text sent, split, counts, licence (no text, no reference code);
+- overlap_<endpoint>.json next to it: overlap drops by method and source (ids and scores only);
+- <cache>/<endpoint>_items.jsonl: the selected texts and, for code, the hidden tests and the
+  reference solution (private.reference_code), gitignored, never committed.
 NER and embedding results are cached under data/m2/cache/, so an interrupted run resumes.
 
-The code endpoint is refused while datasets.code.name is null in configs/m2.yaml (the user
-chooses mbppplus or livecodebench before the pilot). A committed endpoint section is never
-replaced by a different one.
+An existing file under reports/ is never written or changed: if the rebuilt content differs
+from it, the run is refused (exit 2) before anything is written; an identical rebuild leaves it
+untouched. A cache directory under reports/ is refused (exit 2) before anything is fetched.
+The code endpoint is refused while datasets.code.name is null in configs/m2.yaml.
 """
 
 from __future__ import annotations
@@ -32,6 +36,32 @@ from ecoroute.m2 import datasets as ds
 from ecoroute.m2.schema import load_config
 
 ROOT = Path(__file__).resolve().parent.parent
+# The committed reports: an existing file here is never written or changed (patchable in tests).
+REPORTS_ROOT = ROOT / "reports"
+
+
+def under_reports(path: Path) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(Path(REPORTS_ROOT).resolve())
+    except OSError:
+        return True  # cannot tell: treat as protected
+
+
+def protected_change(path: Path, content: str) -> bool:
+    """True if writing `content` to `path` would write or change an existing file under
+    reports/ (an identical rebuild is not a change and is not written)."""
+    if not path.exists() or not under_reports(path):
+        return False
+    return path.read_text(encoding="utf-8") != content
+
+
+def write_unless_same(path: Path, content: str) -> bool:
+    """Write `content` unless the file already holds exactly it. True if written."""
+    if path.exists() and path.read_text(encoding="utf-8") == content:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+    return True
 
 
 def log(msg: str) -> None:
@@ -115,15 +145,30 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--endpoint", choices=["chat", "code", "all"], default="all")
     p.add_argument("--config", type=Path, default=ROOT / "configs/m2.yaml")
-    p.add_argument("--out", type=Path, default=None, help="manifest (default: paths.manifest)")
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="manifest of the one --endpoint (default: paths.manifest "
+        "for chat, paths.manifest_code for code)",
+    )
     p.add_argument("--cache", type=Path, default=None, help="local cache (default: paths.cache)")
     p.add_argument("--ner-batch", type=int, default=32)
     args = p.parse_args()
 
     cfg = load_config(args.config)
-    out = args.out or ROOT / cfg["paths"]["manifest"]
     cache = args.cache or ROOT / cfg["paths"]["cache"]
     endpoints = ["chat", "code"] if args.endpoint == "all" else [args.endpoint]
+    if args.out is not None and len(endpoints) > 1:
+        print("refused: --out needs one --endpoint (chat and code have their own manifest files)",
+              file=sys.stderr)  # fmt: skip
+        return 2
+    default_out = {"chat": cfg["paths"]["manifest"], "code": cfg["paths"]["manifest_code"]}
+    outs = {ep: args.out or ROOT / default_out[ep] for ep in endpoints}
+    if under_reports(cache):
+        print("refused: the cache holds prompt text and must never be under reports/",
+              file=sys.stderr)  # fmt: skip
+        return 2
     if "code" in endpoints:
         try:
             ds.code_dataset_name(cfg)
@@ -141,8 +186,9 @@ def main() -> int:
     index = ds.OverlapIndex(refs, ov_cfg["ngram"], make_embedder(ov_cfg["embed_model"], cache))
     ner_check = make_ner_check(cache, args.ner_batch)
 
-    manifest = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
     for endpoint in endpoints:
+        out = outs[endpoint]
+        manifest = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         sel = ds.Selection()
         if endpoint == "chat":
             chat = cfg["datasets"]["chat"]
@@ -190,9 +236,11 @@ def main() -> int:
         )
         section = ds.endpoint_manifest(dataset, sel, assigned, filters, seed, order_pos)
         chosen = [it for it in sel.items if it.item_id in {a[0] for a in assigned}]
-        problems = ds.manifest_text_problems(
-            {"endpoints": {endpoint: section}}, [it.text for it in chosen]
-        )
+        secret = [it.text for it in chosen]
+        secret += [
+            it.private["reference_code"] for it in chosen if it.private.get("reference_code")
+        ]
+        problems = ds.manifest_text_problems({"endpoints": {endpoint: section}}, secret)
         if problems:
             print("refused: " + "; ".join(problems), file=sys.stderr)
             return 1
@@ -205,12 +253,7 @@ def main() -> int:
         except ValueError as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps(manifest, indent=1, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        manifest_text = json.dumps(manifest, indent=1, ensure_ascii=False) + "\n"
         report = {
             "endpoint": endpoint,
             "dataset": dataset,
@@ -231,7 +274,23 @@ def main() -> int:
             "hits": sel.overlap_hits,
         }  # fmt: skip
         rpath = out.parent / f"overlap_{endpoint}.json"
-        rpath.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8", newline="\n")
+        report_text = json.dumps(report, indent=1) + "\n"
+        changed = [str(p) for p, t in ((out, manifest_text), (rpath, report_text))
+                   if protected_change(p, t)]  # fmt: skip
+        if changed:
+            print(
+                f"refused: would write or change existing file(s) under reports/: "
+                f"{', '.join(changed)} (committed files are never changed; write the {endpoint} "
+                "split to a new file)",
+                file=sys.stderr,
+            )
+            return 2
+        written = []
+        for p, t in ((out, manifest_text), (rpath, report_text)):
+            if write_unless_same(p, t):
+                written.append(str(p))
+            else:
+                print(f"unchanged: {p} (identical rebuild, not written)")
         ds.write_cache(cache / f"{endpoint}_items.jsonl", chosen, assigned)
 
         c = section["counts"]
@@ -243,7 +302,7 @@ def main() -> int:
             print(f"  dropped {reason}: {n:,}")
         print(f"{endpoint}: pilot {c['pilot']}, tuning {c['tuning']}, test {c['test_order']}")
         print(f"{endpoint}: overlap after filtering: {sum(after.values())}")
-        print(f"wrote {out}, {rpath} and {cache / f'{endpoint}_items.jsonl'}")
+        print(f"wrote {', '.join([*written, str(cache / f'{endpoint}_items.jsonl')])}")
     return 0
 
 

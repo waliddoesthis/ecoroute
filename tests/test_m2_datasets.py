@@ -376,9 +376,14 @@ def test_committed_split_files_contain_no_prompt_text():
     texts = []
     for f in cache.glob("*_items.jsonl") if cache.exists() else []:
         texts += [json.loads(x)["text"] for x in f.read_text(encoding="utf-8").splitlines()]
+        # The code cache also holds the reference solutions (private.reference_code).
+        for x in f.read_text(encoding="utf-8").splitlines():
+            ref = (json.loads(x).get("private") or {}).get("reference_code")
+            if ref:
+                texts.append(ref)
     for f in files:
         data = json.loads(f.read_text(encoding="utf-8"))
-        if f.name == "manifest.json":
+        if f.name in ("manifest.json", "manifest-code.json"):
             assert ds.manifest_text_problems(data, texts) == []
             for sec in data["endpoints"].values():
                 assert all(len(json.dumps(r)) < 300 for r in sec["items"])
@@ -494,9 +499,171 @@ def test_mbppplus_loader():
     assert "assert similar_elements((1,), (1,)) == (1,)" in items[0].text
     assert "assert 1" not in items[0].text  # only the first test is shown
     assert items[1].private["test"] == "hidden" and items[1].private["test_imports"]
+    # The reference solution is kept only in private (local cache), never in the text or meta.
+    assert items[0].private["reference_code"] == "def similar_elements(a, b): ..."
+    assert items[1].private["reference_code"] == "def is_not_prime(n): ..."
+    for it, r in zip(items, MBPP_ROWS):
+        assert r["code"] not in it.text and it.meta == {"task_id": r["task_id"]}
     cfg = {"datasets": {"code": {"name": "mbppplus", "choices": {"mbppplus": {}}}}}
     sel = ds.Selection()
     assert len(ds.code_items(cfg, MBPP_ROWS, sel)) == 2 and sel.candidates == 2
+
+
+def mbpp_rows(n=130):
+    rows = [
+        {"task_id": i, "prompt": f"Write a function f{i} that returns item number {i} of a list.",
+         "code": f"def f{i}(xs):\n    return xs[{i}]  # fixture reference solution number {i:04d}",
+         "source_file": "x", "test_imports": [],
+         "test_list": [f"assert f{i}(list(range({i + 1}))) == {i}"],
+         "test": f"def check(candidate):\n    assert candidate(list(range({i + 2}))) == {i}"}
+        for i in range(1, n + 1)
+    ]  # fmt: skip
+    rows.append(dict(rows[0]))  # the same task twice: one is dropped as a duplicate
+    return rows
+
+
+def code_select(monkeypatch, tmp_path, argv_extra=()):
+    """m2_select with fake downloads, embedder and NER; ROOT and REPORTS_ROOT are tmp stand-ins,
+    so nothing can reach the repo's reports/ or data/."""
+    m2_select = select_script()
+    monkeypatch.setattr(m2_select, "ROOT", tmp_path)
+    monkeypatch.setattr(m2_select, "REPORTS_ROOT", tmp_path / "reports")
+    monkeypatch.setattr(ds, "fetch_reference_texts", lambda: (REFS, {"SPROUT": "fixture"}))
+    monkeypatch.setattr(ds, "fetch_wildchat_rows", lambda: pytest.fail("chat is not fetched"))
+    monkeypatch.setattr(ds, "CODE_FETCHERS", {"mbppplus": lambda: (mbpp_rows(), "rev0")})
+    monkeypatch.setattr(m2_select, "make_embedder", lambda model, cache: fake_embed)
+    monkeypatch.setattr(ds, "NERLayer", lambda **kw: NERLayer(tagger=fake_tagger))
+    argv = ["m2_select.py", "--endpoint", "code", "--config", str(ROOT / "configs/m2.yaml"),
+            "--cache", str(tmp_path / "data/m2/cache"), *argv_extra]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    return m2_select
+
+
+def fake_chat_reports(tmp_path):
+    """Stand-ins for the committed chat files; returns {path: bytes}."""
+    m2 = tmp_path / "reports/m2"
+    m2.mkdir(parents=True)
+    files = {m2 / "manifest.json": b'{"endpoints": {"chat": {"items": []}}}\n',
+             m2 / "overlap_chat.json": b'{"endpoint": "chat"}\n'}  # fmt: skip
+    for p, b in files.items():
+        p.write_bytes(b)
+    return files
+
+
+def test_select_script_builds_the_code_split_in_its_own_file(monkeypatch, capsys, tmp_path):
+    """D13: the code split goes to the new paths.manifest_code; the chat files are not touched;
+    the reference solutions stay in the local cache only."""
+    chat_files = fake_chat_reports(tmp_path)
+    m2_select = code_select(monkeypatch, tmp_path)
+    assert m2_select.main() == 0
+    printed = capsys.readouterr().out
+    assert "code: pilot 3, tuning 20, test 100" in printed
+    assert "code: overlap after filtering: 0" in printed
+    assert all(p.read_bytes() == b for p, b in chat_files.items())
+    out = tmp_path / "reports/m2/manifest-code.json"
+    manifest = json.loads(out.read_text(encoding="utf-8"))
+    assert list(manifest["endpoints"]) == ["code"]
+    sec = manifest["endpoints"]["code"]
+    assert sec["counts"]["candidates"] == 131 and sec["counts"]["dropped"]["duplicate_id"] == 1
+    assert len(sec["items"]) == 123 and sec["dataset"]["revision"] == "rev0"
+    rows = mbpp_rows()
+    secret = [ds.mbppplus_text(r["prompt"], r["test_list"][0]) for r in rows]
+    secret += [r["code"] for r in rows] + [r["test"] for r in rows]
+    assert ds.manifest_text_problems(manifest, secret) == []
+    blob = out.read_text(encoding="utf-8") + (out.parent / "overlap_code.json").read_text(
+        encoding="utf-8"
+    )
+    assert "fixture reference solution" not in blob and "def f1(" not in blob
+    report = json.loads((out.parent / "overlap_code.json").read_text(encoding="utf-8"))
+    assert report["overlap_after_filtering"] == {"exact": 0, "ngram": 0, "embedding": 0}
+    cached = [json.loads(x) for x in (tmp_path / "data/m2/cache/code_items.jsonl")
+              .read_text(encoding="utf-8").splitlines()]  # fmt: skip
+    by_task = {r["task_id"]: r for r in rows}
+    assert len(cached) == 123
+    for c in cached:
+        assert c["private"]["reference_code"] == by_task[c["meta"]["task_id"]]["code"]
+    # load_manifests: chat from paths.manifest plus code from paths.manifest_code.
+    cfg = load_config(ROOT / "configs/m2.yaml")
+    both = ds.load_manifests(cfg, tmp_path)
+    assert list(both["endpoints"]) == ["chat", "code"]
+    assert both["endpoints"]["code"] == sec
+    # An identical rebuild changes nothing (the file is not even rewritten).
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.parent.iterdir()}
+    assert m2_select.main() == 0
+    assert "unchanged:" in capsys.readouterr().out
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("target", ["manifest.json", "manifest-code.json", "overlap_code.json"])
+def test_select_script_refuses_to_change_an_existing_report(monkeypatch, capsys, tmp_path,
+                                                            target):  # fmt: skip
+    """An existing file under reports/ is never written or changed: exit 2, nothing written."""
+    chat_files = fake_chat_reports(tmp_path)
+    m2 = tmp_path / "reports/m2"
+    if target != "manifest.json":
+        chat_files[m2 / target] = b'{"something": "else"}\n'
+        (m2 / target).write_bytes(chat_files[m2 / target])
+    out = m2 / ("manifest.json" if target == "manifest.json" else "manifest-code.json")
+    m2_select = code_select(monkeypatch, tmp_path, ["--out", str(out)])
+    assert m2_select.main() == 2
+    assert "refused: would write or change existing file(s) under reports/" in (
+        capsys.readouterr().err
+    )
+    assert sorted(m2.iterdir()) == sorted(chat_files)
+    assert all(p.read_bytes() == b for p, b in chat_files.items())
+    assert not (tmp_path / "data/m2/cache/code_items.jsonl").exists()
+
+
+def test_select_script_refuses_a_cache_under_reports_and_out_for_two_endpoints(
+    monkeypatch, capsys, tmp_path
+):
+    m2_select = code_select(monkeypatch, tmp_path)
+    monkeypatch.setattr(ds, "fetch_reference_texts", lambda: pytest.fail("nothing is fetched"))
+    config = ["--config", str(ROOT / "configs/m2.yaml")]
+    argv = ["m2_select.py", "--endpoint", "code", *config,
+            "--cache", str(tmp_path / "reports/m2/c")]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    assert m2_select.main() == 2
+    assert "never be under reports/" in capsys.readouterr().err
+    argv = ["m2_select.py", "--endpoint", "all", "--out", str(tmp_path / "x.json"), *config,
+            "--cache", str(tmp_path / "data/m2/cache")]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    assert m2_select.main() == 2
+    assert "--out needs one --endpoint" in capsys.readouterr().err
+    assert not (tmp_path / "reports").exists() and not (tmp_path / "x.json").exists()
+
+
+def test_load_manifests_reads_both_files_and_refuses_a_duplicate_endpoint(tmp_path):
+    cfg = {"paths": {"manifest": "r/manifest.json", "manifest_code": "r/manifest-code.json"}}
+    (tmp_path / "r").mkdir()
+    assert ds.load_manifests(cfg, tmp_path)["endpoints"] == {}
+    chat = {"endpoints": {"chat": {"items": [{"id": "a"}]}}}
+    (tmp_path / "r/manifest.json").write_text(json.dumps(chat), encoding="utf-8")
+    assert ds.load_manifests(cfg, tmp_path)["endpoints"] == chat["endpoints"]
+    code = {"endpoints": {"code": {"items": [{"id": "mbppplus/2"}]}}}
+    (tmp_path / "r/manifest-code.json").write_text(json.dumps(code), encoding="utf-8")
+    got = ds.load_manifests(cfg, tmp_path)
+    assert got["endpoints"] == {**chat["endpoints"], **code["endpoints"]}
+    assert got["manifest_version"] == ds.MANIFEST_VERSION
+    dup = {"endpoints": {"chat": {"items": []}, "code": code["endpoints"]["code"]}}
+    (tmp_path / "r/manifest-code.json").write_text(json.dumps(dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="chat split is in both"):
+        ds.load_manifests(cfg, tmp_path)
+
+
+def test_committed_manifests_load_together():
+    """The real committed files: chat and code, one endpoint each, no id shared."""
+    cfg = load_config(ROOT / "configs/m2.yaml")
+    both = ds.load_manifests(cfg, ROOT)
+    assert set(both["endpoints"]) <= {"chat", "code"} and "chat" in both["endpoints"]
+    if (ROOT / cfg["paths"]["manifest_code"]).exists():
+        code = both["endpoints"]["code"]
+        c = code["counts"]
+        assert (c["pilot"], c["tuning"], c["test_order"]) == (3, 20, 100)
+        assert code["dataset"]["name"] == "evalplus/mbppplus"
+        assert all(r["id"].startswith("mbppplus/") for r in code["items"])
+        ids = [r["id"] for sec in both["endpoints"].values() for r in sec["items"]]
+        assert len(ids) == len(set(ids))
 
 
 def lcb_blob(obj):

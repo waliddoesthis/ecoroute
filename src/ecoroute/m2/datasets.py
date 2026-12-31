@@ -5,7 +5,8 @@ code is in the fetch_* functions, which scripts/m2_select.py calls.
 
 - Chat: WildChat-1M first user turns (wildchat_items), dropped by reason in a fixed order.
 - Code: loaders for MBPP+ and LiveCodeBench (mbppplus_items, livecodebench_items). Which one is
-  used is the user's choice (datasets.code.name); code_items() refuses while it is null.
+  used is the user's choice (datasets.code.name, mbppplus since D13); code_items() refuses while
+  it is null. MBPP+'s reference solution is kept only in Item.private (local cache).
 - Overlap with the router's training and evaluation data (SPROUT, BigCodeBench instruct v0.1.4,
   RouterArena), loaded with the converters in ecoroute.data: exact hash of the normalised text,
   word 8-gram Jaccard and bge-small cosine, each "dropped at >= threshold".
@@ -16,6 +17,8 @@ code is in the fetch_* functions, which scripts/m2_select.py calls.
 
 Nothing here writes prompt text anywhere but the local cache (data/m2/, gitignored). The manifest
 holds ids, sha256 of the exact text sent, split, counts and licence only (manifest_has_no_text).
+The chat split is in reports/m2/manifest.json, the code split in reports/m2/manifest-code.json
+(D13); load_manifests() reads both.
 """
 
 from __future__ import annotations
@@ -263,10 +266,14 @@ def mbppplus_items(rows: Iterable[Mapping]) -> list[Item]:
                 endpoint="code",
                 text=mbppplus_text(r["prompt"], tests[0]),
                 meta={"task_id": int(r["task_id"])},
+                # The reference solution is kept only here, in the gitignored local cache, so
+                # the sandbox can check that each selected task's reference passes (D13). It is
+                # never part of the text sent, the meta or any committed file.
                 private={
                     "test": r["test"],
                     "test_list": tests,
                     "test_imports": list(r.get("test_imports") or []),
+                    "reference_code": str(r["code"]),
                 },
             )
         )
@@ -830,6 +837,34 @@ def manifest_text_problems(manifest: Mapping, texts: Iterable[str] = ()) -> list
             problems.append("a prompt text appears in the manifest")
             break
     return problems
+
+
+def load_manifests(cfg: Mapping, root: str | Path) -> dict:
+    """The committed splits as one manifest: the chat split (paths.manifest) plus the code split
+    (paths.manifest_code, D13). A file that does not exist is skipped. An endpoint found in both
+    files is refused: each endpoint's split is pre-registered in exactly one file."""
+    root = Path(root)
+    endpoints: dict[str, Any] = {}
+    owner: dict[str, str] = {}
+    for key in ("manifest", "manifest_code"):
+        rel = cfg["paths"][key]
+        path = root / rel
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for ep, sec in (data.get("endpoints") or {}).items():
+            if ep in endpoints:
+                raise ValueError(
+                    f"the {ep} split is in both {owner[ep]} and {rel}; each endpoint is "
+                    "pre-registered in one manifest file only"
+                )
+            endpoints[ep] = sec
+            owner[ep] = rel
+    return {
+        "manifest_version": MANIFEST_VERSION,
+        "protocol": "docs/m2-protocol.md",
+        "endpoints": dict(sorted(endpoints.items())),
+    }
 
 
 def write_cache(
