@@ -22,7 +22,9 @@ nothing (exit 4) without --approve-preflight. Any error stops it (exit 5, no pas
 pass is recorded in the --state file, bound to the current protocol, config, catalog and probe
 hashes. --pilot, --tune and --main refuse (exit 4) unless their --state holds that pass.
 --dry-run uses fake providers end to end ($0) and reads no key: the preflight on the fakes
-(recorded in the dry run's own guard state, which then gates the fake stages), a fake tuning stage, the real
+(recorded, marked as a dry run, in the dry run's own fresh guard state in its records directory,
+which then gates the fake stages; --state is refused with --dry-run, exit 2, and a real stage
+refuses, exit 2, a state file holding a dry-run preflight record), a fake tuning stage, the real
 tuner on its records (with a stand-in router: the real decision code, synthetic predictions), a
 fake pilot-split stage standing in for the test split, the offline replay of both routers and the
 report (ecoroute.m2.report), all under the records directory (default data/m2/dryrun/<stamp>/,
@@ -140,7 +142,14 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
     if why:
         print(f"refused: {why}")
         return hs.EXIT_USAGE
-    state = args.state or out / "guard_state.json"
+    if args.state is not None:  # a dry-run pass must never land in a real stage's state file
+        print("refused: --state is not allowed with --dry-run: the dry run only ever uses its "
+              "own fresh state in its records directory")  # fmt: skip
+        return hs.EXIT_USAGE
+    state = out / "guard_state.json"
+    if state.exists():
+        print(f"refused: {state} already exists: a dry run starts from a fresh state")
+        return hs.EXIT_USAGE
     try:  # no credit purchase in a dry run: no card fee
         guard = SpendGuard(args.max_usd, state, openrouter_fee_rate=0, openrouter_fee_min_usd=0)
     except SpendCapError as err:
@@ -167,7 +176,7 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
         return code
     from ecoroute.m2 import preflight as pf
 
-    if not guard.preflight_passed(pf.preflight_key(cfg, ROOT, args.config)):  # the D11 gate
+    if not guard.preflight_passed(pf.preflight_key(cfg, ROOT, args.config, dry_run=True)):
         print("refused: no passing preflight in the dry run's guard state")
         return hs.EXIT_REFUSED
     tune_items, items = rpt.dry_run_tuning_items(), hs.dry_run_items()
@@ -214,7 +223,7 @@ def _run_preflight(args: argparse.Namespace, cfg: dict, guard, out: Path, anthro
     from ecoroute.m2 import preflight as pf
 
     probes = pf.build_probes(cfg)
-    key = pf.preflight_key(cfg, ROOT, args.config, probes)
+    key = pf.preflight_key(cfg, ROOT, args.config, probes, dry_run=dry_run)
     p = pf.plan(probes, *_fee_settings(cfg, dry_run))
     pf.print_plan(p, args.max_usd, guard.summary()["remaining_usd"])
     return pf.Preflight(cfg, guard, anthropic=anthropic, openrouter=openrouter, key=key,
@@ -338,6 +347,10 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     why = output_refusal(out, args.state)  # answer text never leaves the gitignored data/m2/
     if why:
         print(f"refused: {why}")
+        return hs.EXIT_USAGE
+    if pf.dry_run_in_state(args.state):
+        print(f"refused: {args.state} holds a dry-run preflight record: a real stage never uses "
+              "a dry run's state")  # fmt: skip
         return hs.EXIT_USAGE
     blockers = hs.stage_blockers(cfg, stage, args.size)
     if stage in cfg["preflight"]["required_for"] and pf.passed_in_state(

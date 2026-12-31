@@ -551,3 +551,103 @@ def test_dry_run_runs_the_preflight_on_the_fakes_at_zero(tmp_path, monkeypatch, 
     data = json.loads((out_dir / "guard_state.json").read_text(encoding="utf-8"))
     assert data["preflight"]["invalidated"] is None and len(data["preflight"]["probes"]) == 5
     assert all(p["cost_usd"] == 0 for p in data["preflight"]["probes"].values())
+
+
+# ---------------------------------------------------------------- a dry run never opens a stage
+
+
+@pytest.mark.parametrize("state", ["data/m2/guard/pilot.json", "elsewhere.json"])
+def test_cli_refuses_state_with_dry_run(tmp_path, monkeypatch, capsys, state):
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path)
+    target = tmp_path / state
+    env = SpyEnv()
+    code = m2_run.main(["--dry-run", "--max-usd", "50", "--state", str(target), "--data-dir",
+                        str(tmp_path / "d")], environ=env)  # fmt: skip
+    assert code == 2 and env.read == []
+    assert "--state is not allowed with --dry-run" in capsys.readouterr().out
+    assert not target.exists() and not (tmp_path / "d").exists()
+
+
+def test_dry_run_refuses_a_state_that_is_not_fresh(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path)
+    out_dir = tmp_path / "d"
+    out_dir.mkdir()
+    (out_dir / "guard_state.json").write_text("{}", encoding="utf-8")
+    code = m2_run.main(["--dry-run", "--max-usd", "1", "--data-dir", str(out_dir)],
+                       environ=SpyEnv())  # fmt: skip
+    assert code == 2 and "fresh state" in capsys.readouterr().out
+    assert (out_dir / "guard_state.json").read_text(encoding="utf-8") == "{}"
+
+
+def _real_stage_argvs(state, tmp_path):
+    common = ["--max-usd", "50", "--state", str(state), "--data-dir", str(tmp_path / "stage")]
+    return [["--pilot", *common], ["--tune", *common], ["--main", "--size", "100", *common],
+            ["--preflight", "--approve-preflight", *common]]  # fmt: skip
+
+
+def test_a_dry_run_pass_planted_in_a_real_state_never_opens_a_stage(cfg, tmp_path, monkeypatch,
+                                                                    capsys):  # fmt: skip
+    # The config has the real slugs (fakes.CLAUDE_SLUGS), so a dry-run key without its marker
+    # would equal the real key: the marker and the refusal are what keep the gate shut.
+    monkeypatch.setattr(m2_schema, "load_config", lambda *a, **k: copy.deepcopy(cfg))
+    monkeypatch.setattr(m2_run, "ANSWER_ROOT", tmp_path)
+    out_dir = tmp_path / "d"
+    code = m2_run.main(["--dry-run", "--max-usd", "50", "--data-dir", str(out_dir)],
+                       environ=SpyEnv())  # fmt: skip
+    assert code == 0, capsys.readouterr().out
+    capsys.readouterr()
+    dry = out_dir / "guard_state.json"
+    data = json.loads(dry.read_text(encoding="utf-8"))
+    rec = data["preflight"]
+    real_key = pf.preflight_key(cfg, ROOT, CONFIG)
+    assert rec["key"][pf.DRY_RUN_KEY_NAME] == pf.DRY_RUN_KEY_MARK and rec["invalidated"] is None
+    assert pf.DRY_RUN_KEY_NAME not in real_key
+    assert {k: v for k, v in rec["key"].items() if k != pf.DRY_RUN_KEY_NAME} == real_key
+    assert pf.dry_run_in_state(dry) and not pf.passed_in_state(dry, real_key)
+    # the dry-run key itself never counts for passed_in_state (only real stages call it)
+    assert not pf.passed_in_state(dry, rec["key"])
+
+    # planted in a stage's own state file: every real stage refuses (exit 2) before anything
+    state = tmp_path / "pilot.json"
+    state.write_text(dry.read_text(encoding="utf-8"), encoding="utf-8")
+    before = state.read_bytes()
+    for argv in _real_stage_argvs(state, tmp_path):
+        env = SpyEnv(ANTHROPIC_API_KEY=FAKE_KEYS[0], OPENROUTER_API_KEY=FAKE_KEYS[1])
+        assert m2_run.main(argv, environ=env) == hs.EXIT_USAGE, argv
+        out = capsys.readouterr().out
+        assert "dry-run preflight record" in out and env.read == []
+    assert state.read_bytes() == before
+
+    # an invalidated dry-run record is refused the same way
+    data["preflight"]["invalidated"] = "hard_http_400"
+    state.write_text(json.dumps(data), encoding="utf-8")
+    assert pf.dry_run_in_state(state)
+    assert m2_run.main(_real_stage_argvs(state, tmp_path)[0], environ=SpyEnv()) == hs.EXIT_USAGE
+
+
+def test_passed_in_state_rejects_a_dry_run_record_even_with_a_matching_key(cfg, tmp_path):
+    state = tmp_path / "pilot.json"
+    run, guard, *_ = make(cfg, state)
+    assert run.run() == pf.EXIT_OK
+    key = pf.preflight_key(cfg, ROOT, CONFIG)
+    assert pf.passed_in_state(state, key) and not pf.dry_run_in_state(state)
+    rec = guard.preflight()
+    rec["key"] = {**rec["key"], pf.DRY_RUN_KEY_NAME: pf.DRY_RUN_KEY_MARK}
+    guard.record_preflight(rec)
+    assert pf.dry_run_in_state(state)
+    assert not pf.passed_in_state(state, key)
+    assert not pf.passed_in_state(state, rec["key"])
+
+
+def test_the_dry_run_marker_must_match_the_run(cfg, tmp_path):
+    lines: list[str] = []
+    marked = pf.preflight_key(cfg, ROOT, CONFIG, dry_run=True)
+    run, guard, sa, so, *_ = make(cfg, tmp_path / "a.json", key=marked, lines=lines)
+    assert run.run() == pf.EXIT_REFUSED and guard.preflight() is None
+    assert sa.requests == [] and so.requests == [] and "dry-run marker" in lines[-1]
+
+    plain = pf.preflight_key(cfg, ROOT, CONFIG)
+    run, guard, sa, so, *_ = make(cfg, tmp_path / "b.json", key=plain, lines=lines)
+    run.dry_run = True
+    assert run.run() == pf.EXIT_REFUSED and guard.preflight() is None
+    assert sa.requests == [] and so.requests == []

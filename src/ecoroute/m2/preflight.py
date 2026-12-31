@@ -174,10 +174,18 @@ def _canon(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
+# A dry-run pass (strict fakes, $0) carries this extra key component, so its key can never
+# equal a real stage's key, and a real stage refuses any state file holding such a record.
+DRY_RUN_KEY_NAME = "dry_run"
+DRY_RUN_KEY_MARK = hashlib.sha256(b"ecoroute-m2-preflight-dry-run-not-a-pass").hexdigest()
+
+
 def preflight_key(cfg: Mapping[str, Any], root: str | Path, config_path: str | Path,
-                  probes: list[Probe] | None = None) -> dict[str, str]:  # fmt: skip
+                  probes: list[Probe] | None = None, *, dry_run: bool = False
+                  ) -> dict[str, str]:  # fmt: skip
     """The key a pass is bound to: sha256 of the protocol document, of the config file, of each
-    catalog entry of the three models and of the five probe bodies with the API version."""
+    catalog entry of the three models and of the five probe bodies with the API version. A dry
+    run's key also carries the DRY_RUN_KEY_NAME marker (real stages never accept it)."""
     probes = build_probes(cfg) if probes is None else probes
     key = {
         "protocol": _sha((Path(root) / cfg["protocol_doc"]).read_bytes()),
@@ -186,7 +194,15 @@ def preflight_key(cfg: Mapping[str, Any], root: str | Path, config_path: str | P
     for name in cfg["models"]:
         key[f"catalog.{name}"] = _sha(_canon(cfg["_catalog_entries"][name]))
     key["probes"] = probes_sha256(probes)
+    if dry_run:
+        key[DRY_RUN_KEY_NAME] = DRY_RUN_KEY_MARK
     return key
+
+
+def is_dry_run_record(rec: Any) -> bool:
+    """True if a preflight record (or anything shaped like one) comes from a dry run."""
+    key = rec.get("key") if isinstance(rec, Mapping) else None
+    return isinstance(key, Mapping) and DRY_RUN_KEY_NAME in key
 
 
 def probes_sha256(probes: list[Probe]) -> str:
@@ -204,10 +220,23 @@ def current_key(cfg: Mapping[str, Any], root: str | Path, config_path: str | Pat
         return None
 
 
+def dry_run_in_state(state_path: str | Path | None) -> bool:
+    """True if the guard state file holds a dry-run preflight record (read only). A real stage
+    refuses such a file: a dry run only ever writes its own fresh state."""
+    if state_path is None or not Path(state_path).is_file():
+        return False
+    try:
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and is_dry_run_record(data.get("preflight"))
+
+
 def passed_in_state(state_path: str | Path | None, key: Mapping[str, str] | None) -> bool:
-    """True only if the guard state file holds a passing, not invalidated preflight with `key`.
-    Read only: the file is never created or written here."""
-    if state_path is None or key is None:
+    """True only if the guard state file holds a passing, not invalidated, real (not dry-run)
+    preflight with `key`, and `key` is a real stage's key. Read only: the file is never created
+    or written here."""
+    if state_path is None or key is None or DRY_RUN_KEY_NAME in key:
         return False
     path = Path(state_path)
     if not path.is_file():
@@ -218,7 +247,9 @@ def passed_in_state(state_path: str | Path | None, key: Mapping[str, str] | None
         rec = None if pre is None else validate_preflight(pre)
     except (OSError, ValueError, SpendCapError):
         return False
-    return rec is not None and rec["invalidated"] is None and rec["key"] == dict(key)
+    if rec is None or is_dry_run_record(rec):
+        return False
+    return rec["invalidated"] is None and rec["key"] == dict(key)
 
 
 def _fee(openrouter_usd: float, rate: float, fee_min: float) -> float:
@@ -441,6 +472,10 @@ class Preflight:
         if probes_sha256(probes) != self.key.get("probes"):
             # the key must describe exactly the bodies about to be sent
             self.say("refused: the preflight key does not match the probe bodies")
+            return EXIT_REFUSED
+        if self.dry_run != (DRY_RUN_KEY_NAME in self.key):
+            # a dry-run pass is always marked as one, and a real pass never is
+            self.say("refused: the preflight key's dry-run marker does not match the run")
             return EXIT_REFUSED
         try:
             for probe in probes:
