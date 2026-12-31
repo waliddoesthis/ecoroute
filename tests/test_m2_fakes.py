@@ -7,6 +7,7 @@ Fake providers only (httpx MockTransport); sockets are blocked and counted. No p
 from __future__ import annotations
 
 import socket
+from pathlib import Path
 
 import httpx
 import pytest
@@ -23,6 +24,7 @@ from ecoroute.m2.fakes import (
     FakeAnthropic,
     FakeOpenRouter,
 )
+from ecoroute.m2.grading import BlindItem, JudgeSettings, judge_request_body
 
 A_URL = "https://api.anthropic.com/v1/messages"
 O_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -30,6 +32,7 @@ MODELS = tuple(CLAUDE_MODELS)
 HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"
 O_HAIKU, O_SONNET, O_OPUS = CLAUDE_SLUGS
 SYSTEM = "Answer with one Python code block."
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -323,7 +326,9 @@ def test_anthropic_fake_supports_only_api_version_2026_10_21():
 
 def test_anthropic_opus_without_data_retention_is_a_400():
     fake = FakeAnthropic(data_retention=False)
-    a_error(a_post(fake, a_body(OPUS)), 400, "invalid_request_error")
+    a_error(a_post(fake, a_body(OPUS)), 400, "invalid_request_error", fakes.MSG_DATA_RETENTION)
+    assert fakes.MSG_DATA_RETENTION == ("In order to access this model, your organization or "
+                                        "workspace must have data retention enabled.")  # fmt: skip
     assert a_post(fake, a_body(SONNET)).status_code == 200
 
 
@@ -496,6 +501,21 @@ def test_openrouter_minimal_judge_body_passes():
     assert j["choices"][0]["message"]["content"] == fakes.FAKE_JUDGE_REPLY
 
 
+def test_openrouter_judge_is_reasoning_mandatory_and_the_production_body_passes():
+    # https://openrouter.ai/api/v1/models (re-read 2026-12-31): google/gemini-4-carbon has
+    # reasoning.mandatory true.
+    assert fakes.OPENROUTER_MODELS[JUDGE_MODEL].reasoning_mandatory
+    settings = JudgeSettings.from_config(schema.load_config(ROOT / "configs" / "m2.yaml"))
+    body = judge_request_body(settings, BlindItem("b1", "Hi", "Hello."))
+    assert body["model"] == JUDGE_MODEL and body["reasoning"] == {"effort": "low"}
+    fake = FakeOpenRouter()
+    r = o_post(fake, body)
+    assert r.status_code == 200 and fake.ignored_fields == []
+    assert r.json()["choices"][0]["message"]["content"] == fakes.FAKE_JUDGE_REPLY
+    body["reasoning"] = {"effort": "none"}
+    o_error(o_post(fake, body), 400, "invalid_request", fakes.MSG_REASONING_MANDATORY)
+
+
 def test_openrouter_auto_wildcard_restriction_and_auto_max_tokens_bound():
     fake = FakeOpenRouter()
     body = auto_body(allowed=["anthropic/*"])
@@ -545,8 +565,9 @@ def test_openrouter_rejects_sampling_fields_on_claude_models(model, extra):
     o_error(o_post(FakeOpenRouter(), body), 400, "invalid_request")
 
 
-@pytest.mark.parametrize("slug", [O_SONNET, O_OPUS])
-@pytest.mark.parametrize("reasoning", [{"enabled": False}, {"effort": "none"}])
+@pytest.mark.parametrize("slug", [O_SONNET, O_OPUS, JUDGE_MODEL])
+@pytest.mark.parametrize("reasoning", [{"enabled": False}, {"effort": "none"},
+                                       {"enabled": False, "effort": "low"}])  # fmt: skip
 def test_openrouter_rejects_disabled_reasoning_on_mandatory_models(slug, reasoning):
     o_error(o_post(FakeOpenRouter(), o_body(slug, reasoning=reasoning)), 400, "invalid_request",
             fakes.MSG_REASONING_MANDATORY)  # fmt: skip
@@ -623,11 +644,40 @@ def test_openrouter_wrong_path_is_404_and_body_must_be_json():
 # --------------------------------------------------------------------------- OpenRouter: scripts
 
 
-def test_openrouter_refusal_is_content_filter():
+def test_openrouter_refusal_is_content_filter_with_message_refusal():
+    # errors-and-debugging "Content policy": "Chat Completions returns `message.refusal` with
+    # `finish_reason: "content_filter"`".
     fake = FakeOpenRouter()
     fake.push(fakes.refusal())
-    c = o_post(fake, o_body()).json()["choices"][0]
+    j = o_post(fake, o_body()).json()
+    c = j["choices"][0]
     assert c["finish_reason"] == "content_filter" and c["message"]["content"] == ""
+    assert isinstance(c["message"]["refusal"], str) and c["message"]["refusal"]
+    assert j["usage"]["prompt_tokens"] > 0
+
+
+@pytest.mark.parametrize("model", [O_SONNET, AUTO_MODEL])
+def test_openrouter_refusal_after_output_keeps_the_partial_text_and_the_refusal(model):
+    fake = FakeOpenRouter()
+    fake.push(fakes.refusal(after_output=True))
+    j = o_post(fake, auto_body() if model == AUTO_MODEL else o_body(model)).json()
+    c = j["choices"][0]
+    assert c["finish_reason"] == "content_filter"
+    assert c["message"]["content"] == "Partial answer"
+    assert c["message"]["refusal"] == fakes.FAKE_REFUSAL_TEXT
+    u = j["usage"]
+    assert u["completion_tokens"] > u["completion_tokens_details"]["reasoning_tokens"]
+
+
+@pytest.mark.parametrize("outcome", [None, "stop_at_limit"])
+def test_openrouter_a_reply_that_is_not_a_refusal_has_refusal_null(outcome):
+    # api_reference/overview response example: "refusal": null.
+    fake = FakeOpenRouter()
+    if outcome:
+        fake.push(fakes.stop_at_limit())
+    for body in (o_body(), auto_body(), judge_body()):
+        m = o_post(fake, body).json()["choices"][0]["message"]
+        assert "refusal" in m and m["refusal"] is None
 
 
 def test_openrouter_stop_at_limit_with_only_reasoning():
@@ -671,15 +721,50 @@ def test_openrouter_200_with_error_at_the_top_level():
                           "metadata": {"error_type": "provider_unavailable"}}  # fmt: skip
 
 
-@pytest.mark.parametrize("with_usage", [False, True])
-def test_openrouter_200_with_error_on_the_choice(with_usage):
+def test_openrouter_200_with_error_on_the_choice_still_has_usage():
+    # api_reference/overview: "Usage data is always returned for non-streaming."
     fake = FakeOpenRouter()
-    fake.push(fakes.error_in_200(429, where="choice", with_usage=with_usage))
+    fake.push(fakes.error_in_200(429, where="choice"))
     j = o_post(fake, o_body()).json()
     c = j["choices"][0]
     assert c["finish_reason"] == "error" and c["error"]["code"] == 429
     assert c["error"]["metadata"]["error_type"] == "rate_limit_exceeded"
-    assert ("usage" in j) == with_usage
+    u = j["usage"]
+    assert u["prompt_tokens"] > 0 and u["completion_tokens"] == 0
+    client = OpenRouterClient(FAKE_OPENROUTER_KEY, timeout_s=5, transport=fake.transport())
+    assert client.generation_cost(j["id"]) == pytest.approx(u["cost"])
+
+
+def test_openrouter_errors_without_metadata_per_outcome():
+    # errors-and-debugging ErrorResponse: `metadata?: Record<string, unknown>` (optional).
+    fake = FakeOpenRouter()
+    fake.push(fakes.http_error(429, metadata=False), fakes.error_in_200(502, metadata=False),
+              fakes.error_in_200(429, where="choice", metadata=False))  # fmt: skip
+    r = o_post(fake, o_body())
+    assert r.status_code == 429 and r.json() == {"error": {"code": 429, "message": "fake error"}}
+    j = o_post(fake, o_body()).json()
+    assert j["error"] == {"code": 502, "message": "fake provider error"}
+    c = o_post(fake, o_body()).json()["choices"][0]
+    assert c["error"] == {"code": 429, "message": "fake provider error"}
+    fake.push(fakes.http_error(503))  # the default keeps metadata
+    o_error(o_post(fake, o_body()), 503, "provider_overloaded")
+
+
+def test_openrouter_errors_without_metadata_for_the_whole_fake():
+    fake = FakeOpenRouter(error_metadata=False)
+    for r in (o_post(fake, o_body(), key="sk-or-v1-wrong"), o_post(fake, o_body("nobody/x")),
+              o_post(fake, o_body(O_SONNET, reasoning={"effort": "none"}))):  # fmt: skip
+        assert r.status_code in (400, 401, 404)
+        assert set(r.json()) == {"error"}
+        assert set(r.json()["error"]) == {"code", "message"}
+        assert r.json()["error"]["code"] == r.status_code
+    fake.push(fakes.http_error(429), fakes.error_in_200(502))
+    assert "metadata" not in o_post(fake, o_body()).json()["error"]
+    assert "metadata" not in o_post(fake, o_body()).json()["error"]
+    with httpx.Client(transport=fake.transport()) as c:
+        r = c.get("https://openrouter.ai/api/v1/generation", params={"id": "gen-x"},
+                  headers={"Authorization": f"Bearer {FAKE_OPENROUTER_KEY}"})
+    assert r.status_code == 404 and "metadata" not in r.json()["error"]
 
 
 def test_openrouter_timeout_and_connect_error_reach_the_client_as_such():

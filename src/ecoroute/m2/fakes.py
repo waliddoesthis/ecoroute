@@ -103,9 +103,12 @@ ANTHROPIC_ERROR_TYPES = {  # api/errors, "HTTP errors"
 }  # fmt: skip
 OR_ERROR_TYPES = {  # errors-and-debugging, "Typed error codes"
     400: "invalid_request", 401: "authentication", 402: "payment_required",
-    403: "permission_denied", 404: "not_found", 408: "timeout", 413: "payload_too_large",
+    403: "permission_denied", 404: "not_found", 413: "payload_too_large",
     422: "unprocessable", 429: "rate_limit_exceeded", 500: "server", 502: "provider_unavailable",
     503: "provider_overloaded", 504: "timeout",
+    # ASSUMPTION: the typed table lists `timeout` only under 504; "Error codes" lists 408 ("Your
+    # request timed out") with no typed code. The fake gives a 408 the `timeout` type too.
+    408: "timeout",
 }  # fmt: skip
 
 # Documented messages (quoted from the pages named next to each use).
@@ -120,6 +123,11 @@ MSG_THINKING_DISABLED = ('"thinking.type.disabled" is not supported for this mod
 MSG_BETWEEN_TOOLS = '"thinking.type.between_tools" is not supported for this model.'
 MSG_FORCED_TOOL = 'tool_choice: type "tool" and "any" are not supported for this model.'
 MSG_REASONING_MANDATORY = "Reasoning is mandatory for this endpoint and cannot be disabled."
+# api/errors, "Data retention required" (the 400 invalid_request_error text).
+MSG_DATA_RETENTION = ("In order to access this model, your organization or workspace must have "
+                      "data retention enabled.")  # fmt: skip
+# FAKE: OpenRouter documents where a refusal goes (message.refusal), not its wording.
+FAKE_REFUSAL_TEXT = "Fake refusal: the model declined to answer."
 
 
 @dataclass(frozen=True)
@@ -144,7 +152,8 @@ CLAUDE_MODELS: dict[str, ClaudeRules] = {
 
 @dataclass(frozen=True)
 class SlugRules:
-    """One OpenRouter model (https://openrouter.ai/api/v1/models, read 2026-12-30, .agent plan)."""
+    """One OpenRouter model (https://openrouter.ai/api/v1/models, read 2026-12-30; the judge's
+    reasoning.mandatory true and max_completion_tokens 943,718 re-read there 2026-12-31)."""
 
     max_tokens: int | None  # max_completion_tokens on /models; None: not checked
     reasoning_mandatory: bool
@@ -156,7 +165,7 @@ OPENROUTER_MODELS: dict[str, SlugRules] = {
     "anthropic/claude-sonnet-5.6": SlugRules(128_000, True, "claude-sonnet-5-6"),
     "anthropic/claude-opus-5.6": SlugRules(128_000, True, "claude-opus-5-6"),
     AUTO_MODEL: SlugRules(65_536, False, None),
-    JUDGE_MODEL: SlugRules(None, False, None),
+    JUDGE_MODEL: SlugRules(943_718, True, None),
 }
 CLAUDE_SLUGS = tuple(m for m, r in OPENROUTER_MODELS.items() if r.claude)
 # The fake Auto Router's pool when nothing restricts it: one non-Claude model first, so a lost
@@ -188,7 +197,10 @@ def ok(text: str | None = None, *, thinking_tokens: int | None = None,
 def refusal(*, after_output: bool = False, category: str | None = "cyber") -> Outcome:
     """Anthropic: a 200 with stop_reason "refusal" and stop_details (refusals responses page),
     content [] before any output, or the blocks produced so far when partway through.
-    OpenRouter: a 200 with finish_reason "content_filter" (api_reference/overview)."""
+    OpenRouter: a 200 with finish_reason "content_filter" and `message.refusal` set
+    (errors-and-debugging, "Content policy": "Chat Completions returns `message.refusal` with
+    `finish_reason: "content_filter"`"); content "" before any output, or the partial text when
+    partway through. The refusal text is FAKE (the docs do not give one)."""
     return Outcome("refusal", {"after_output": after_output, "category": category})
 
 
@@ -200,27 +212,31 @@ def stop_at_limit() -> Outcome:
 
 
 def http_error(status: int, *, error_type: str | None = None, retry_after: float | None = None,
-               should_retry: bool | None = None, message: str = "fake error") -> Outcome:  # fmt: skip
+               should_retry: bool | None = None, message: str = "fake error",
+               metadata: bool = True) -> Outcome:  # fmt: skip
     """An HTTP error with the provider's documented body; `retry_after` / `should_retry` set the
     retry-after and x-should-retry headers (api/errors "Retries"; errors-and-debugging
     "Retry-After header"). `error_type`: Anthropic error.type or OpenRouter
-    error.metadata.error_type (default: the documented type for the status)."""
+    error.metadata.error_type (default: the documented type for the status). `metadata=False`
+    (OpenRouter only) leaves out error.metadata, which the docs make optional
+    (errors-and-debugging ErrorResponse: `metadata?: Record<string, unknown>`)."""
     return Outcome("http_error", {"status": status, "error_type": error_type,
                                   "retry_after": retry_after, "should_retry": should_retry,
-                                  "message": message})  # fmt: skip
+                                  "message": message, "metadata": metadata})  # fmt: skip
 
 
 def error_in_200(code: int, *, where: str = "top", error_type: str | None = None,
-                 message: str = "fake provider error", with_usage: bool = False) -> Outcome:  # fmt: skip
+                 message: str = "fake provider error", metadata: bool = True) -> Outcome:  # fmt: skip
     """OpenRouter only: a 200 whose body carries `error` (errors-and-debugging, "Non-streaming
     requests": "a 200 OK whose JSON body holds only an error object and no choices"; and the
     choice-level `error` of NonStreamingChoice, api_reference/overview). `where`: "top" or
-    "choice". `with_usage` (choice only) adds a usage object; the docs do not say whether such a
-    body has one (ASSUMPTION: none by default)."""
+    "choice". A choice-level error comes with usage: "Usage data is always returned for
+    non-streaming" (api_reference/overview, Response type). `metadata=False` leaves out
+    error.metadata (optional: `metadata?`, errors-and-debugging and api_reference/overview)."""
     if where not in ("top", "choice"):
         raise ValueError("where must be 'top' or 'choice'")
     return Outcome("error_in_200", {"code": code, "where": where, "error_type": error_type,
-                                    "message": message, "with_usage": with_usage})  # fmt: skip
+                                    "message": message, "metadata": metadata})  # fmt: skip
 
 
 def timeout() -> Outcome:
@@ -454,8 +470,9 @@ class FakeAnthropic(_Base):
             raise FakeUnsupported("the fake Messages API does not stream (M2 sends no stream)")
         if rules.retention_required and not self.data_retention:
             # models/opus-5-6/migration-guide "30-day data retention is required": "a request
-            # that doesn't meet the requirement returns a 400 error". ASSUMPTION: the message.
-            raise _Reject(400, f"{model} requires 30-day data retention for this workspace")
+            # that doesn't meet the requirement returns a 400 error"; api/errors "Data retention
+            # required": a 400 invalid_request_error with the quoted message.
+            raise _Reject(400, MSG_DATA_RETENTION)
         return rules
 
     @staticmethod
@@ -636,13 +653,17 @@ class FakeAnthropic(_Base):
 class FakeOpenRouter(_Base):
     """OpenRouter Chat Completions (Claude slugs, Auto, the judge) and the /generation lookup.
     `models` maps slug -> SlugRules (default OPENROUTER_MODELS); `auto_pool` is the fake Auto
-    Router's candidate list, in the order it picks from."""
+    Router's candidate list, in the order it picks from. `error_metadata=False` leaves
+    error.metadata out of every error this fake returns (validation rejections, scripted HTTP
+    errors, errors in a 200): the docs make it optional (`metadata?`), so a client must not
+    assume it."""
 
     def __init__(self, *, api_keys: Iterable[str] = (FAKE_OPENROUTER_KEY,), zero_usage: bool = False,
                  models: Mapping[str, SlugRules] | None = None,
                  auto_pool: Iterable[str] = AUTO_DEFAULT_POOL,
-                 reasoning_tokens: int = 40):  # fmt: skip
+                 reasoning_tokens: int = 40, error_metadata: bool = True):  # fmt: skip
         super().__init__(api_keys, zero_usage)
+        self.error_metadata = error_metadata
         self.models = dict(OPENROUTER_MODELS if models is None else models)
         self.auto_pool = tuple(auto_pool)
         self.reasoning_tokens = reasoning_tokens
@@ -661,35 +682,46 @@ class FakeOpenRouter(_Base):
             served = self._check_body(body)
         except _Reject as e:
             self._log(request, model, e.status)
-            return self.error(e.status, e.message, e.error_type)
+            return self.error(e.status, e.message, e.error_type, metadata=self.error_metadata)
         o = self._next(model)
         self._raise_transport(o, request)
         if o.kind == "http_error":
             p = o.params
             self._log(request, model, p["status"])
-            return self.error(p["status"], p["message"], p["error_type"], self._retry_headers(p))
+            return self.error(p["status"], p["message"], p["error_type"], self._retry_headers(p),
+                              metadata=self.error_metadata and p.get("metadata", True))
         if o.kind not in ("ok", "refusal", "stop_at_limit", "error_in_200"):
             raise ValueError(f"outcome {o.kind!r} is not an OpenRouter outcome")
         self._log(request, model, 200)
         return httpx.Response(200, json=self._completion(body, served, o))
 
     @staticmethod
+    def error_object(code: int, message: str, error_type: str | None = None, *,
+                     metadata: bool = True) -> dict:  # fmt: skip
+        """The documented ErrorResponse (errors-and-debugging): {"code", "message",
+        "metadata": {"error_type"}}; `metadata` is optional there (`metadata?`)."""
+        err: dict[str, Any] = {"code": code, "message": message}
+        if metadata:
+            err["metadata"] = {"error_type": error_type or OR_ERROR_TYPES.get(code, "unmapped")}
+        return err
+
+    @staticmethod
     def error(status: int, message: str, error_type: str | None = None,
-              headers: Mapping[str, str] | None = None) -> httpx.Response:  # fmt: skip
+              headers: Mapping[str, str] | None = None, *,
+              metadata: bool = True) -> httpx.Response:  # fmt: skip
         """The documented error shape (errors-and-debugging): {"error": {"code", "message",
         "metadata": {"error_type"}}}, the HTTP status equal to error.code."""
-        return httpx.Response(status, headers=dict(headers or {}), json={"error": {
-            "code": status, "message": message,
-            "metadata": {"error_type": error_type or OR_ERROR_TYPES.get(status, "unmapped")}}})
+        return httpx.Response(status, headers=dict(headers or {}), json={
+            "error": FakeOpenRouter.error_object(status, message, error_type, metadata=metadata)})
 
     def _generation(self, request: httpx.Request) -> httpx.Response:
         try:
             self._check_auth(request)
         except _Reject as e:
-            return self.error(e.status, e.message, e.error_type)
+            return self.error(e.status, e.message, e.error_type, metadata=self.error_metadata)
         gid = request.url.params.get("id")
         if gid not in self.costs:
-            return self.error(404, "Generation not found")
+            return self.error(404, "Generation not found", metadata=self.error_metadata)
         return httpx.Response(200, json={"data": {"id": gid, "total_cost": self.costs[gid]}})
 
     def _check_auth(self, request: httpx.Request) -> None:
@@ -720,7 +752,8 @@ class FakeOpenRouter(_Base):
                     # api_reference/parameters: max_tokens "integer, 1 or above".
                     raise _Reject(400, f"{f} must be an integer, 1 or above", "invalid_request")
                 if rules.max_tokens is not None and v > rules.max_tokens:
-                    # /api/v1/models max_completion_tokens (Claude slugs 128,000, Auto 65,536).
+                    # /api/v1/models max_completion_tokens (Claude slugs 128,000, Auto 65,536,
+                    # the judge 943,718).
                     # ASSUMPTION: the status (400) and wording of this rejection.
                     raise _Reject(400, f"{f} {v} is above the model's maximum "
                                        f"{rules.max_tokens}", "invalid_request")  # fmt: skip
@@ -844,9 +877,11 @@ class FakeOpenRouter(_Base):
         cost_details and completion_tokens_details.reasoning_tokens."""
         p = o.params
         gid = f"gen-fake-{next(self._ids):012d}"
-        if o.kind == "error_in_200" and p["where"] == "top":
-            err = {"code": p["code"], "message": p["message"], "metadata": {
-                "error_type": p["error_type"] or OR_ERROR_TYPES.get(p["code"], "unmapped")}}
+        err = None
+        if o.kind == "error_in_200":
+            err = self.error_object(p["code"], p["message"], p["error_type"],
+                                    metadata=self.error_metadata and p["metadata"])  # fmt: skip
+        if err is not None and p["where"] == "top":
             return {"id": gid, "object": "chat.completion", "created": 0, "error": err}
         served = p.get("served_model") or served
         prompt = "".join(_text_of(m.get("content")) for m in body["messages"])
@@ -860,15 +895,19 @@ class FakeOpenRouter(_Base):
         n_reason = p.get("thinking_tokens")
         n_reason = self.reasoning_tokens if n_reason is None else n_reason
         limit = body.get("max_tokens") or body.get("max_completion_tokens")
-        finish, native, err = "stop", "end_turn", None
+        finish, native, refusal_text = "stop", "end_turn", None
         if o.kind == "stop_at_limit":
             n_reason, n_text, text = (limit or 1000), 0, ""
             finish, native = "length", "max_tokens"
         elif o.kind == "refusal":
-            text, n_text, finish, native = "", 0, "content_filter", "refusal"
+            # errors-and-debugging "Content policy": a refusal the model produces as output keeps
+            # the successful shape, `message.refusal` with finish_reason "content_filter".
+            # ASSUMPTION: content holds the text produced before a refusal partway through ("" if
+            # none); native_finish_reason is Anthropic's stop_reason "refusal".
+            text = "Partial answer" if p["after_output"] else ""
+            n_text = _tokens(text) if text else 0
+            finish, native, refusal_text = "content_filter", "refusal", FAKE_REFUSAL_TEXT
         elif o.kind == "error_in_200":
-            err = {"code": p["code"], "message": p["message"], "metadata": {
-                "error_type": p["error_type"] or OR_ERROR_TYPES.get(p["code"], "unmapped")}}
             text, n_text, n_reason, finish, native = "", 0, 0, "error", None
         else:
             n_text = _tokens(text)
@@ -890,14 +929,14 @@ class FakeOpenRouter(_Base):
         self.costs[gid] = usage["cost"]
         choice: dict[str, Any] = {
             "index": 0, "finish_reason": finish, "native_finish_reason": native,
-            "message": {"role": "assistant", "content": text,
+            # api_reference/overview example: a normal reply carries "refusal": null.
+            "message": {"role": "assistant", "content": text, "refusal": refusal_text,
                         "reasoning": None if n_reason == 0 else "Fake reasoning summary."},
         }  # fmt: skip
         out = {"id": gid, "object": "chat.completion", "created": 0, "model": served,
                "provider": "Fake", "choices": [choice], "usage": usage}  # fmt: skip
         if err is not None:
+            # api_reference/overview: "Usage data is always returned for non-streaming", so the
+            # usage object stays (prompt tokens only: no output was produced).
             choice["error"] = err
-            if not p["with_usage"]:
-                del out["usage"]
-                del self.costs[gid]
         return out
