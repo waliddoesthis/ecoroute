@@ -136,6 +136,18 @@ ESTIMATE_BASIS = (
     "1,400 in / 700 out per chat answer at the judge prices (ratio unknown, x1.0); OpenRouter "
     "card fee as the guard counts it; code graded by tests ($0)"
 )
+# D8(g): assumed thinking tokens per answer (model tokens, billed as output; low / central /
+# high) and the input the API adds while thinking (model tokens). Assumptions, not measured
+# (.agent/PLAN.md, D8 decisions); the pilot measures them.
+ESTIMATE_THINKING_LEVELS = ("low", "central", "high")
+ESTIMATE_THINKING_TOKENS = {"chat": (100, 500, 2000), "code": (200, 1000, 4000)}
+ESTIMATE_API_INPUT_TOKENS = 300
+THINKING_BASIS = (
+    "estimate, not measured: thinking tokens per answer assumed (D8(g)) chat 100 / 500 / 2,000, "
+    "code 200 / 1,000 / 4,000 (low / central / high) at the output price; plus "
+    f"{ESTIMATE_API_INPUT_TOKENS} input tokens the API adds per answer (assumed, not documented)"
+    "; the pilot measures both"
+)
 WORST_BASIS = (
     "estimate, worst case of the first attempt of every planned call: max_tokens output, thinking "
     f"included (D8: chat {ANSWER_MAX_TOKENS['chat']:,} / code {ANSWER_MAX_TOKENS['code']:,}; "
@@ -891,14 +903,19 @@ class Harness:
         return 0.0 if opr <= 0 else max(self.fee_min, self.fee_rate * opr)
 
     def plan(self) -> dict:
-        """The labelled pre-run estimate and worst case of the work not done yet."""
-        est = {"anthropic": 0.0, "openrouter": 0.0}
+        """The labelled pre-run estimate and worst case of the work not done yet. The estimate
+        is given low / central / high for the thinking assumption (D8(g)), the API-added input
+        included; `estimate_usd` is the central one."""
+        levels = ESTIMATE_THINKING_LEVELS
+        est = {lv: {"anthropic": 0.0, "openrouter": 0.0} for lv in levels}
         worst = {"anthropic": 0.0, "openrouter": 0.0}
         jin, jout = ESTIMATE_JUDGE_TOKENS
         judge_est = (jin * JUDGE_PRICES["price_in_per_mtok"]
                      + jout * JUDGE_PRICES["price_out_per_mtok"]) / 1e6  # fmt: skip
         tmpl = estimate_tokens(self.judge.prompt)
         n_calls = n_judge = 0
+        largest = 0.0  # the largest single first-attempt reservation, card fee included
+        largest_call = 0.0  # the same without the card fee (one of several in flight)
         for it in self.items:
             tin, tout = ESTIMATE_TOKENS[it.endpoint]
             if self._is_dropped(it.item_id):
@@ -911,21 +928,37 @@ class Harness:
                 prices = self.auto_prices if system == AUTO_MODEL else self.entries[system]
                 if not done:
                     r = tokens_per_estimate(prices) or 1.0
-                    est[spec.provider] += (tin * r * float(prices["price_in_per_mtok"])
-                                           + tout * r * float(prices["price_out_per_mtok"])) / 1e6
+                    p_in = float(prices["price_in_per_mtok"])
+                    p_out = float(prices["price_out_per_mtok"])
+                    for lv, think in zip(levels, ESTIMATE_THINKING_TOKENS[it.endpoint]):
+                        est[lv][spec.provider] += ((tin * r + ESTIMATE_API_INPUT_TOKENS) * p_in
+                                                   + (tout * r + think) * p_out) / 1e6
                     worst[spec.provider] += spec.worst.usd
+                    largest = max(largest, spec.worst.usd + (self._fee(spec.worst.usd)
+                                  if spec.provider == "openrouter" else 0.0))  # fmt: skip
+                    largest_call = max(largest_call, spec.worst.usd)
                     n_calls += 1
                 if it.endpoint == "chat":
-                    est["openrouter"] += judge_est
+                    for lv in levels:
+                        est[lv]["openrouter"] += judge_est
                     n_in = tmpl + estimate_tokens(it.text) + self._max_tokens("chat")
-                    worst["openrouter"] += judge_worst_case(JUDGE_PRICES, n_in + FRAMING_TOKENS).usd
+                    jwc = judge_worst_case(JUDGE_PRICES, n_in + FRAMING_TOKENS).usd
+                    worst["openrouter"] += jwc
+                    largest = max(largest, jwc + self._fee(jwc))
+                    largest_call = max(largest_call, jwc)
                     n_judge += 1
-        e = est["anthropic"] + est["openrouter"] + self._fee(est["openrouter"])
+        e = {lv: est[lv]["anthropic"] + est[lv]["openrouter"] + self._fee(est[lv]["openrouter"])
+             for lv in levels}  # fmt: skip
         w = worst["anthropic"] + worst["openrouter"] + self._fee(worst["openrouter"])
         jw = judge_worst_case(JUDGE_PRICES, 1400).label()
-        return {"estimate_usd": e, "worst_usd": w, "answer_calls": n_calls, "judge_calls": n_judge,
-                "estimate_basis": ESTIMATE_BASIS, "worst_basis": WORST_BASIS,
-                "judge_worst_label": jw}  # fmt: skip
+        return {"estimate_usd": e["central"], "estimate_low_usd": e["low"],
+                "estimate_high_usd": e["high"], "worst_usd": w, "answer_calls": n_calls,
+                "judge_calls": n_judge, "estimate_openrouter_usd":
+                    {lv: est[lv]["openrouter"] for lv in levels},
+                "worst_openrouter_usd": worst["openrouter"], "largest_reservation_usd": largest,
+                "largest_call_usd": largest_call,
+                "estimate_basis": ESTIMATE_BASIS, "thinking_basis": THINKING_BASIS,
+                "worst_basis": WORST_BASIS, "judge_worst_label": jw}  # fmt: skip
 
     def _done(self, spec: CallSpec) -> bool:
         """True when the answer call has an ok record (a pending one gets a new round)."""
@@ -1022,7 +1055,9 @@ class Harness:
             if c.error_kind == POLICY_REFUSAL_KIND:  # D16: dropped for good, on resume too
                 self._drop(c.item_id, c.model, c.role, None)
         p = self.plan()
-        self.say(f"pre-run estimate: ${p['estimate_usd']:.2f} ({p['estimate_basis']})")
+        self.say(f"pre-run estimate: ${p['estimate_usd']:.2f} central (low "
+                 f"${p['estimate_low_usd']:.2f}, high ${p['estimate_high_usd']:.2f}; "
+                 f"{p['estimate_basis']}; {p['thinking_basis']})")  # fmt: skip
         self.say(f"worst case: ${p['worst_usd']:.2f} ({p['worst_basis']})")
         self.say(f"judge worst case per attempt at 1,400 input tokens: {p['judge_worst_label']}")
         remaining = self.guard.summary()["remaining_usd"]
