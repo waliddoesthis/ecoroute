@@ -396,6 +396,7 @@ without streaming and 600 s stay inside what the docs treat as safe. The judge k
 (max_tokens 2,000, effort low, temperature 0, JSON output) and its 120 s timeout, now pre-registered
 as `judge.timeout_s`;
 _Note added 2026-12-31, before any answer existed: the judge's temperature 0 is not checked against an official source of the judge model or OpenRouter (not checked); the preflight judge probe (D11) only shows that it is accepted._
+_Correction note added 2026-12-31, before any answer existed (a correction of the note above, not a protocol change; no pre-registered value changed): Google's model page for the judge model, read 2026-12-31, says that temperature is accepted but ignored, so the judge's temperature 0 has no effect (it stays in the judge request, which is accepted, and does not make the judge deterministic). The judge is otherwise unchanged, and it is the same for every system._
 (f) the answer is the reply's final text blocks only: they are graded, hashed and stored; thinking
 blocks (empty under the default display) and OpenRouter's `reasoning` are never kept or graded;
 (g) cost: thinking is billed as output, inside `usage.output_tokens` (section 7 is unchanged:

@@ -9,11 +9,20 @@ F* and the verdict per endpoint and overall. The verdict comes from ecoroute.m2.
 (endpoint_verdict through stats.analyse_endpoint, and overall_verdict); nothing here re-implements
 the rule. The stats settings come only from load_config through settings_from_config (F1).
 
-Costs in every result table are billed: usage the provider returned x prices checked on the
-record's date (cost_usd), summed over every answer attempt of the item (retries included). An
-attempt still `timeout_unconfirmed` has no billed cost, so the report refuses until it is
-reconciled: no estimate ever enters a result (rule 1). The only estimates in a report are the
-spending guard's worst-case holdings and the pre-run budget, labelled "estimate" with their basis.
+Costs are billed: usage the provider returned x prices checked on the record's date (cost_usd),
+summed over every answer attempt of the item (retries included). D14: an attempt whose billed
+cost is unconfirmed (timeout_unconfirmed, an Anthropic HTTP error the guard holds, an OpenRouter
+200-with-error without usage, any failed attempt without a cost the guard confirmed) is counted
+in two scenarios, `zero` ($0) and `worst_case` (its reserved worst case, an estimate, labelled
+so). The whole analysis runs once per scenario; a verdict (each endpoint's, and the overall one)
+stands only where both scenarios give it (schema.scenario_verdict), else INCONCLUSIVE. With no
+unconfirmed attempt the two scenarios are the same and every cost is billed.
+
+Pending (D10(c), D15(c)): an answer without an ok record, an ok answer without a score, or an
+`ungraded` score refuses the report (ReportError): a failed request is never scored 0. D16: an
+item with a content-policy record (answer or judge, any system) leaves every system; it is listed
+by id. The D12 rule (a cost FAIL against an F* not shown equal is INCONCLUSIVE) is in
+schema.verdict, used through stats.analyse_endpoint.
 
 When a cost ratio is undefined (a fixed model's billed total is $0, e.g. the dry run, whose fake
 providers bill nothing) the ratio and the verdict are reported as NOT COMPUTED, with the reason;
@@ -38,24 +47,54 @@ from typing import Any
 
 import numpy as np
 
+from ecoroute.m2 import replay as rp
 from ecoroute.m2 import stats
 from ecoroute.m2.billing import FEE_SOURCE
 from ecoroute.m2.clients import AUTO_MODEL
 from ecoroute.m2.schema import (
+    COST_SCENARIOS,
     CallRecord,
     ScoreRecord,
     overall_verdict,
+    scenario_verdict,
     select_reference,
 )
 
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 NOT_COMPUTED = "NOT COMPUTED"
 DRY_RUN_BANNER = (
     "DRY RUN / NOT A RESULT: fake providers, synthetic items, $0 billed. Nothing in this file "
     "measures any model or router, and no figure in it may be quoted."
 )
 FIXED_ROUTER, UNCHANGED_ROUTER = "fixed_router", "unchanged_router"
+ZERO, WORST = rp.ZERO, rp.WORST_CASE
+# Hard stops as ecoroute.m2.harness records them (error_kind): the D7 codes, and HARD_PREFIX +
+# the client's short code for every D10(d) request error.
 HARD_STOP_KINDS = ("judge_reasoning_over_bound", "auto_served_outside_allowed_models")
+HARD_PREFIX = "hard_"
+HARD_STOP_RULE = (
+    "D10(d): HTTP 400, 401, 403 and 404 and every other non-retryable 4xx (402, 405, 413, 422, "
+    "...) on any call (answer, Auto, judge, preflight), also when the code arrives inside an "
+    "OpenRouter 200 body (D9(d)): recorded as hard_http_<status>; an error inside a 200 body "
+    "without a usable code (hard_error_in_200_bad_code) or an unusable response (hard_<code>); "
+    "D7(c) judge_reasoning_over_bound; D7(d) auto_served_outside_allowed_models"
+)
+REFUSAL_KIND = "refusal"  # D9(a): ok answer, error_kind refusal or refusal_<category>
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()  # an answer with no text
+# D13 (docs/m2-protocol.md): the code dataset, read 2026-12-30.
+MBPPPLUS = {
+    "hf_id": "evalplus/mbppplus",
+    "url": "https://huggingface.co/datasets/evalplus/mbppplus",
+    "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+    "licence": "Apache-2.0",
+    "attribution": ("MBPP+ (EvalPlus), evalplus/mbppplus, "
+                    "https://huggingface.co/datasets/evalplus/mbppplus (Apache-2.0)"),
+}  # fmt: skip
+
+
+def is_hard_stop_kind(kind: str | None) -> bool:
+    """The error_kind of a recorded hard stop (same rule as ecoroute.m2.harness)."""
+    return kind is not None and (kind in HARD_STOP_KINDS or kind.startswith(HARD_PREFIX))
 
 # OpenRouter Auto billing, as recorded in .agent/PLAN.md (U2), read 2026-12-30.
 AUTO_PRICE_SOURCES = (
@@ -77,10 +116,35 @@ KNOWN_LIMITS = (
     "5% nominal in simulation)."),
     ("The spending cap is hard only while the billed cost is <= the reserved worst case; if a "
     "provider bills more, the overshoot is bounded by the in-flight excess (a few cents for chat)."),
-    ("An attempt still timeout_unconfirmed blocks the report until its billed cost is "
-    "reconciled; reconciliation is not written back to the records yet."),
     ("The judge is one model; its agreement with the user's grades on 40 answers (human check) "
     "is reported separately."),
+    ("OpenRouter Auto picks its own reasoning effort per request; whether a request field "
+    "overrides it is not documented, so Auto is not run at a fixed effort."),
+    ("There is no OpenRouter counterpart of the Anthropic 5.6 migration guides; Auto's request "
+    "settings follow OpenRouter's parameters page only."),
+    ("OpenRouter returns summarized thinking for Claude models: it is never graded (only the "
+    "final text is), and the bill is the same."),
+    ("MBPP+ is likely in every model's pre-training data (contamination, a ceiling risk that is "
+    "the same for every system)."),
+    ("The two cost scenarios (D14) are uniform: every unconfirmed attempt at $0, or every one at "
+    "its worst case; mixed or adversarial assignments are not computed."),
+    ("The API adds input tokens it does not document (e.g. a system prompt while thinking); the "
+    "spending guard's input allowance covers them by assumption, checked by the preflight only."),
+    ("Anthropic's refusal billing categories (refusals-and-fallback/pricing, read 2026-12-30) "
+    "can change; an unknown category is billed and flagged."),
+    ("The tokenizer ratio 1.3 used for worst cases is approximate (Opus guide: \"up to about 35 "
+    "percent more tokens\")."),
+    ("A judge 200 refusal (content_filter) holds no score, so it stays pending under D15(a) "
+    "until the user decides."),
+    ("An Anthropic policy 400/403 stops the run on every resume (D16: no documented rule), while "
+    "the same decline through Auto (OpenRouter refusal 403) drops the item: the outcome depends "
+    "on which call comes first."),
+    ("An OpenRouter moderation or guardrail 403 without a policy error_type stops the run on "
+    "every resume (D10(d))."),
+    "A persistent 429 keeps its request pending: no verdict until it succeeds.",
+    ("A failed attempt whose cost the spending guard confirmed only from OpenRouter's "
+    "/api/v1/generation lookup has no cost in its record; without the guard's state file entries "
+    "the report counts it as unconfirmed (both scenarios)."),
 )
 
 
@@ -160,50 +224,68 @@ def price_sources(cfg: Mapping, judge_prices: Mapping | None = None) -> list[dic
 
 @dataclass(frozen=True)
 class _Cell:
-    q: float | None  # None: ungraded (q = 0 for the pass rule)
-    cost: float  # billed USD, all answer attempts
+    q: float  # a real grade (judge or tests); pending items never get here
+    cost: dict[str, float]  # cost scenario -> USD, all answer attempts (D14)
     retries: int
-    timeouts: int
+    unconfirmed: int  # attempts whose billed cost is unconfirmed
 
 
 def _answer_cells(
-    calls: Iterable[CallRecord], scores: Iterable[ScoreRecord], systems: Sequence[str], split: str
-) -> tuple[dict[tuple[str, str], _Cell], dict[str, str], dict[str, str]]:
-    """(item, system) -> billed cost and score of the answering systems (fixed models, Auto);
-    item -> endpoint; item -> item sha256."""
+    calls: Iterable[CallRecord], scores: Iterable[ScoreRecord], systems: Sequence[str],
+    split: str, known: Mapping[str, float | None], dropped: Mapping[str, Any],
+) -> tuple[dict[tuple[str, str], _Cell], dict[str, str], dict[str, str]]:  # fmt: skip
+    """(item, system) -> cost per scenario and score of the answering systems (fixed models,
+    Auto), dropped items (D16) left out; item -> endpoint; item -> item sha256. Raises
+    ReportError while any request is pending (D10(c), D15(c))."""
     pool = set(systems)
-    cost: dict[tuple[str, str], float] = {}
+    cost: dict[tuple[str, str], dict[str, float]] = {}
+    unconf: dict[tuple[str, str], int] = {}
     retries: dict[tuple[str, str], int] = {}
+    ok: set[tuple[str, str]] = set()
     endpoint: dict[str, str] = {}
     item_sha: dict[str, str] = {}
     for c in calls:
-        if c.split != split or c.role != "answer" or c.model not in pool:
+        if c.split != split or c.role != "answer" or c.model not in pool or c.item_id in dropped:
             continue
         key = (c.item_id, c.model)
-        if c.status == "timeout_unconfirmed":
-            raise ReportError(
-                f"call {c.call_id} is timeout_unconfirmed: reconcile its billed cost first "
-                "(no estimate enters a result)"
-            )
-        cost[key] = cost.get(key, 0.0) + float(c.cost_usd or 0.0)
+        per = cost.setdefault(key, dict.fromkeys(COST_SCENARIOS, 0.0))
+        u = False
+        for s in COST_SCENARIOS:
+            usd, u = rp.scenario_cost(c, s, known)
+            per[s] += usd
+        unconf[key] = unconf.get(key, 0) + int(u)
         retries[key] = retries.get(key, 0) + (1 if c.attempt > 1 else 0)
+        if c.status == "ok":
+            ok.add(key)
         if endpoint.setdefault(c.item_id, c.endpoint) != c.endpoint:
             raise ReportError(f"item {c.item_id} has records on two endpoints")
         if item_sha.setdefault(c.item_id, c.item_sha256) != c.item_sha256:
             raise ReportError(f"item {c.item_id} has two different item sha256")
+    pending = sorted(set(cost) - ok)
+    if pending:
+        raise ReportError(
+            f"{len(pending)} answer(s) are pending (no ok attempt yet), e.g. {pending[0]}: no "
+            "verdict while any request is pending (D10(c)); run the same stage again"
+        )
     out: dict[tuple[str, str], _Cell] = {}
     for s in scores:
-        if s.split != split or s.model not in pool:
+        if s.split != split or s.model not in pool or s.item_id in dropped:
             continue
         key = (s.item_id, s.model)
         if key in out:
             raise ReportError(f"two scores of {s.model} on item {s.item_id}")
         if key not in cost:
             raise ReportError(f"score of {s.model} on item {s.item_id} has no answer record")
-        out[key] = _Cell(s.score if s.grader != "ungraded" else None, cost[key], retries[key], 0)
+        if s.grader == "ungraded" or s.score is None:
+            raise ReportError(
+                f"{s.model} on item {s.item_id} is ungraded: pending, never q = 0 (D15(c)); no "
+                "verdict while any grade is pending"
+            )
+        out[key] = _Cell(float(s.score), cost[key], retries[key], unconf[key])
     missing = sorted(set(cost) - set(out))
     if missing:
-        raise ReportError(f"{len(missing)} answer(s) have no score record, e.g. {missing[0]}")
+        raise ReportError(f"{len(missing)} answer(s) have no score record (pending grade), e.g. "
+                          f"{missing[0]}: no verdict while any grade is pending")  # fmt: skip
     return out, endpoint, item_sha
 
 
@@ -213,61 +295,79 @@ def collect(
     scores: Sequence[ScoreRecord],
     routers: Mapping[str, Sequence[Any]],
     split: str,
-) -> tuple[dict[str, dict[str, stats.SystemData]], dict[str, list[dict[str, Any]]]]:
-    """Per endpoint: system -> stats.SystemData in one shared item order (sorted item ids), and
-    the per-item audit rows (ids, sha256, q, billed cost and router choices; no text).
+    known: Mapping[str, float | None] | None = None,
+) -> tuple[dict[str, dict[str, dict[str, stats.SystemData]]], dict[str, list[dict[str, Any]]],
+           dict[str, dict[str, Any]]]:  # fmt: skip
+    """Per cost scenario and endpoint: system -> stats.SystemData in one shared item order
+    (sorted item ids); the per-item audit rows (ids, sha256, q, billed cost, the worst case of
+    unconfirmed attempts and router choices; no text); and the dropped items (D16).
 
     `routers` maps fixed_router / unchanged_router to replay rows (ecoroute.m2.replay.Row): each
-    row's model must be a fixed model whose own saved score and billed cost the router gets."""
+    row's model must be a fixed model whose own saved score and cost (scenario zero) the router
+    gets; its cost in each scenario is that model's. `known`: replay.guard_costs."""
+    known = known or {}
     models = list(cfg["models"])
-    auto = any(c.model == AUTO_MODEL and c.split == split and c.role == "answer" for c in calls)
+    split_calls = [c for c in calls if c.split == split]
+    dropped = rp.dropped_items(split_calls)
+    auto = any(c.model == AUTO_MODEL and c.role == "answer" for c in split_calls)
     answering = models + ([AUTO_MODEL] if auto else [])
-    cells, endpoint, item_sha = _answer_cells(calls, scores, answering, split)
+    cells, endpoint, item_sha = _answer_cells(split_calls, scores, answering, split, known,
+                                              dropped)  # fmt: skip
     for name in routers:
         if name not in (FIXED_ROUTER, UNCHANGED_ROUTER):
             raise ReportError(f"unknown router {name!r}")
     if FIXED_ROUTER not in routers:
         raise ReportError("the fixed router (E, primary) has no replay rows")
 
-    systems_by_ep: dict[str, dict[str, stats.SystemData]] = {}
+    by_scenario: dict[str, dict[str, dict[str, stats.SystemData]]] = {s: {} for s in COST_SCENARIOS}
     audit: dict[str, list[dict[str, Any]]] = {}
     for ep in ("chat", "code"):
         ids = sorted(i for i, e in endpoint.items() if e == ep)
         if not ids:
             raise ReportError(f"no {ep} items in the {split} split")
-        sysdata: dict[str, stats.SystemData] = {}
+        sysdata: dict[str, dict[str, stats.SystemData]] = {s: {} for s in COST_SCENARIOS}
         rows_out = [{"item_id": i, "item_sha256": item_sha[i], "q": {}, "billed_usd": {},
-                     "choice": {}} for i in ids]  # fmt: skip
+                     "unconfirmed_worst_case_usd_estimate": {}, "choice": {}}
+                    for i in ids]  # fmt: skip
+
+        def add(name: str, cs: list[_Cell], sysdata=sysdata) -> None:
+            for s in COST_SCENARIOS:
+                sysdata[s][name] = stats.SystemData(
+                    [c.q for c in cs], [c.cost[s] for c in cs],
+                    retries=sum(c.retries for c in cs),
+                    timeouts_unconfirmed=sum(c.unconfirmed for c in cs))  # fmt: skip
+
         for m in answering:
             miss = [i for i in ids if (i, m) not in cells]
             if miss:
-                raise ReportError(f"{m} has no answer or score on {len(miss)} {ep} item(s)")
+                raise ReportError(f"{m} has no answer or score on {len(miss)} {ep} item(s) "
+                                  "(pending: no verdict, D10(c))")  # fmt: skip
             cs = [cells[(i, m)] for i in ids]
-            sysdata[m] = stats.SystemData([c.q for c in cs], [c.cost for c in cs],
-                                          retries=sum(c.retries for c in cs))  # fmt: skip
+            add(m, cs)
             for r, c in zip(rows_out, cs):
-                r["q"][m], r["billed_usd"][m] = c.q, c.cost
+                r["q"][m], r["billed_usd"][m] = c.q, c.cost[ZERO]
+                if c.unconfirmed:
+                    r["unconfirmed_worst_case_usd_estimate"][m] = c.cost[WORST] - c.cost[ZERO]
         for name, rrows in routers.items():
-            by = {r.item_id: r for r in rrows if r.endpoint == ep}
+            by = {r.item_id: r for r in rrows if r.endpoint == ep and r.item_id not in dropped}
             if set(by) != set(ids):
                 raise ReportError(f"{name}: replay rows do not cover the {ep} items exactly")
-            qs, cost, retries = [], [], 0
+            cs = []
             for r, i in zip(rows_out, ids):
                 row = by[i]
                 if row.model not in models:
                     raise ReportError(f"{name} picked {row.model!r} on {i}: not a pool model")
                 c = cells[(i, row.model)]
-                if not (math.isclose(row.cost_usd, c.cost, abs_tol=1e-12)
-                        and math.isclose(row.q, c.q or 0.0, abs_tol=1e-12)):  # fmt: skip
+                if not (math.isclose(row.cost_usd, c.cost[ZERO], abs_tol=1e-12)
+                        and math.isclose(row.q, c.q, abs_tol=1e-12)):  # fmt: skip
                     raise ReportError(f"{name} row on {i} differs from {row.model}'s saved outcome")
-                qs.append(c.q)
-                cost.append(c.cost)
-                retries += c.retries
+                cs.append(c)
                 r["choice"][name] = row.model
-            sysdata[name] = stats.SystemData(qs, cost, retries=retries)
-        systems_by_ep[ep] = sysdata
+            add(name, cs)
+        for s in COST_SCENARIOS:
+            by_scenario[s][ep] = sysdata[s]
         audit[ep] = rows_out
-    return systems_by_ep, audit
+    return by_scenario, audit, dropped
 
 
 # ---------------------------------------------------------------- analysis
@@ -339,7 +439,7 @@ def _quality_only(ep: str, sysdata: Mapping[str, stats.SystemData], s: stats.Set
 def _mde(ep: str, res: Mapping[str, Any], sysdata: Mapping[str, stats.SystemData],
          s: stats.Settings) -> dict[str, Any]:  # fmt: skip
     """MDE at this run's n: under the pre-registered SD_d assumptions, and from the measured SD_d
-    of E - F* (paired, ungraded = 0)."""
+    of E - F* (paired; every q a real grade)."""
     n = res["n"]
     if ep == "chat":
         assumed = [{"assumption": f"SD_d {sd:g}", "mde": stats.mde(sd, n, s.mde_factor)}
@@ -356,26 +456,57 @@ def _mde(ep: str, res: Mapping[str, Any], sysdata: Mapping[str, stats.SystemData
             "measured_e_vs_f_star": measured}  # fmt: skip
 
 
-def _counts(calls: Sequence[CallRecord], scores: Sequence[ScoreRecord], split: str) -> dict:
+def _counts(calls: Sequence[CallRecord], scores: Sequence[ScoreRecord], split: str,
+            known: Mapping[str, float | None], dropped: Mapping[str, Any]) -> dict:  # fmt: skip
     cs = [c for c in calls if c.split == split]
     sc = [s for s in scores if s.split == split]
     judge = [c for c in cs if c.role == "judge"]
+    hard = [c for c in cs if is_hard_stop_kind(c.error_kind)]
+    codes: dict[str, int] = {}
+    for c in hard:
+        codes[c.error_kind] = codes.get(c.error_kind, 0) + 1
+
+    def billed(sel: Iterable[CallRecord]) -> float:
+        return float(sum(rp.attempt_cost(c, known)[0] for c in sel))
+
+    unconf = {}
+    for role in ("answer", "judge"):
+        rows = [(c, rp.attempt_cost(c, known)[1]) for c in cs if c.role == role]
+        rows = [(c, w) for c, w in rows if w is not None]
+        unconf[role] = {"attempts": len(rows),
+                        ZERO: {"usd": 0.0},
+                        WORST: {"usd_estimate": float(sum(w for _, w in rows))}}  # fmt: skip
+    kept = [c for c in cs if c.item_id not in dropped]
     return {
         "attempts": len(cs),
         "answer_attempts": sum(1 for c in cs if c.role == "answer"),
         "judge_attempts": len(judge),
         "retries": sum(1 for c in cs if c.attempt > 1),
         "timeouts_unconfirmed": sum(1 for c in cs if c.status == "timeout_unconfirmed"),
+        "unconfirmed": unconf,  # D14: per role, the attempts and their cost in each scenario
         "http_errors": sum(1 for c in cs if c.status == "error" and (c.http_status or 0) >= 400),
+        "refusals": sum(1 for c in cs if c.status == "ok" and c.error_kind is not None and (
+            c.error_kind == REFUSAL_KIND or c.error_kind.startswith(REFUSAL_KIND + "_"))),
         "stopped_at_limit": sum(1 for c in cs if c.error_kind == "stop_at_limit"),
-        "hard_stopped": sum(1 for c in cs if c.error_kind in HARD_STOP_KINDS),
+        "stopped_at_limit_without_text": sum(1 for c in cs if c.error_kind == "stop_at_limit"
+                                             and c.answer_sha256 == EMPTY_SHA256),
+        "hard_stopped": len(hard),
+        "hard_stop_codes": dict(sorted(codes.items())),
+        "hard_stops_4xx": sum(1 for c in hard if c.http_status is not None
+                              and 400 <= c.http_status <= 499),
+        "policy_refusals": sum(1 for c in cs if c.error_kind == rp.POLICY_REFUSAL_KIND),
+        "dropped_items": len(dropped),
         "scores": len(sc),
-        "ungraded": sum(1 for s in sc if s.grader == "ungraded"),
-        "ungraded_by_system": {m: sum(1 for s in sc if s.grader == "ungraded" and s.model == m)
-                               for m in sorted({s.model for s in sc})},
-        "judge_billed_usd": float(sum(c.cost_usd or 0.0 for c in judge)),
-        "answers_billed_usd": float(sum(c.cost_usd or 0.0 for c in cs if c.role == "answer")),
+        "pending": 0,  # the report refuses while any request or grade is pending
+        "judge_billed_usd": billed(c for c in judge if c.item_id not in dropped),
+        "answers_billed_usd": billed(c for c in kept if c.role == "answer"),
+        "dropped_billed_usd": billed(c for c in cs if c.item_id in dropped),
     }
+
+
+def _primary_vs_f_star(e: Mapping[str, Any]) -> dict[str, Any]:
+    row = next(r for r in e["rows"] if r["system"] == e["primary"])
+    return row["vs"][e["f_star"]]
 
 
 def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: bool) -> str:
@@ -386,10 +517,20 @@ def _statement(overall: str, chat: Mapping[str, Any], cfg: Mapping, dry_run: boo
         return ("DRY RUN: not a result. No saving of any kind is claimed or may be quoted. " + base)
     if overall == "PASS":
         f = chat["f_star"]
-        row = next(r for r in chat["rows"] if r["system"] == chat["primary"])
-        c = row["vs"][f]
+        c = _primary_vs_f_star(chat)
+        how = "billed costs"
+        w = chat.get("worst_case_estimate")
+        if w is not None:  # D14: quote the smaller of the two savings (the larger R)
+            cw = _primary_vs_f_star(w)
+            if cw["r"] > c["r"]:
+                c = cw
+                how = ("billed costs, with the unconfirmed attempts at their worst case: an "
+                       "estimate for those attempts; the smaller of the two scenario savings")
+            else:
+                how = ("billed costs, with the unconfirmed attempts at $0: the smaller of the two "
+                       "scenario savings")
         lo, hi = c["r_ci"]
-        return (f"Overall PASS. Measured on the chat test split (billed costs): R = {c['r']:.3f} "
+        return (f"Overall PASS. Measured on the chat test split ({how}): R = {c['r']:.3f} "
                 f"[90% CI {lo:.3f}, {hi:.3f}] against {system_label(f, cfg)}, i.e. a measured "
                 f"saving of {1 - c['r']:.1%} [90% CI {1 - hi:.1%}, {1 - lo:.1%}] with that baseline. "
                 "No savings figure is claimed for code. " + base)  # fmt: skip
@@ -415,25 +556,64 @@ def build_report(
     judge_prices: Mapping[str, Any] | None = None,
     notes: Sequence[str] = (),
     generated: str | None = None,
+    guard_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The report as a JSON-ready dict. `cfg` must come from ecoroute.m2.schema.load_config."""
+    """The report as a JSON-ready dict. `cfg` must come from ecoroute.m2.schema.load_config.
+
+    `guard_summary` (SpendGuard.summary()) and `guard_state` (the guard's state file contents,
+    optional) let a failed attempt's cost that the guard confirmed (an OpenRouter HTTP error
+    settled to $0; with the state, any settled amount, e.g. the /api/v1/generation cost of a
+    200-with-error) count as billed; any other failed attempt without a recorded cost is
+    unconfirmed and counted in both D14 scenarios."""
     settings = stats.settings_from_config(cfg)  # F1: the only way; refuses anything else
     if not dry_run and split != "test":
         raise ReportError("a result report is made on the test split only (protocol section 4)")
     calls, scores = list(calls), list(scores)
-    sysdata, audit = collect(cfg, calls, scores, routers, split)
-    endpoints = {ep: _analyse_endpoint(ep, sysdata[ep], settings) for ep in ("chat", "code")}
-    for ep, res in endpoints.items():
-        res["mde"] = _mde(ep, res, sysdata[ep], settings)
+    known = rp.guard_costs({"flags": (guard_summary or {}).get("flags") or [],
+                            "entries": (guard_state or {}).get("entries") or {}})  # fmt: skip
+    sysdata, audit, dropped = collect(cfg, calls, scores, routers, split, known)
+    endpoints: dict[str, dict[str, Any]] = {}
+    for ep in ("chat", "code"):
+        zero = _analyse_endpoint(ep, sysdata[ZERO][ep], settings)
+        differ = any(list(sysdata[ZERO][ep][k].cost) != list(sysdata[WORST][ep][k].cost)
+                     for k in sysdata[ZERO][ep])  # fmt: skip
+        worst = _analyse_endpoint(ep, sysdata[WORST][ep], settings) if differ else zero
+        if worst["f_star"] != zero["f_star"]:  # pragma: no cover - F* depends on quality only
+            raise ReportError(f"{ep}: F* differs between the cost scenarios")
+        outs = {ZERO: zero["outcome"], WORST: worst["outcome"]}
+        res = dict(zero)
+        res["outcome"] = (NOT_COMPUTED if NOT_COMPUTED in outs.values()
+                          else scenario_verdict(outs))  # fmt: skip
+        res["outcome_by_scenario"] = outs
+        res["scenarios_differ"] = differ
+        res["worst_case_estimate"] = None
+        if differ:
+            for r in worst["rows"]:
+                r["label"] = system_label(r["system"], cfg)
+            res["worst_case_estimate"] = {
+                "label": ("estimate: every unconfirmed attempt at its reserved worst case "
+                          "(D14); every other cost billed"),
+                "primary": worst["primary"], "f_star": worst["f_star"],
+                "outcome": worst["outcome"],
+                "outcome_note": worst["outcome_note"], "rows": worst["rows"],
+            }  # fmt: skip
+            if outs[ZERO] != outs[WORST]:
+                note = (f"the two cost scenarios disagree (unconfirmed attempts at $0: "
+                        f"{outs[ZERO]}; at their worst case, an estimate: {outs[WORST]}), so the "
+                        f"verdict is {res['outcome']} (D14)")  # fmt: skip
+                res["outcome_note"] = "; ".join(x for x in (res["outcome_note"], note) if x)
+        res["mde"] = _mde(ep, res, sysdata[ZERO][ep], settings)
         for r in res["rows"]:
             r["label"] = system_label(r["system"], cfg)
         if not any(r["system"] == settings.always_row for r in res["rows"]):
             raise ReportError(f"{ep}: the {settings.always_row} row is missing")  # U8
-    chat_o, code_o = endpoints["chat"]["outcome"], endpoints["code"]["outcome"]
-    if NOT_COMPUTED in (chat_o, code_o):
-        overall = NOT_COMPUTED
-    else:
-        overall = overall_verdict(chat_o, code_o)
+        endpoints[ep] = res
+    overall_by: dict[str, str] = {}
+    for s in COST_SCENARIOS:  # D14: each scenario's own overall verdict
+        o = (endpoints["chat"]["outcome_by_scenario"][s], endpoints["code"]["outcome_by_scenario"][s])
+        overall_by[s] = NOT_COMPUTED if NOT_COMPUTED in o else overall_verdict(*o)
+    overall = (NOT_COMPUTED if NOT_COMPUTED in overall_by.values()
+               else scenario_verdict(overall_by))  # fmt: skip
     protocol_path = Path(protocol_path)
     protocol_text = protocol_path.read_text(encoding="utf-8")
     g = dict(guard_summary or {})
@@ -457,11 +637,16 @@ def build_report(
                    [*cfg["models"], FIXED_ROUTER, UNCHANGED_ROUTER, AUTO_MODEL]},
         "endpoints": endpoints,
         "overall": overall,
+        "overall_by_scenario": overall_by,
+        "cost_scenarios": {ZERO: "every unconfirmed attempt at $0",
+                           WORST: "estimate: every unconfirmed attempt at its reserved worst case"},
         "statement": _statement(overall, endpoints["chat"], cfg, dry_run),
         "cost_basis": ("usage returned by the provider x prices checked on the record's "
                        "date, summed over every answer attempt of the item (retries included); "
                        "OpenRouter Auto: billed usage.cost; judge cost is grading cost, reported "
                        "apart and in no system's cost"),
+        "hard_stop_rule": HARD_STOP_RULE,
+        "dropped": [{"item_id": i, **d} for i, d in sorted(dropped.items())],
         "run_totals": {
             "billed_usd": g.get("spent_usd"),
             "held_usd_estimate": g.get("held_usd"),
@@ -469,7 +654,7 @@ def build_report(
                            "never part of a result"),
             "max_usd": g.get("max_usd"),
         },
-        "counts": _counts(calls, scores, split),
+        "counts": _counts(calls, scores, split, known, dropped),
         "prices": price_sources(cfg, judge_prices),
         "deviations": deviations(protocol_text),
         "known_limits": list(KNOWN_LIMITS),
@@ -482,6 +667,11 @@ def build_report(
                                      "(ODC-BY: attribution required)")},
             "code": {"dataset": (f"{cfg['datasets']['code']['name']} (dry-run placeholder)"
                                  if dry_run else cfg["datasets"]["code"]["name"]),
+                     "hf_id": MBPPPLUS["hf_id"], "revision": MBPPPLUS["revision"],
+                     "licence": (cfg["datasets"]["code"]["choices"]
+                                 .get(cfg["datasets"]["code"]["name"], {}).get("licence")
+                                 or MBPPPLUS["licence"]),
+                     "attribution": MBPPPLUS["attribution"],
                      "choices": cfg["datasets"]["code"]["choices"]},
         },
         "items": audit,
@@ -528,26 +718,40 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
         f"sha256 `{p['sha256']}`. Unchanged router artifact sha256 `{rep['unchanged_router_sha256']}`."),
         "",
         "Every cost in the result tables is **billed**: " + rep["cost_basis"] + ". No cost in a "
-        "result is an estimate.",
+        "result is an estimate, except in the worst-case scenario (D14), which is shown only when "
+        "an attempt's billed cost is unconfirmed and is labelled estimate.",
         "",
         "## Verdict",
         "",
         (f"Pre-registered rule (protocol section 10): E = {lab[pr['primary']]}; delta = "
         f"{pr['delta']}; PASS iff lower(D_F*) >= -delta and upper(R_F*) <= {pr['cost_ratio_max']}; "
-        f"{pct} paired-bootstrap percentile CIs, {pr['resamples']:,} resamples, seed {pr['seed']}."),
+        f"{pct} paired-bootstrap percentile CIs, {pr['resamples']:,} resamples, seed {pr['seed']}. "
+        "D12: a cost FAIL becomes INCONCLUSIVE when lower(D_F*) <= +delta < upper(D_F*). D14: the "
+        "verdict is computed with every unconfirmed attempt at $0 and at its worst case, and kept "
+        "only if both agree, else INCONCLUSIVE."),
         "",
-        f"| endpoint | F* (baseline) | D_F* [{pct} CI] | R_F* billed [{pct} CI] | verdict |",
+        f"| endpoint | F* (baseline) | D_F* [{pct} CI] | R_F* [{pct} CI] | verdict |",
         "|---|---|---|---|---|",
     ]  # fmt: skip
     for ep in ("chat", "code"):
         e = rep["endpoints"][ep]
-        prim = next(r for r in e["rows"] if r["system"] == e["primary"])
-        c = prim["vs"][e["f_star"]]
+        c = _primary_vs_f_star(e)
         role = " (primary)" if ep == pr["primary_endpoint"] else ""
-        out.append(f"| {ep}{role} | {lab[e['f_star']]} | {_with_ci(c['d'], c['d_ci'])} | "
+        w = e.get("worst_case_estimate")
+        tag = ", billed, unconfirmed at $0" if w is not None else ""
+        out.append(f"| {ep}{role}{tag} | {lab[e['f_star']]} | {_with_ci(c['d'], c['d_ci'])} | "
                    f"{_ratio_ci(c['r'], c['r_ci'])} | **{e['outcome']}** |")  # fmt: skip
+        if w is not None:
+            cw = _primary_vs_f_star({**w, "primary": e["primary"]})
+            out.append(f"| {ep}{role}, unconfirmed at worst case (estimate) | {lab[w['f_star']]} | "
+                       f"{_with_ci(cw['d'], cw['d_ci'])} | {_ratio_ci(cw['r'], cw['r_ci'])} | "
+                       f"{w['outcome']} (this scenario) |")  # fmt: skip
     out += ["", (f"**Overall verdict: {rep['overall']}** (chat is primary; code can only block a "
             "pass by failing)."), ""]  # fmt: skip
+    ob = rep.get("overall_by_scenario") or {}
+    if len(set(ob.values())) > 1:
+        out += [(f"- overall by cost scenario: unconfirmed at $0 {ob.get(ZERO)}; at worst case "
+                 f"(estimate) {ob.get(WORST)}; they differ, so INCONCLUSIVE (D14).")]  # fmt: skip
     for ep in ("chat", "code"):
         note = rep["endpoints"][ep]["outcome_note"]
         if note:
@@ -557,26 +761,17 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
     for ep in ("chat", "code"):
         e = rep["endpoints"][ep]
         grade = "blind judge, (s - 1) / 9" if ep == "chat" else "hidden tests, pass@1"
+        w = e.get("worst_case_estimate")
+        basis = ("Costs billed, USD; unconfirmed attempts at $0." if w is not None
+                 else "Costs billed, USD.")  # fmt: skip
         out += [f"## {ep.capitalize()} results (n = {e['n']})", "",
-                f"q in [0, 1] ({grade}); ungraded items count as q = 0. Costs billed, USD.", "",
-                ("| system | n | mean q | billed total | billed per item | ungraded | retries "
-                "| unconfirmed timeouts |"),
-                "|---|---|---|---|---|---|---|---|"]  # fmt: skip
-        for r in e["rows"]:
-            out.append(f"| {r['label']} | {r['n']} | {_f(r['mean_q'])} | "
-                       f"{_usd(r['billed_total_usd'])} | {_usd(r['billed_per_item_usd'])} | "
-                       f"{r['ungraded']} | {r['retries']} | {r['timeouts_unconfirmed']} |")  # fmt: skip
-        fixed = pr["fixed_order"]
-        out += ["", (f"D_F = mean(q_system - q_F) and R_F = billed sum(c_system) / sum(c_F), each "
-                f"with its {pct} CI:"), "",
-                "| system | " + " | ".join(f"D vs {lab[f]} | R vs {lab[f]}" for f in fixed) + " |",
-                "|---|" + "---|---|" * len(fixed)]  # fmt: skip
-        for r in e["rows"]:
-            cells = []
-            for f in fixed:
-                c = r["vs"][f]
-                cells += [_with_ci(c["d"], c["d_ci"]), _ratio_ci(c["r"], c["r_ci"])]
-            out.append(f"| {r['label']} | " + " | ".join(cells) + " |")
+                (f"q in [0, 1] ({grade}); every q is a real grade (pending items refuse the "
+                 f"report, D10(c), D15(c)). {basis}"), ""]  # fmt: skip
+        out += _result_tables(e["rows"], pr["fixed_order"], lab, pct, "billed")
+        if w is not None:
+            out += ["", (f"Worst-case scenario ({w['label']}); its verdict {w['outcome']}. Costs in "
+                    "this table are an estimate where an attempt is unconfirmed:"), ""]  # fmt: skip
+            out += _result_tables(w["rows"], pr["fixed_order"], lab, pct, "estimate")
         m = e["mde"]
         out += ["", (f"MDE at this run's size (n = {m['n']}; MDE = {m['factor']} x SD_d / sqrt(n), "
                 f"80% power, one-sided 0.05; equal-quality margin delta = {m['delta']}):"), ""]  # fmt: skip
@@ -593,20 +788,39 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
 
     k = rep["counts"]
     t = rep["run_totals"]
+    ua, uj = k["unconfirmed"]["answer"], k["unconfirmed"]["judge"]
+    codes = ", ".join(f"{c} {n}" for c, n in k["hard_stop_codes"].items()) or "none"
     out += ["## Calls and costs", "",
             (f"- attempts {k['attempts']} (answers {k['answer_attempts']}, judge "
             f"{k['judge_attempts']}); retries {k['retries']}; unconfirmed timeouts "
-            f"{k['timeouts_unconfirmed']}; HTTP errors {k['http_errors']}; stopped at max_tokens "
-            f"(kept as is) {k['stopped_at_limit']}; hard-stopped calls {k['hard_stopped']}."),
-            f"- ungraded answers {k['ungraded']}: "
-            + (", ".join(f"{lab.get(m, m)} {n}" for m, n in k["ungraded_by_system"].items())
-               or "none") + ".",
+            f"{k['timeouts_unconfirmed']}; HTTP errors {k['http_errors']}; refusals (D9(a), graded "
+            f"as empty answers) {k['refusals']}; stopped at max_tokens (kept as is) "
+            f"{k['stopped_at_limit']}, of which without text {k['stopped_at_limit_without_text']}; "
+            f"hard-stopped calls {k['hard_stopped']}."),
+            (f"- hard stops by code: {codes}; of which 4xx {k['hard_stops_4xx']}. Rule: "
+            f"{rep['hard_stop_rule']}."),
+            (f"- unconfirmed attempts (D14): answers {ua['attempts']}, judge {uj['attempts']}; "
+            f"scenario zero counts them at $0; scenario worst case at answers "
+            f"{_usd(ua[WORST]['usd_estimate'])}, judge {_usd(uj[WORST]['usd_estimate'])} "
+            "(estimate, worst case of attempts whose billing is unconfirmed)."),
+            (f"- content-policy drops (D16): {k['dropped_items']} item(s), "
+            f"{k['policy_refusals']} policy-refusal record(s); billed for dropped items (in no "
+            f"system's cost) {_usd(k['dropped_billed_usd'])}."),
+            "- pending requests or grades: 0 (the report refuses while any is pending).",
             (f"- billed in this split: answers {_usd(k['answers_billed_usd'])}, judge (grading, in "
             f"no system's cost) {_usd(k['judge_billed_usd'])}."),
             (f"- whole run, billed (spending guard): {_usd(t['billed_usd'])} of the "
             f"{_usd(t['max_usd'])} cap."),
             f"- held at worst case: {_usd(t['held_usd_estimate'])} ({t['held_label']}).",
             ""]  # fmt: skip
+    if rep.get("dropped"):
+        out += ["## Items dropped for every system (D16)", "",
+                "| item id | endpoint | system | role | status | HTTP status |",
+                "|---|---|---|---|---|---|"]
+        for d in rep["dropped"]:
+            out.append(f"| {d['item_id']} | {d['endpoint']} | {lab.get(d['system'], d['system'])} "
+                       f"| {d['role']} | {d['status']} | {d['http_status']} |")  # fmt: skip
+        out.append("")
     out += ["## Prices (official pages, with the date read)", "",
             "| what | in $/Mtok | out $/Mtok | checked | source |", "|---|---|---|---|---|"]
     for pr_ in rep["prices"]:
@@ -619,12 +833,38 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
     if rep["notes"]:
         out += ["", "## Notes", ""] + [f"- {x}" for x in rep["notes"]]
     d = rep["data"]
+    code = d["code"]
     out += ["", "## Data", "",
             f"- chat: {d['chat']['attribution']}.",
-            f"- code: {d['code']['dataset'] or 'not chosen yet'}.",
+            (f"- code: {code['dataset'] or 'not chosen yet'}: {code['attribution']}, revision "
+            f"{code['revision']}, licence {code['licence']}."),
             ("- This report holds item ids and sha256 hashes only (per-item rows in the JSON file); "
             "no prompt or answer text."), ""]  # fmt: skip
     return "\n".join(out)
+
+
+def _result_tables(rows: Sequence[Mapping[str, Any]], fixed: Sequence[str], lab: Mapping[str, str],
+                   pct: str, kind: str) -> list[str]:  # fmt: skip
+    """The results and D/R tables of one cost scenario; `kind` "billed" or "estimate" (the
+    worst-case scenario, where unconfirmed attempts count at their worst case)."""
+    out = [(f"| system | n | mean q | {kind} total | {kind} per item | retries "
+            "| unconfirmed attempts |"),
+           "|---|---|---|---|---|---|---|"]  # fmt: skip
+    for r in rows:
+        out.append(f"| {r['label']} | {r['n']} | {_f(r['mean_q'])} | "
+                   f"{_usd(r['billed_total_usd'])} | {_usd(r['billed_per_item_usd'])} | "
+                   f"{r['retries']} | {r['timeouts_unconfirmed']} |")  # fmt: skip
+    out += ["", (f"D_F = mean(q_system - q_F) and R_F = sum(c_system) / sum(c_F), each "
+            f"with its {pct} CI:"), "",
+            "| system | " + " | ".join(f"D vs {lab[f]} | R vs {lab[f]}" for f in fixed) + " |",
+            "|---|" + "---|---|" * len(fixed)]  # fmt: skip
+    for r in rows:
+        cells = []
+        for f in fixed:
+            c = r["vs"][f]
+            cells += [_with_ci(c["d"], c["d_ci"]), _ratio_ci(c["r"], c["r_ci"])]
+        out.append(f"| {r['label']} | " + " | ".join(cells) + " |")
+    return out
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -684,8 +924,6 @@ def read_records(path: str | Path) -> tuple[list[CallRecord], list[ScoreRecord]]
 def replay_items(items: Sequence[Any], manifest: Mapping) -> list[Any]:
     """ecoroute.m2.replay.ReplayItem for each harness WorkItem (text in memory only), with the
     manifest's language."""
-    from ecoroute.m2 import replay as rp
-
     index = rp.manifest_index(manifest)
     return [rp.ReplayItem(it.item_id, it.split, it.endpoint, it.text,
                           index[it.item_id]["language"]) for it in items]  # fmt: skip
@@ -694,15 +932,20 @@ def replay_items(items: Sequence[Any], manifest: Mapping) -> list[Any]:
 def router_rows(
     cfg: Mapping, calls: Sequence[CallRecord], scores: Sequence[ScoreRecord],
     items: Sequence[Any], manifest: Mapping, eco: Any, params: Mapping, split: str,
+    guard: Mapping[str, Any] | None = None,
 ) -> dict[str, list[Any]]:  # fmt: skip
     """Offline replay ($0, no call) of the unchanged router (eco's own decision) and of the fixed
-    router (`params` from the tuner) on `items`, over the saved outcomes of the three models."""
-    from ecoroute.m2 import replay as rp
-
+    router (`params` from the tuner) on `items`, over the saved outcomes of the three models
+    (cost scenario zero; the report prices each choice in both scenarios itself). The items
+    dropped under D16 are left out. A pending request or grade raises ReportError."""
     models = list(cfg["models"])
-    its = replay_items(items, manifest)
-    outcomes = rp.saved_outcomes([c for c in calls if c.split == split],
-                                 [s for s in scores if s.split == split], models, manifest)  # fmt: skip
+    split_calls = [c for c in calls if c.split == split]
+    try:
+        outcomes = rp.saved_outcomes(split_calls, [s for s in scores if s.split == split], models,
+                                     manifest, scenario=ZERO, guard=guard)  # fmt: skip
+    except rp.ReplayError as err:
+        raise ReportError(str(err)) from None
+    its = [it for it in replay_items(items, manifest) if it.item_id not in outcomes.dropped]
     preds = rp.predict(eco, its, models)
     return {
         UNCHANGED_ROUTER: rp.replay_unchanged(its, preds, outcomes),
@@ -715,13 +958,24 @@ def report_from_run(
     params: Mapping, *, split: str, run_id: str, protocol_path: str | Path, dry_run: bool = False,
     guard_summary: Mapping[str, Any] | None = None, judge_prices: Mapping[str, Any] | None = None,
     notes: Sequence[str] = (),
+    guard_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
-    """build_report from a finished stage: its records, the router replays and the metadata."""
+    """build_report from a finished stage: its records, the router replays and the metadata.
+    `guard_state`: the spending guard's state file contents (optional; see build_report)."""
     calls, scores = read_records(records_path)
-    routers = router_rows(cfg, calls, scores, items, manifest, eco, params, split)
+    guard = {"flags": (guard_summary or {}).get("flags") or [],
+             "entries": (guard_state or {}).get("entries") or {}}  # fmt: skip
+    routers = router_rows(cfg, calls, scores, items, manifest, eco, params, split, guard)
     return build_report(cfg, calls, scores, routers, split=split, run_id=run_id,
                         protocol_path=protocol_path, dry_run=dry_run, guard_summary=guard_summary,
-                        judge_prices=judge_prices, notes=notes)  # fmt: skip
+                        judge_prices=judge_prices, notes=notes,
+                        guard_state=guard_state)  # fmt: skip
+
+
+def read_guard_state(path: str | Path) -> dict[str, Any]:
+    """The spending guard's state file (read only): its per-attempt entries give the billed
+    amount of every settled attempt, e.g. a 200-with-error settled from the generation lookup."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------- dry run (fake, $0)
@@ -784,11 +1038,10 @@ def dry_run_manifest(items: Sequence[Any]) -> dict:
 
 def dry_run_tune(cfg: Mapping, manifest: Mapping, eco: DryRunEco, records_path: str | Path,
                  items: Sequence[Any]) -> dict:  # fmt: skip
-    """The real tuner (ecoroute.m2.replay.tune, tuning ids only) on the dry run's tuning records."""
-    from ecoroute.m2 import replay as rp
-
+    """The real tuner (ecoroute.m2.replay.tune, tuning ids only) on the dry run's tuning records
+    (unconfirmed attempts at their worst case, D14)."""
     calls, scores = read_records(records_path)
     models = list(cfg["models"])
-    outcomes = rp.saved_outcomes(calls, scores, models, manifest)
+    outcomes = rp.saved_outcomes(calls, scores, models, manifest, scenario=rp.WORST_CASE)
     its = replay_items(items, manifest)
     return rp.tune(cfg, manifest, eco.router, its, rp.predict(eco, its, models), outcomes)

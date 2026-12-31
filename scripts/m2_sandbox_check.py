@@ -9,8 +9,10 @@ sandbox the harness uses (ecoroute.m2.sandbox, default limits), the D17 validity
 - the reference solution, which must pass;
 - a broken solution, the reference plus a redefinition of the tested function (the first function
   of the reference called by the task's first test) that returns object(), which must fail.
-A reference that does not pass is run once more with only the memory raised, to name the reason
-(timeout / memory / ...); that run never decides validity.
+A reference that does not pass (other than by a timeout) is run once more with the memory raised
+(sandbox.DIAGNOSE_MEMORY_MB, 4,096 MB) and the per-case timeout also raised to 60 s
+(sandbox.DIAGNOSE_CASE_TIMEOUT_S), so that a slower run with more memory is not cut short, to
+name the reason (timeout / memory / ...); that run never decides validity.
 
 Free: no provider call, no key, no network (runs use --network none and --pull never). Needs
 Docker and the sandbox image (Sandbox().build_image(), see ecoroute.m2.sandbox).

@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 import yaml
 
-from ecoroute.m2.schema import CallRecord, ScoreRecord
+from ecoroute.m2.schema import COST_SCENARIOS, CallRecord, ScoreRecord
 
 # Protocol section 8, verbatim: written to configs/m2-fixed-router.yaml with the parameters.
 OBJECTIVE = (
@@ -136,12 +136,95 @@ def items_from_cache(rows: Iterable[Mapping], manifest: Mapping, split: str) -> 
 
 @dataclass(frozen=True)
 class Outcome:
-    """One model's saved result on one item: score and billed cost (all answer attempts)."""
+    """One model's saved result on one item: score and cost (all answer attempts) in one cost
+    scenario (D14); `unconfirmed` counts the attempts whose billed cost is unconfirmed."""
 
     q: float
     cost_usd: float
     answer_sha256: str | None
     grader: str
+    unconfirmed: int = 0
+
+
+class Outcomes(dict):
+    """saved_outcomes' result: (item id, model) -> Outcome, with `dropped` (D16: item id ->
+    the call that dropped it) and the cost `scenario` used."""
+
+    dropped: dict[str, dict[str, Any]]
+    scenario: str
+
+
+# ---------------------------------------------------------------- costs (D14) and drops (D16)
+
+ZERO, WORST_CASE = "zero", "worst_case"  # D14: unconfirmed attempts at $0 / at their worst case
+if set(COST_SCENARIOS) != {ZERO, WORST_CASE}:  # pragma: no cover - the frozen D14 value
+    raise ImportError(f"pass_rule.unconfirmed_cost_scenarios is {COST_SCENARIOS!r}")
+POLICY_REFUSAL_KIND = "policy_refusal"  # D16 (ecoroute.m2.harness writes it as error_kind)
+_MISSING = object()
+
+
+def guard_costs(guard: Mapping[str, Any] | None) -> dict[str, float | None]:
+    """call id -> the billed USD the spending guard confirmed for it (float), or None while the
+    guard still holds it at its worst case. From the guard's state file contents (`entries`,
+    with each settled attempt's billed amount, e.g. an OpenRouter 200-with-error settled from
+    the /api/v1/generation cost) and/or its summary (`flags`: `error_not_charged` is an
+    OpenRouter HTTP error settled to $0). An empty mapping when nothing is known."""
+    out: dict[str, float | None] = {}
+    if not guard:
+        return out
+    for f in guard.get("flags") or []:
+        if isinstance(f, Mapping) and f.get("flag") == "error_not_charged":
+            out[str(f.get("call_id"))] = 0.0
+    for cid, e in (guard.get("entries") or {}).items():
+        if isinstance(e, Mapping) and e.get("status") == "settled" and e.get("billed") is not None:
+            out[str(cid)] = float(e["billed"])
+        else:
+            out[str(cid)] = None
+    return out
+
+
+def attempt_cost(c: CallRecord, known: Mapping[str, float | None] | None = None
+                 ) -> tuple[float, float | None]:  # fmt: skip
+    """(billed USD, None) when the attempt's cost is confirmed, else (0.0, its worst case).
+
+    Confirmed: the record's cost_usd (billed usage x prices); a connection never established
+    (nothing sent, the reservation was cancelled); or the guard's settled amount (`known`, from
+    guard_costs). Unconfirmed (D14): `timeout_unconfirmed`, an Anthropic HTTP error the guard
+    holds, an OpenRouter 200-with-error without usage, and any failed attempt the guard does
+    not show as settled (an error record without cost_usd and no guard information)."""
+    if c.cost_usd is not None:
+        return float(c.cost_usd), None
+    if known:
+        v = known.get(c.call_id, _MISSING)
+        if isinstance(v, float):
+            return v, None
+    if c.status == "error" and c.error_kind == "connect_error":
+        return 0.0, None
+    return 0.0, float(c.worst_case_usd)
+
+
+def scenario_cost(c: CallRecord, scenario: str, known: Mapping[str, float | None] | None = None
+                  ) -> tuple[float, bool]:  # fmt: skip
+    """(USD counted for the attempt in `scenario`, True if it is unconfirmed). zero: an
+    unconfirmed attempt at $0; worst_case: at its worst_case_usd (an estimate)."""
+    if scenario not in COST_SCENARIOS:
+        raise ReplayError(f"unknown cost scenario {scenario!r} (one of {COST_SCENARIOS})")
+    billed, worst = attempt_cost(c, known)
+    if worst is None:
+        return billed, False
+    return (0.0 if scenario == ZERO else worst), True
+
+
+def dropped_items(calls: Iterable[CallRecord]) -> dict[str, dict[str, Any]]:
+    """D16: item id -> {system, role, status, http_status} of the first call (answer or judge,
+    any system) rejected with a content-policy error. Such an item leaves every system."""
+    out: dict[str, dict[str, Any]] = {}
+    for c in calls:
+        if c.error_kind == POLICY_REFUSAL_KIND and c.item_id not in out:
+            out[c.item_id] = {"split": c.split, "endpoint": c.endpoint, "system": c.model,
+                              "role": c.role, "status": c.status,
+                              "http_status": c.http_status}  # fmt: skip
+    return out
 
 
 def saved_outcomes(
@@ -149,13 +232,26 @@ def saved_outcomes(
     scores: Iterable[ScoreRecord],
     models: Sequence[str],
     manifest: Mapping,
-) -> dict[tuple[str, str], Outcome]:
+    *,
+    scenario: str = WORST_CASE,
+    guard: Mapping[str, Any] | None = None,
+) -> Outcomes:
     """(item id, model) -> Outcome from the saved answer and score records of the pool models.
 
-    The cost is the sum of the billed cost of every answer attempt (retries included). An attempt
-    still `timeout_unconfirmed` has no billed cost yet, so the replay refuses until it is
-    reconciled (no estimate enters a result). Records of other systems (OpenRouter Auto) and
-    judge calls are ignored here. Every record's split and item sha256 must match the manifest."""
+    The cost is the sum over every answer attempt (retries included) in the cost `scenario`
+    (D14): billed cost, and each unconfirmed attempt at $0 (zero) or at its worst case
+    (worst_case, the tuner's scenario, section 8). `guard`: the spending guard's state and/or
+    summary (guard_costs), so a cost the guard confirmed counts as billed.
+    D16: an item with a content-policy record (answer or judge, any system) is left out for
+    every model (listed in `.dropped`). Pending (D10(b), D15): an answer without an ok record,
+    an ok answer without a score, or an `ungraded` score refuses the replay (never q = 0).
+    Records of other systems (OpenRouter Auto) and judge calls are otherwise ignored here.
+    Every record's split and item sha256 must match the manifest."""
+    if scenario not in COST_SCENARIOS:
+        raise ReplayError(f"unknown cost scenario {scenario!r} (one of {COST_SCENARIOS})")
+    calls, scores = list(calls), list(scores)
+    known = guard_costs(guard)
+    dropped = dropped_items(calls)
     index = manifest_index(manifest)
     pool = set(models)
 
@@ -169,37 +265,49 @@ def saved_outcomes(
             raise ReplayError(f"record for item {rec.item_id}: item_sha256 differs from manifest")
 
     cost: dict[tuple[str, str], float] = {}
+    unconfirmed: dict[tuple[str, str], int] = {}
     answer: dict[tuple[str, str], str] = {}
     for c in calls:
         if c.role != "answer" or c.model not in pool:
             continue
         check(c, c.item_sha256)
+        if c.item_id in dropped:
+            continue
         if c.provider != "anthropic":
             raise ReplayError(f"answer of {c.model} on {c.item_id} is not from the Anthropic API")
         key = (c.item_id, c.model)
-        if c.status == "timeout_unconfirmed":
-            raise ReplayError(f"call {c.call_id} is timeout_unconfirmed: reconcile it first")
-        cost[key] = cost.get(key, 0.0) + float(c.cost_usd or 0.0)
+        usd, unconf = scenario_cost(c, scenario, known)
+        cost[key] = cost.get(key, 0.0) + usd
+        unconfirmed[key] = unconfirmed.get(key, 0) + int(unconf)
         if c.status == "ok":
             if key in answer:
                 raise ReplayError(f"two ok answers of {c.model} on item {c.item_id}")
             answer[key] = c.answer_sha256
-    out: dict[tuple[str, str], Outcome] = {}
+    no_ok = sorted(set(cost) - set(answer))
+    if no_ok:
+        raise ReplayError(f"{len(no_ok)} answer(s) are pending (no ok attempt yet), e.g. "
+                          f"{no_ok[0]}: run the same stage again (D10(b))")  # fmt: skip
+    out = Outcomes()
+    out.dropped, out.scenario = dropped, scenario
     for s in scores:
         if s.model not in pool:
             continue
         check(s)
+        if s.item_id in dropped:
+            continue
         key = (s.item_id, s.model)
         if key in out:
             raise ReplayError(f"two scores of {s.model} on item {s.item_id}")
         if key not in cost:
             raise ReplayError(f"score of {s.model} on item {s.item_id} has no answer record")
-        if s.grader != "ungraded" and key not in answer:
-            raise ReplayError(f"{s.model} on item {s.item_id} is graded but has no ok answer")
-        out[key] = Outcome(s.q, cost[key], answer.get(key), s.grader)
+        if s.grader == "ungraded":
+            raise ReplayError(f"{s.model} on item {s.item_id} is ungraded: pending, never q = 0 "
+                              "(D15(c)); run the same stage again")  # fmt: skip
+        out[key] = Outcome(s.q, cost[key], answer.get(key), s.grader, unconfirmed[key])
     missing = sorted(set(cost) - set(out))
     if missing:
-        raise ReplayError(f"{len(missing)} answer(s) have no score record, e.g. {missing[0]}")
+        raise ReplayError(f"{len(missing)} answer(s) have no score record (pending), e.g. "
+                          f"{missing[0]}")  # fmt: skip
     return out
 
 
@@ -460,12 +568,20 @@ def tune(
     outcomes: Mapping[tuple[str, str], Outcome],
 ) -> dict:
     """Full grid search of the pre-registered fix space on the tuning split (protocol section 8).
-    Returns what configs/m2-fixed-router.yaml holds."""
+    Returns what configs/m2-fixed-router.yaml holds.
+
+    `outcomes` should come from saved_outcomes (scenario worst_case: an unconfirmed tuning
+    attempt counts at its worst case, D14). The items it dropped (D16, `outcomes.dropped`)
+    leave the objective and the calibration; the rest of the tuning items must all be there."""
     guard_tuning_only(manifest, items, preds, outcomes)
+    if getattr(outcomes, "scenario", WORST_CASE) != WORST_CASE:
+        raise ReplayError("the tuner counts unconfirmed attempts at their worst case (D14)")
+    dropped = set(getattr(outcomes, "dropped", {}) or {})
+    items = [it for it in items if it.item_id not in dropped]
     models = list(cfg["models"])
     fr = cfg["fixed_router"]
     index = manifest_index(manifest)
-    want = {i for i, m in index.items() if m["split"] == "tuning"}
+    want = {i for i, m in index.items() if m["split"] == "tuning"} - dropped
     got = {it.item_id for it in items}
     if got != want:
         raise ReplayError(
@@ -546,6 +662,8 @@ def tune(
         "models": models,
         "tuning_items": {ep: sum(1 for i in ids if index[i]["endpoint"] == ep) for ep in endpoints},
         "tuning_ids_sha256": hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest(),
+        "dropped_items": sorted(dropped),  # D16: ids only
+        "cost_scenario": WORST_CASE,  # D14: unconfirmed tuning attempts at their worst case
         "grid_points": len(points),
         "feasible_points": len(feasible),
         "constraint_met": bool(ok),
