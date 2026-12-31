@@ -326,6 +326,25 @@ def test_anthropic_text_blocks_only_never_thinking():
     assert reply.text == "AB" and reply.output_blocks == 4
 
 
+def test_anthropic_only_type_text_blocks_count_even_with_a_text_key():
+    """Synthetic: a non-text block that carries a `text` key (not a documented shape) is still
+    excluded; only type "text" blocks make the answer."""
+    def h(request):
+        return httpx.Response(200, json={"model": HAIKU, "stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "t", "text": MARKER_ANSWER, "signature": "s"},
+            {"type": "text", "text": "A"}],
+            "usage": {"input_tokens": 1, "output_tokens": 9}})  # fmt: skip
+
+    reply = handler_client("anthropic", h).send(AnthropicClient.body(HAIKU, "q", 16000))
+    assert reply.text == "A" and reply.output_blocks == 2
+
+
+def test_reprs_show_short_codes_only():
+    err = ClientError("http_429", 429, True, usage={"x": MARKER_ANSWER}, generation_id="gen-1")
+    assert repr(err) == "ClientError('http_429', http_status=429)"
+    assert repr(AnthropicClient(MARKER_KEY, timeout_s=1)) == "AnthropicClient()"
+    assert repr(OpenRouterClient(MARKER_KEY, timeout_s=1)) == "OpenRouterClient()"
+
 @pytest.mark.parametrize("stop", ["tool_use", "pause_turn", "stop_sequence",
                                   "model_context_window_exceeded", None, 5])  # fmt: skip
 def test_anthropic_unexpected_stop_is_a_client_error_with_usage(stop):
@@ -460,6 +479,18 @@ def test_openrouter_message_refusal_alone_gives_empty_text():
     reply = handler_client("openrouter", h).send(OpenRouterClient.auto_body(CLAUDE_SLUGS, "q", 16000))
     assert reply.text == "" and reply.refused
 
+
+def test_openrouter_content_filter_alone_gives_empty_text():
+    """finish_reason content_filter with message.refusal null and content set: still a refusal
+    (the finish reason alone decides; scripted shape, the fake always sets message.refusal)."""
+    def h(request):
+        return httpx.Response(200, json={"id": "gen-1", "model": CLAUDE_SLUGS[0], "choices": [{
+            "finish_reason": "content_filter", "message": {
+                "role": "assistant", "content": MARKER_ANSWER, "refusal": None}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "cost": 0}})  # fmt: skip
+
+    reply = handler_client("openrouter", h).send(OpenRouterClient.auto_body(CLAUDE_SLUGS, "q", 16000))
+    assert reply.text == "" and reply.refused and reply.stop == "content_filter"
 
 def test_openrouter_answer_is_message_content_never_reasoning():
     def h(request):
