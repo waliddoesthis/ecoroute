@@ -19,8 +19,10 @@ from ecoroute.data import bigcodebench, routerarena, routerbench, sprout
 
 def summarise(outcomes: pd.DataFrame, prompts: pd.DataFrame) -> str:
     lines = [
-        f"outcomes: {len(outcomes):,} rows, {outcomes.prompt_id.nunique():,} prompts, "
-        f"{outcomes.model.nunique()} models",
+        (
+            f"outcomes: {len(outcomes):,} rows, {outcomes.prompt_id.nunique():,} prompts, "
+            f"{outcomes.model.nunique()} models"
+        ),
         "rows per source: " + outcomes.source.value_counts().to_string().replace("\n", ", "),
         "prompts per split: "
         + outcomes.drop_duplicates("prompt_id")

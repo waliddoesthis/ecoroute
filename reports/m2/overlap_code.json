@@ -1,0 +1,56 @@
+{
+ "endpoint": "code",
+ "dataset": {
+  "name": "evalplus/mbppplus",
+  "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+  "licence": "Apache-2.0"
+ },
+ "references": {
+  "sources": {
+   "SPROUT": "CARROT-LLM-Routing/SPROUT",
+   "BigCodeBench": "bigcode/bigcodebench split v0.1.4 (instruct_prompt)",
+   "RouterArena": "RouteWorks/RouterArena split full"
+  },
+  "prompts": {
+   "SPROUT": 44241,
+   "BigCodeBench": 1140,
+   "RouterArena": 8400
+  }
+ },
+ "thresholds": {
+  "exact_hash": true,
+  "ngram": 8,
+  "jaccard_max": 0.5,
+  "embed_model": "BAAI/bge-small-en-v1.5",
+  "cosine_max": 0.9
+ },
+ "dropped": {
+  "overlap_exact": 0,
+  "overlap_ngram": 0,
+  "overlap_embedding": 0
+ },
+ "dropped_by_source": {
+  "exact": {
+   "SPROUT": 0,
+   "BigCodeBench": 0,
+   "RouterArena": 0
+  },
+  "ngram": {
+   "SPROUT": 0,
+   "BigCodeBench": 0,
+   "RouterArena": 0
+  },
+  "embedding": {
+   "SPROUT": 0,
+   "BigCodeBench": 0,
+   "RouterArena": 0
+  }
+ },
+ "selected_items_checked": 123,
+ "overlap_after_filtering": {
+  "exact": 0,
+  "ngram": 0,
+  "embedding": 0
+ },
+ "hits": []
+}

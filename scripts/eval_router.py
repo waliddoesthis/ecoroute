@@ -72,7 +72,7 @@ def main() -> None:
     commit = (
         args.commit
         or subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+            ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False
         ).stdout.strip()
         or "unknown"
     )
@@ -100,7 +100,7 @@ def main() -> None:
         "commit": commit,
         "source": args.source,
         "split": "test (prompt-id hash bucket, 10%)",
-        "n_test_prompts": int(len(Y)),
+        "n_test_prompts": len(Y),
         "models": names,
         "reference": names[ref],
         "reference_accuracy": ref_acc,
