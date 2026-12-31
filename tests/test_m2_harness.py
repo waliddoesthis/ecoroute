@@ -200,12 +200,14 @@ class FakeSandbox:
 
 
 def make(tmp_path, cfg, items, fake, *, cap=50, workers=2, stage="pilot", sandbox=None,
-         state=None, out=None, key="test-key", fee=True, lines=None):  # fmt: skip
+         state=None, out=None, key="test-key", fee=True, lines=None, sleep=None):  # fmt: skip
     kw = {} if fee else {"openrouter_fee_rate": 0, "openrouter_fee_min_usd": 0}
     guard = SpendGuard(cap, state or tmp_path / "state.json", **kw)
     a = AnthropicClient(key, timeout_s=5, transport=httpx.MockTransport(fake.anthropic))
     o = OpenRouterClient(key, timeout_s=5, transport=httpx.MockTransport(fake.openrouter))
     hkw = {} if fee else {"fee_rate": 0, "fee_min_usd": 0}
+    if sleep is not None:
+        hkw["sleep"] = sleep
     return hs.Harness(cfg, stage, items, guard, out or tmp_path / "run", anthropic=a,
                       openrouter=o, sandbox=sandbox or FakeSandbox(), workers=workers,
                       backoff_s=0, printer=(lines if lines is not None else []).append,
@@ -453,30 +455,48 @@ def test_retries_and_timeouts_are_counted_and_reserved(tmp_path, cfg):
                 return httpx.ReadTimeout("timed out")
         if body["model"] == OPUS:
             return httpx.Response(503, json={"error": "overloaded"})
-        if body["model"] == SONNET:
-            return httpx.Response(400, json={"error": "bad"})
         return None
 
     fake = Fake(anth=anth)
     lines = []
-    h = make(tmp_path, cfg, [chat_item(1, "tuning")], fake, stage="tune", lines=lines)
-    assert h.run() == 0
+    item = chat_item(1, "tuning")
+    h = make(tmp_path, cfg, [item], fake, stage="tune", lines=lines)
+    assert h.run() == hs.EXIT_PENDING  # D10(b): Opus is pending after its round
     path = tmp_path / "run" / "records.jsonl"
     haiku = sorted(calls_of(path, model=HAIKU, role="answer"), key=lambda r: r["attempt"])
     assert [(r["attempt"], r["status"], r["error_kind"]) for r in haiku] == [
         (1, "error", "http_429"), (2, "timeout_unconfirmed", "timeout"), (3, "ok", None)]
     opus = calls_of(path, model=OPUS, role="answer")
     assert len(opus) == 3 and {r["http_status"] for r in opus} == {503}  # max 2 retries
-    assert len(calls_of(path, model=SONNET, role="answer")) == 1  # 400 is not retried
     assert fake.count("anthropic", HAIKU) == 3 and fake.count("anthropic", OPUS) == 3
     s = h.summary()
-    assert s["retries"] == 4 and s["timeouts_unconfirmed"] == 1 and s["http_errors"] == 5
+    assert s["retries"] == 4 and s["timeouts_unconfirmed"] == 1 and s["http_errors"] == 4
+    assert s["pending_answers"] == 1 and s["pending_grades"] == 0 and s["pending"] == 1
     g = SpendGuard(50, tmp_path / "state.json").summary()
-    assert g["attempts"] == 7 + 1  # 7 answer attempts + 1 judge (only Haiku answered)
+    assert g["attempts"] == 7 + 2  # 7 answer attempts + 2 judge (Haiku and Sonnet answered)
     assert g["held_usd"] > 0  # the timeout (and Anthropic errors) stay at worst case
-    ungraded = [r for r in records(path) if r.get("grader") == "ungraded"]
-    assert {r["model"] for r in ungraded} == {SONNET, OPUS}
+    scores = [r for r in records(path) if "grader" in r]
+    assert {r["model"] for r in scores} == {HAIKU, SONNET}  # no score for the failed request
+    assert not [r for r in scores if r["grader"] == "ungraded"]
     assert any("1 unconfirmed timeouts" in x for x in lines)
+    assert any("1 request(s) pending" in x and "run the same command again" in x for x in lines)
+
+    # The resume is a new round: attempts 4-6, each with a new reservation, then ok.
+    again = Fake(anth=lambda b, n: httpx.Response(503, json={}) if b["model"] == OPUS and n < 3
+                 else None)  # fmt: skip
+    h2 = make(tmp_path, cfg, [item], again, stage="tune")
+    assert h2.run() == hs.EXIT_OK
+    assert again.count("anthropic", OPUS) == 3 and again.count("anthropic", HAIKU) == 0
+    opus = sorted(calls_of(path, model=OPUS, role="answer"), key=lambda r: r["attempt"])
+    assert [(r["attempt"], r["status"]) for r in opus] == [
+        (1, "error"), (2, "error"), (3, "error"), (4, "error"), (5, "error"), (6, "ok")]
+    entries = _state_entries(tmp_path / "state.json")
+    prefix = f"m2-tune:{item.item_id}:{OPUS}:answer:a"
+    assert all(f"{prefix}{n}" in entries for n in range(1, 7))
+    assert entries[f"{prefix}6"]["status"] == "settled"
+    scores = [r for r in records(path) if "grader" in r]
+    assert {r["model"] for r in scores} == {HAIKU, SONNET, OPUS}
+    assert h2.summary()["pending"] == 0
 
 
 def test_resume_skips_completed_calls_and_never_rebills(tmp_path, cfg):
@@ -1299,3 +1319,468 @@ def test_a_refusal_is_billed_per_the_refusal_table(tmp_path, cfg, category, bloc
     _, rec, _ = h._attempt(spec, 1)
     assert (rec.cost_usd == 0.0) == free
     assert h.guard.summary()["spent_usd"] == rec.cost_usd
+
+
+# ---------------------------------------------------------------- task 22: pending and hard stops
+
+PF_KEY = {"protocol": "a" * 64, "config": "b" * 64}
+PF_PROBES = {"haiku": {"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 0,
+                       "cost_usd": 0.0001, "served_model": None}}  # fmt: skip
+
+
+def _with_preflight(tmp_path):
+    g = SpendGuard(50, tmp_path / "state.json")
+    g.record_preflight({"key": PF_KEY, "date": "2026-12-31", "probes": PF_PROBES})
+    assert g.preflight_passed(PF_KEY)
+
+
+def _preflight_invalidated(tmp_path):
+    return SpendGuard(50, tmp_path / "state.json").preflight()["invalidated"]
+
+
+def _scores(path):
+    return [r for r in records(path) if "grader" in r]
+
+
+def _anth_error(status, etype="invalid_request_error"):
+    return httpx.Response(status, json={"type": "error",
+                                        "error": {"type": etype, "message": MARKER_PROMPT}})
+
+
+def _or_error(status, etype=None):
+    err = {"code": status, "message": MARKER_PROMPT}
+    if etype:
+        err["metadata"] = {"error_type": etype}
+    return httpx.Response(status, json={"error": err})
+
+
+def _no_failed_request_scored(path):
+    """Every ScoreRecord is a real grade of an ok answer; no `ungraded` (q = 0) record."""
+    ok = {(r["item_id"], r["model"]) for r in calls_of(path, role="answer", status="ok")}
+    for s in _scores(path):
+        assert s["grader"] in ("judge", "tests")
+        assert (s["item_id"], s["model"]) in ok
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 402, 413, 422])
+def test_d10d_an_anthropic_4xx_is_a_hard_stop_exit_5_no_score(tmp_path, cfg, status):
+    _with_preflight(tmp_path)
+    fake = Fake(anth=lambda b, n: _anth_error(status) if b["model"] == SONNET else None)
+    lines = []
+    h = make(tmp_path, cfg, [chat_item(1, "tuning"), chat_item(2, "tuning")], fake,
+             stage="tune", workers=1, lines=lines)  # fmt: skip
+    assert h.run() == hs.EXIT_HARD_STOP
+    assert any(x.startswith(f"hard stop: hard_http_{status}") for x in lines)
+    assert fake.count("anthropic", SONNET) == 1  # never retried
+    assert fake.count("anthropic", OPUS) == 0 and fake.count("judge") == 0  # nothing after it
+    path = tmp_path / "run" / "records.jsonl"
+    (rec,) = calls_of(path, model=SONNET)
+    assert (rec["status"], rec["http_status"], rec["error_kind"]) == (
+        "error", status, f"hard_http_{status}")
+    assert _scores(path) == []  # no score, and no ungraded (q = 0) record
+    assert _preflight_invalidated(tmp_path) == f"hard_http_{status}"
+    text = path.read_text(encoding="utf-8") + "\n".join(lines)
+    assert MARKER_PROMPT not in text  # the error message is never kept
+    before = (tmp_path / "state.json").read_text(encoding="utf-8")
+    again, lines2 = Fake(), []
+    h2 = make(tmp_path, cfg, [chat_item(1, "tuning"), chat_item(2, "tuning")], again,
+              stage="tune", lines=lines2)  # fmt: skip
+    assert h2.run() == hs.EXIT_HARD_STOP and again.bodies == []  # stops before any call
+    assert (tmp_path / "state.json").read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_d10d_a_judge_4xx_is_a_hard_stop(tmp_path, cfg, status):
+    _with_preflight(tmp_path)
+    fake = Fake(judge=lambda b, n: _or_error(status, "authentication" if status == 401 else None))
+    h = make(tmp_path, cfg, [chat_item(1, "tuning")], fake, stage="tune", workers=1)
+    assert h.run() == hs.EXIT_HARD_STOP
+    assert fake.count("judge") == 1
+    assert _scores(tmp_path / "run" / "records.jsonl") == []
+    assert _preflight_invalidated(tmp_path) == f"hard_http_{status}"
+    # OpenRouter does not charge an attempt that errors (F8): settled at $0, not held.
+    (j,) = list(_judge_entries(tmp_path / "state.json").values())
+    assert j["status"] == "settled" and float(j["billed"]) == 0
+
+
+def _or_200(error, *, where="top", usage=None, gid="gen-err"):
+    if where == "top":
+        body = {"id": gid, "error": error}
+    else:
+        body = {"id": gid, "model": SLUGS[0], "choices": [{
+            "finish_reason": "error", "error": error,
+            "message": {"content": f"partial {MARKER_ANSWER}"}}]}
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.parametrize("where", ["top", "choice"])
+def test_d10d_a_403_inside_an_auto_200_body_is_a_hard_stop(tmp_path, cfg, where):
+    _with_preflight(tmp_path)
+    err = {"code": 403, "message": MARKER_PROMPT, "metadata": {"error_type": "permission_denied"}}
+    fake = Fake(auto=lambda b, n: _or_200(err, where=where))
+    lines = []
+    h = make(tmp_path, cfg, [chat_item(1)], fake, workers=1, lines=lines)
+    assert h.run() == hs.EXIT_HARD_STOP
+    assert fake.count("auto") == 1 and fake.count("judge") == 0
+    path = tmp_path / "run" / "records.jsonl"
+    (rec,) = calls_of(path, model="openrouter/auto")
+    assert (rec["status"], rec["http_status"], rec["error_kind"]) == (
+        "error", 403, "hard_http_403")
+    assert _scores(path) == [] and _preflight_invalidated(tmp_path) == "hard_http_403"
+    assert MARKER_ANSWER not in "".join(
+        p.read_text(encoding="utf-8") for p in (tmp_path / "run" / "texts").glob("*.txt"))
+
+
+@pytest.mark.parametrize("code", [None, 200, 600, "403"])
+def test_d9d_a_200_with_error_and_a_bad_code_is_a_hard_stop(tmp_path, cfg, code):
+    # Advisory (a): a ClientError with http_status 200 used to go to settle_error(res, 200).
+    err = {"message": "x"} if code is None else {"code": code, "message": "x"}
+    fake = Fake(auto=lambda b, n: _or_200(err, where="choice",
+                                          usage={"prompt_tokens": 30, "completion_tokens": 2,
+                                                 "cost": 0.0004}))  # fmt: skip
+    lines = []
+    h = make(tmp_path, cfg, [chat_item(1)], fake, workers=1, lines=lines)
+    assert h.run() == hs.EXIT_HARD_STOP
+    assert any("hard_error_in_200_bad_code" in x for x in lines)
+    (rec,) = calls_of(tmp_path / "run" / "records.jsonl", model="openrouter/auto")
+    assert rec["http_status"] == 200 and rec["error_kind"] == "hard_error_in_200_bad_code"
+    assert rec["cost_usd"] == 0.0004  # billed from the usage in its body, never $0
+    entry = _state_entries(tmp_path / "state.json")[rec["call_id"]]
+    assert entry["status"] == "settled" and float(entry["billed"]) == 0.0004
+    assert fake.count("auto") == 1 and _scores(tmp_path / "run" / "records.jsonl") == []
+
+
+def test_d9c_an_unexpected_stop_is_a_failed_attempt_billed_from_its_usage(tmp_path, cfg):
+    def anth(body, n):
+        if body["model"] == HAIKU and n == 1:
+            return httpx.Response(200, json={
+                "model": HAIKU, "stop_reason": "tool_use", "content": [],
+                "usage": {"input_tokens": 1000, "output_tokens": 100,
+                          "service_tier": "standard", "inference_geo": "global"}})
+        return None
+
+    item = chat_item(1, "tuning")
+    h = make(tmp_path, cfg, [item], Fake(anth=anth), stage="tune", workers=1)
+    assert h.run() == hs.EXIT_PENDING  # failed attempt, not retried within its round
+    path = tmp_path / "run" / "records.jsonl"
+    (rec,) = calls_of(path, model=HAIKU)
+    assert (rec["status"], rec["http_status"], rec["error_kind"]) == (
+        "error", 200, "unexpected_stop")
+    e = cfg["_catalog_entries"][HAIKU]
+    billed = (1000 * e["price_in_per_mtok"] + 100 * e["price_out_per_mtok"]) / 1e6
+    assert rec["cost_usd"] == pytest.approx(billed)
+    entry = _state_entries(tmp_path / "state.json")[rec["call_id"]]
+    assert entry["status"] == "settled" and float(entry["billed"]) == pytest.approx(billed)
+    assert {s["model"] for s in _scores(path)} == {SONNET, OPUS}
+    fake = Fake()
+    assert make(tmp_path, cfg, [item], fake, stage="tune").run() == hs.EXIT_OK
+    assert [r["attempt"] for r in calls_of(path, model=HAIKU, status="ok")] == [2]
+
+
+@pytest.mark.parametrize("status", [408, 409])
+def test_d10a_408_and_409_are_retried_within_the_round_and_on_resume(tmp_path, cfg, status):
+    item = chat_item(1, "tuning")
+    fake = Fake(anth=lambda b, n: _anth_error(status, "conflict_error")
+                if b["model"] == HAIKU and n < 3 else None)  # fmt: skip
+    assert make(tmp_path, cfg, [item], fake, stage="tune", workers=1).run() == hs.EXIT_OK
+    assert fake.count("anthropic", HAIKU) == 3
+
+    second = tmp_path / "second"
+    second.mkdir()
+    first = Fake(anth=lambda b, n: _anth_error(status) if b["model"] == HAIKU else None)
+    h = make(second, cfg, [item], first, stage="tune", workers=1)
+    assert h.run() == hs.EXIT_PENDING and first.count("anthropic", HAIKU) == 3
+    recs = calls_of(second / "run" / "records.jsonl", model=HAIKU)
+    assert all(hs._retryable(m2_schema.CallRecord.from_dict(r)) for r in recs)
+    again = Fake()
+    assert make(second, cfg, [item], again, stage="tune").run() == hs.EXIT_OK
+    assert again.count("anthropic", HAIKU) == 1
+    ok = calls_of(second / "run" / "records.jsonl", model=HAIKU, status="ok")
+    assert [r["attempt"] for r in ok] == [4]
+
+
+def test_retryable_on_resume_covers_the_d10a_statuses_only(tmp_path, cfg):
+    item = chat_item(1, "tuning")
+    h = make(tmp_path, cfg, [item], Fake(), stage="tune")
+    spec = h.answer_spec(item, HAIKU)
+
+    def rec(n, **kw):
+        return h._record(spec, n, "2026-12-31T00:00:00+00:00", **kw)
+
+    for n, st in enumerate((408, 409, 429, 500, 503, 529), start=1):
+        assert hs._retryable(rec(n, status="error", http_status=st, error_kind=f"http_{st}"))
+    for n, st in enumerate((400, 401, 403, 404, 422), start=10):
+        assert not hs._retryable(rec(n, status="error", http_status=st,
+                                     error_kind=f"hard_http_{st}"))  # fmt: skip
+    assert not hs._retryable(rec(20, status="error", http_status=403, error_kind="policy_refusal"))
+    assert hs._retryable(rec(21, status="error", error_kind="connect_error"))
+    assert hs._retryable(rec(22, status="timeout_unconfirmed", error_kind="timeout"))
+    h.close()
+
+
+def test_d10a_retry_after_is_honoured_without_sleeping(tmp_path, cfg):
+    def anth(body, n):
+        if body["model"] == HAIKU and n == 1:
+            return httpx.Response(429, headers={"retry-after": "7"}, json={})
+        if body["model"] == SONNET and n == 1:
+            return httpx.Response(529, headers={"retry-after": "120"}, json={})  # > 60: ignored
+        return None
+
+    def judge(body, n):
+        if n == 1 and "Short answer." in json.dumps(body):
+            return httpx.Response(503, headers={"retry-after": "12.5"}, json={})
+        return None
+
+    slept = []
+    h = make(tmp_path, cfg, [chat_item(1, "tuning")], Fake(anth=anth, judge=judge),
+             stage="tune", workers=1, sleep=slept.append)  # fmt: skip
+    t0 = time.monotonic()
+    assert h.run() == hs.EXIT_OK
+    assert time.monotonic() - t0 < 5  # nothing really slept
+    assert sorted(slept) == [0, 7.0, 12.5]  # backoff_s 0, or the retry-after when given
+    assert max(slept) <= m2_clients.RETRY_AFTER_MAX_S
+
+
+def test_backoff_takes_the_longer_of_backoff_and_retry_after(tmp_path, cfg):
+    slept = []
+    h = make(tmp_path, cfg, [chat_item(1, "tuning")], Fake(), stage="tune", sleep=slept.append)
+    h.backoff_s = 2.0
+    h._backoff(1, None)
+    h._backoff(2, 1.0)
+    h._backoff(1, 30.0)
+    h._backoff(1, 500.0)  # capped at 60 s
+    assert slept == [2.0, 4.0, 30.0, 60.0]
+    h.close()
+
+
+@pytest.mark.parametrize("case", ["usage_cost", "generation", "held", "tokens_but_zero",
+                                  "zero_no_tokens"])  # fmt: skip
+def test_d9d_200_with_error_billing(tmp_path, cfg, case):
+    gid = "gen-err"
+    usage, where, gen = None, "top", None
+    if case == "usage_cost":
+        usage, where = {"prompt_tokens": 30, "completion_tokens": 5, "cost": 0.002}, "choice"
+    elif case == "generation":
+        gen = 0.003
+    elif case == "tokens_but_zero":
+        usage, where, gen = {"prompt_tokens": 30, "completion_tokens": 0, "cost": 0}, "choice", 0
+    elif case == "zero_no_tokens":
+        usage, where = {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0}, "choice"
+    err = {"code": 503, "message": "x", "metadata": {"error_type": "provider_overloaded"}}
+    fake = Fake(auto=lambda b, n: _or_200(err, where=where, usage=usage, gid=gid) if n == 1
+                else None)  # fmt: skip
+    h = make(tmp_path, cfg, [chat_item(1)], fake, workers=1)
+    h.openrouter.generation_cost = lambda g: gen if g == gid else None
+    assert h.run() == hs.EXIT_OK  # 503 in the body: retried, then ok
+    path = tmp_path / "run" / "records.jsonl"
+    auto = sorted(calls_of(path, model="openrouter/auto"), key=lambda r: r["attempt"])
+    assert [(r["attempt"], r["status"], r["http_status"]) for r in auto] == [
+        (1, "error", 503), (2, "ok", 200)]
+    entry = _state_entries(tmp_path / "state.json")[auto[0]["call_id"]]
+    if case == "usage_cost":
+        assert entry["status"] == "settled" and float(entry["billed"]) == 0.002
+        assert auto[0]["cost_usd"] == 0.002 and auto[0]["provider_cost_usd"] == 0.002
+    elif case == "generation":
+        assert entry["status"] == "settled" and float(entry["billed"]) == 0.003
+    elif case == "zero_no_tokens":
+        assert entry["status"] == "settled" and float(entry["billed"]) == 0
+    else:  # no cost known, or $0 while the usage shows billed tokens: held at worst case
+        assert entry["status"] == "held"
+        assert float(entry["worst"]) == pytest.approx(auto[0]["worst_case_usd"], rel=1e-6)
+        assert auto[0]["cost_usd"] is None
+        assert h.guard.summary()["held_usd"] >= auto[0]["worst_case_usd"] * 0.999
+
+
+def test_d10b_judge_5xx_round_is_pending_and_the_resume_grades_it(tmp_path, cfg):
+    item = chat_item(1, "tuning")
+    fake = Fake(judge=lambda b, n: httpx.Response(503, json={}))
+    lines = []
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1, lines=lines)
+    assert h.run() == hs.EXIT_PENDING
+    assert fake.count("judge") == 9  # 3 answers x 3 HTTP attempts
+    path = tmp_path / "run" / "records.jsonl"
+    assert _scores(path) == []  # D10(b): pending, never ungraded or q = 0
+    assert any("3 grades" in x for x in lines)
+    again = Fake()
+    assert make(tmp_path, cfg, [item], again, stage="tune").run() == hs.EXIT_OK
+    assert again.count("judge") == 3 and again.count("anthropic") == 0
+    scores = _scores(path)
+    assert len(scores) == 3 and all(s["judge_call_id"].endswith(":j4") for s in scores)
+
+
+def test_d15_unparsed_judge_reply_is_pending_and_regraded_on_resume(tmp_path, cfg):
+    item = chat_item(1, "tuning")
+    fake = Fake(judge=lambda b, n: or_ok(b, "not json", b["model"], dict(JUDGE_USAGE)))
+    h = make(tmp_path, cfg, [item], fake, stage="tune", workers=1)
+    assert h.run() == hs.EXIT_PENDING
+    assert fake.count("judge") == 6  # each grade: 1 attempt + 1 parse retry
+    assert _scores(tmp_path / "run" / "records.jsonl") == []
+    again = Fake()
+    assert make(tmp_path, cfg, [item], again, stage="tune").run() == hs.EXIT_OK
+    assert again.count("judge") == 3  # a new round, attempt numbers go on (j3)
+    scores = _scores(tmp_path / "run" / "records.jsonl")
+    assert len(scores) == 3 and all(s["judge_call_id"].endswith(":j3") for s in scores)
+
+
+def test_d15c_an_old_ungraded_record_is_pending_and_regraded(tmp_path, cfg):
+    item = chat_item(1, "tuning")
+    path = tmp_path / "run" / "records.jsonl"
+    path.parent.mkdir(parents=True)
+    old = m2_schema.ScoreRecord("m2-tune", item.item_id, "tuning", "chat", OPUS, "ungraded", None)
+    path.write_text(json.dumps(old.to_dict(), sort_keys=True) + "\n", encoding="utf-8")
+    fake = Fake()
+    assert make(tmp_path, cfg, [item], fake, stage="tune").run() == hs.EXIT_OK
+    assert fake.count("anthropic", OPUS) == 1 and fake.count("judge") == 3
+    graded = hs.Records(path)
+    assert graded.score(item.item_id, OPUS).grader == "judge"
+    graded.close()
+
+
+def test_d9a_a_refusal_is_an_ok_answer_judged_with_empty_text_and_counted(tmp_path, cfg):
+    def anth(body, n):
+        if body["model"] == HAIKU:
+            return httpx.Response(200, json={
+                "model": HAIKU, "stop_reason": "refusal", "content": [],
+                "stop_details": {"type": "refusal", "category": "cyber"},
+                "usage": {"input_tokens": 30, "output_tokens": 0, "service_tier": "standard",
+                          "inference_geo": "global"}})
+        return None
+
+    def auto(body, n):
+        return httpx.Response(200, json={
+            "id": "gen-r", "model": SLUGS[1],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 3, "cost": 0.0001},
+            "choices": [{"finish_reason": "content_filter",
+                         "message": {"content": "", "refusal": "declined"}}]})
+
+    judged = []
+
+    def judge(body, n):
+        judged.append(1)  # the default (graded) reply follows
+
+    fake = Fake(anth=anth, auto=auto, judge=judge)
+    h = make(tmp_path, cfg, [chat_item(1)], fake, workers=1)
+    assert h.run() == hs.EXIT_OK
+    path = tmp_path / "run" / "records.jsonl"
+    (hk,) = calls_of(path, model=HAIKU)
+    assert (hk["status"], hk["error_kind"], hk["cost_usd"]) == ("ok", "refusal_cyber", 0.0)
+    (au,) = calls_of(path, model="openrouter/auto", role="answer")
+    assert (au["status"], au["error_kind"]) == ("ok", "refusal")
+    store = hs.TextStore(tmp_path / "run" / "texts")
+    assert store.get(hk["answer_sha256"]) == "" and store.get(au["answer_sha256"]) == ""
+    assert len(judged) == 4  # the refusals are judged like any answer
+    assert {s["model"] for s in _scores(path) if s["grader"] == "judge"} == {
+        HAIKU, SONNET, OPUS, "openrouter/auto"}
+    s = h.summary()
+    assert s["refusals"] == 2 and s["counts"]["refusals:cyber"] == 1
+
+
+def test_d16_a_content_policy_403_drops_the_item_for_every_system(tmp_path, cfg):
+    items = [chat_item(1), chat_item(2)]
+    flagged = items[0].text
+
+    def auto(body, n):
+        if flagged in json.dumps(body):
+            return _or_error(403, "content_policy_violation")
+        return None
+
+    fake = Fake(auto=auto)
+    lines = []
+    h = make(tmp_path, cfg, items, fake, workers=1, lines=lines)
+    assert h.run() == hs.EXIT_OK  # a dropped item is not pending
+    path = tmp_path / "run" / "records.jsonl"
+    (rec,) = calls_of(path, model="openrouter/auto", item_id="chat-1")
+    assert (rec["status"], rec["http_status"], rec["error_kind"]) == (
+        "error", 403, "policy_refusal")
+    assert fake.count("auto") == 2  # never retried
+    assert {s["item_id"] for s in _scores(path)} == {"chat-2"}  # chat-1 left every system
+    assert len(_scores(path)) == 4
+    s = h.summary()
+    assert s["dropped"] == {"chat-1": {"system": "openrouter/auto", "role": "answer",
+                                       "category": "content_policy_violation"}}
+    assert s["pending"] == 0 and any("1 items dropped" in x for x in lines)
+    again = Fake()
+    assert make(tmp_path, cfg, items, again).run() == hs.EXIT_OK
+    assert again.bodies == []  # no further call for the dropped item, on resume either
+
+
+def test_no_item_is_ever_scored_from_a_failed_request(tmp_path, cfg):
+    def anth(body, n):
+        if body["model"] == HAIKU:
+            return httpx.Response(503, json={})
+        if body["model"] == OPUS and "system" in body:
+            return httpx.ConnectError("refused")
+        return None
+
+    fake = Fake(anth=anth, auto=lambda b, n: httpx.ReadTimeout("timed out"),
+                judge=lambda b, n: or_ok(b, "no score here", b["model"], dict(JUDGE_USAGE)))
+    h = make(tmp_path, cfg, [chat_item(1), code_item(1)], fake)
+    assert h.run() == hs.EXIT_PENDING
+    path = tmp_path / "run" / "records.jsonl"
+    _no_failed_request_scored(path)
+    scores = _scores(path)
+    assert [(s["item_id"], s["model"], s["grader"]) for s in scores] == [
+        ("code-1", SONNET, "tests")]  # the only request that did not fail or stay ungraded
+    p = h.pending()
+    assert len(p["answers"]) == 5
+    assert sorted(p["grades"]) == [("chat-1", OPUS), ("chat-1", SONNET)]
+
+
+def test_code_grading_uses_4_sandbox_workers_whatever_the_api_workers(tmp_path, cfg, monkeypatch):
+    sizes = []
+    real = hs.ThreadPoolExecutor
+
+    def pool(max_workers):
+        sizes.append(max_workers)
+        return real(max_workers=max_workers)
+
+    monkeypatch.setattr(hs, "ThreadPoolExecutor", pool)
+    h = make(tmp_path, cfg, [chat_item(1, "tuning"), code_item(1, "tuning")], Fake(),
+             stage="tune", workers=1)  # fmt: skip
+    assert h.run() == hs.EXIT_OK
+    assert sizes == [1, hs.CODE_GRADE_WORKERS, 1] and hs.CODE_GRADE_WORKERS == 4
+
+
+def test_a_sandbox_error_stops_the_stage_exit_4_without_a_score(tmp_path, cfg):
+    from ecoroute.m2.sandbox import SandboxError
+
+    class Broken(FakeSandbox):
+        def grade(self, answer, tests):
+            raise SandboxError("container failed")
+
+    lines = []
+    h = make(tmp_path, cfg, [code_item(1, "tuning")], Fake(), stage="tune", sandbox=Broken(),
+             lines=lines)  # fmt: skip
+    assert h.run() == hs.EXIT_REFUSED
+    assert any("sandbox error" in x for x in lines)
+    assert _scores(tmp_path / "run" / "records.jsonl") == []
+
+
+def test_framing_tokens_1000_in_every_worst_case_input(tmp_path, cfg):
+    from ecoroute.m2.billing import estimate_tokens
+
+    assert hs.FRAMING_TOKENS == 1000 and "1000 framing tokens" in hs.WORST_BASIS
+    item = chat_item(1, "tuning")
+    h = make(tmp_path, cfg, [item], Fake(), stage="tune")
+    assert h._in_tokens("chat", item.text) == estimate_tokens(item.text) + 1000
+    e = cfg["_catalog_entries"][HAIKU]
+    assert h.answer_spec(item, HAIKU).worst.usd == pytest.approx(
+        anthropic_worst_case(e, estimate_tokens(item.text) + 1000, 16000).usd)
+    h.close()
+
+
+def test_the_dry_run_uses_the_strict_fakes():
+    from ecoroute.m2 import fakes
+
+    t_anth, t_or = hs.dry_run_transports()
+    assert isinstance(t_anth.handler, fakes.FakeAnthropic) and t_anth.handler.zero_usage
+    assert isinstance(t_or.handler, fakes.FakeOpenRouter) and t_or.handler.zero_usage
+    with httpx.Client(transport=t_anth) as c:
+        bad = c.post("https://api.anthropic.com/v1/messages",
+                     headers={"x-api-key": hs.DRY_RUN_KEY, "anthropic-version": "2026-10-21"},
+                     json={"model": HAIKU, "max_tokens": 10, "temperature": 0,
+                           "messages": [{"role": "user", "content": "q"}]})  # fmt: skip
+    assert bad.status_code == 400  # strict: a sampling field is refused as the real API does
+    assert tuple(hs.DRY_RUN_SLUGS) == fakes.CLAUDE_SLUGS
