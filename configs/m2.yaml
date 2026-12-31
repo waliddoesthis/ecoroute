@@ -42,7 +42,7 @@ systems:
 judge:
   provider: openrouter
   model: google/gemini-4-carbon
-  temperature: 0
+  temperature: 0            # not checked against an official source; the preflight probe only shows it is accepted
   reasoning_effort: low
   max_tokens: 2000
   response_format: json
@@ -145,6 +145,7 @@ datasets:
     # D13: chosen by the user on 2026-12-30 (before any code item was selected): mbppplus =
     # evalplus/mbppplus, licence Apache-2.0. livecodebench (licence "cc", variant NOT
     # confirmed) is kept below for the record only. The code split goes to paths.manifest_code.
+    # D17: only tasks valid in the real sandbox at the standard limits are kept (scripts/m2_select.py).
     name: mbppplus
     choices:
       mbppplus: {hf_id: evalplus/mbppplus, licence: Apache-2.0}
@@ -214,4 +215,7 @@ paths:
   human: data/m2/human
   reports: reports/m2
   manifest: reports/m2/manifest.json               # chat split (committed, never edited)
-  manifest_code: reports/m2/manifest-code.json     # code split (D13: a new file)
+  # Code split. D17 (the user's decision, 2026-12-31, before any answer): the validated split in a
+  # new file, with reports/m2/code-validity.json (excluded ids and reasons). It supersedes D13's
+  # reports/m2/manifest-code.json, which stays committed and unchanged.
+  manifest_code: reports/m2/manifest-code-valid.json

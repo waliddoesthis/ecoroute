@@ -56,6 +56,8 @@ _Changed before any data by D16: an item that a provider rejects with a content-
     not confirmed).
 
   _Changed before any data by D13: the user chose `mbppplus` (MBPP+, Apache-2.0), now pre-registered._
+
+  _Changed before any data by D17: a code task is also dropped if it is not valid in the real sandbox at the standard limits (its reference solution does not pass, or its tests accept a broken solution); the drops are counted by reason._
 - Overlap with SPROUT, BigCodeBench and RouterArena (the router's training and evaluation data) is
   removed: exact hash, 8-gram Jaccard >= 0.5, or bge-small cosine >= 0.90. Drops are counted.
 - Never committed: prompt and answer text (only under `data/m2/`, gitignored). Committed:
@@ -78,6 +80,8 @@ answer is generated. The pilot is not part of any result. The tuning split is us
 **Results are reported only on test items, which are never used for tuning.**
 
 _Changed before any data by D13: the code split goes to the new `reports/m2/manifest-code.json`; `reports/m2/manifest.json` keeps the chat split, unchanged._
+
+_Changed before any data by D17: an invalid code task is replaced by the next eligible task of the same seeded order (pilot 3, tuning 20, test order 100 kept); the validated code split is in the new `reports/m2/manifest-code-valid.json`, which supersedes `reports/m2/manifest-code.json` (kept unchanged)._
 
 ## 5. Calls
 - Claude (Anthropic API, direct) and OpenRouter Auto: temperature 0, no extended thinking, max_tokens
@@ -117,6 +121,8 @@ _Changed before any data by D13: the code split goes to the new `reports/m2/mani
   _Changed before any data by D15: a reply that still does not parse after its 1 retry is pending, not ungraded, and never q = 0; each resume grades it again in a new round (its own records and reservations, counted toward the cap); parse failures are counted per system, and no verdict is given while any grade is pending._
 - Code: q = pass@1 of the hidden tests (0 or 1), run in Docker with `--network none`, CPU, memory,
   pids and time limits, and a read-only mount. Model code never runs on the host.
+
+  _Changed before any data by D17: every selected task was checked in this sandbox at the same limits before any answer: its reference solution passes and a broken solution fails._
 - Human check: the user grades 40 blinded, shuffled chat answers in a local page (`data/m2/human/`);
   grades are stored and compared with the judge (Spearman correlation, mean absolute difference).
 
@@ -327,6 +333,7 @@ recorded with status `ok` and `error_kind` `stop_at_limit`, and counted;
 each its own record and reservation); if every HTTP attempt of a judge call fails, the answer
 is ungraded (q = 0, counted) without using the parse retry, which stays for replies that arrive
 but do not parse;
+_Changed before any data by D10 and D15: a judge attempt is retried on HTTP 408, 409, 429, 5xx, a timeout or a connection never established (D10(a)); a judge call whose HTTP attempts all fail is pending, not ungraded and never q = 0 (D10(b)); a reply that still does not parse after its parse retry is pending too (D15)._
 (c) a billed judge reply whose reasoning or output tokens pass the bound the spending guard
 reserved (`reasoning_within_bound`, 2,000 + 2,000) stops the whole run (exit 5), since the guard's
 cap would no longer be hard;
@@ -336,6 +343,7 @@ cap would no longer be hard;
 (`timeout_unconfirmed`, `in_flight_at_resume`, held at its worst case) and retried within the
 same limit of 3 attempts; it is never sent again under the same call id. A connection lost
 without an HTTP status is held the same way but not retried (it is not a timeout).
+_Changed before any data by D10 and D14: a request that has no ok attempt at the end of its round of 3 attempts, the lost connection included, is pending, and each resume is a new round with attempt numbers going on (D10(b)); an unconfirmed attempt stays held at its worst case by the spending guard and the report counts it at $0 and at its worst case (D14)._
 Why: each case needed one fixed rule before any answer exists. Why it does not bias the results:
 the rules depend on call outcomes only, never on which system made the call, and apply equally
 to every system. No pre-registered value changed.
@@ -387,6 +395,7 @@ expected to exceed a 10-minute timeout" (api/errors, "Long requests"), so up to 
 without streaming and 600 s stay inside what the docs treat as safe. The judge keeps its settings
 (max_tokens 2,000, effort low, temperature 0, JSON output) and its 120 s timeout, now pre-registered
 as `judge.timeout_s`;
+_Note added 2026-12-31, before any answer existed: the judge's temperature 0 is not checked against an official source of the judge model or OpenRouter (not checked); the preflight judge probe (D11) only shows that it is accepted._
 (f) the answer is the reply's final text blocks only: they are graded, hashed and stored; thinking
 blocks (empty under the default display) and OpenRouter's `reasoning` are never kept or graded;
 (g) cost: thinking is billed as output, inside `usage.output_tokens` (section 7 is unchanged:
@@ -428,6 +437,7 @@ in the body of a 200 response, at the top level or on the choice next to partial
 the body for an error field even on a 200", https://openrouter.ai/docs/api_reference/errors-and-debugging,
 read 2026-12-30) is a failed attempt whose HTTP status is the error's `code`; its partial content is
 never kept or graded;
+_Note added 2026-12-31, before any answer existed (no pre-registered value changed): an error inside a 200 body whose `code` is missing, not an integer, or outside 400-599 has no HTTP status to classify (`ecoroute.m2.schema.classify_error` refuses it), so it is a hard stop (D10(d)): the attempt is recorded with status error and a short code, and no new attempt is made (the OpenRouter client, plan task 20)._
 (e) a `usage.service_tier` other than "standard" or a `usage.inference_geo` other than "global"
 leaves the attempt's cost unconfirmed (the catalog prices are the standard, global prices): it is
 held at its worst case and the spending guard stops, as for missing usage.
@@ -464,6 +474,7 @@ error, its HTTP status and a short code, no message or text), the preflight pass
 (e) not changed by this entry: section 6's rule for a judge reply that arrives but does not parse
 after its 1 parse retry (ungraded, q = 0, counted and reported); `pass_rule.ungraded_score` 0.0 now
 applies to that case only.
+_Changed before any data by D15: that case is pending too (no score, graded again on resume, never q = 0); `pass_rule.ungraded_score` keeps its frozen value 0.0 but applies to no case._
 Pre-registered values: `calls.retry_on` [408, 409, 429, 5xx, timeout, connect_error] added
 (`calls.max_retries` 2 is unchanged). Why: a failed request says nothing about a system's quality,
 so scoring it 0 would count a provider error as a bad answer, and a request error such as a 400
@@ -664,3 +675,63 @@ one set of items; a drop can depend on one system's answer (the judge reads it),
 items are counted and listed by id. Known limits: the results cover the items every call could
 take, not the whole drawn prefix; a policy rejection by the Anthropic API still stops the run, and
 the user decides each time.
+
+**D17, 2026-12-31: a code task is used only if it is valid in the real sandbox; an invalid task is replaced (sections 3, 4 and 6).**
+Made 2026-12-31, before any answer existed (no paid call has been made; only fake providers have
+run), on the user's decision of 2026-12-31 ("Drop and replace"). D13 requires each selected task's
+reference solution to pass in the sandbox before any answer. The first real run of
+`scripts/m2_sandbox_check.py` on the D13 split (image
+`ecoroute-m2-sandbox:py3.12-slim-df5f432e-numpy2.6.0`, the standard limits) gave "references passed
+121/123, broken failed 122/123": the reference of `mbppplus/392` timed out at the 10 s case limit
+(about 10.6 s), the reference of `mbppplus/255` needs about 4 GB against the 512 MB limit, and the
+hidden test of `mbppplus/737` asserts nothing, so a broken solution passes. Such a task cannot
+measure a model: a correct answer can fail it, or a wrong one pass it. What changed:
+(a) the validity rule: a code task is excluded if its reference solution does not pass in the real
+Docker sandbox at the standard limits (`ecoroute.m2.sandbox.Limits` defaults: 10 s per case, 512 MB
+memory with no swap, 1 CPU, 64 pids; these limits and the sandbox hardening are unchanged), or its
+tests accept the broken solution: the reference plus a redefinition of the tested function (the
+first function of the reference that the task's first test calls) that returns `object()`. A task
+without such a function cannot be checked and is excluded too. Code:
+`ecoroute.m2.sandbox.task_validity`;
+(b) the reason of each exclusion, as a short code: `timeout`, `memory` (the reference fails without
+a timeout at the standard limits and passes when run once more with 4,096 MB and a 60 s case
+limit; that run only names the reason and never decides validity or grades anything),
+`reference_fail`, `reference_error`, `no_reference`, `no_tested_function` or `vacuous_test`;
+(c) replacement: the rule is one more step of the seeded walk of section 4 and D1, applied after the
+NER layer to the public tasks the split still needs, in the seeded order. An excluded task is
+replaced by the next eligible task of the same seeded order (one that passes every filter of
+section 3, the overlap check, the confidentiality detector and this rule), which is checked the same
+way, and this repeats until the 123 tasks (pilot 3, tuning 20, test order 100) are all valid. The
+split is then cut from the kept tasks in their seeded order as in section 4, so a task after an
+excluded one moves up one place (it can move from the test order into tuning) and the replacements
+fill the end of the test order. A task that fails the rule in a later real run of
+`scripts/m2_sandbox_check.py` at the same limits (for example a reference near the time limit) is
+excluded the same way (`scripts/m2_select.py --failed-check ID=REASON`) and the process repeats;
+`reports/m2/code-validity.json` records the source of each exclusion;
+(d) files: the validated split is committed in the NEW file `reports/m2/manifest-code-valid.json`
+(`paths.manifest_code`), with the NEW `reports/m2/code-validity.json`: the counts, the excluded ids
+with their reason and sandbox status codes, and the id differences against the D13 split (ids,
+splits, ranks and status codes only; no task, test or reference text). `reports/m2/manifest-code.json`
+(the D13 split, now superseded) and `reports/m2/overlap_code.json` stay committed and unchanged;
+rebuilt with this rule, the overlap report is identical (0 overlap after filtering, the same drops).
+The texts, tests and reference solutions of the replacements are in the gitignored local cache only;
+(e) result (2026-12-31): 127 tasks checked, 4 excluded, 123 valid. `mbppplus/392` (`timeout`, test
+rank 49 in the D13 split), `mbppplus/737` (`vacuous_test`, test rank 60) and `mbppplus/255`
+(`memory`, test rank 64) failed in the selection's own sandbox run. `mbppplus/592` (tuning rank 8)
+passed there but timed out in the next real run of `scripts/m2_sandbox_check.py` (about 5.8 s alone
+and 9 to 12 s with four runs in parallel, as the check and the harness run them), so it was excluded
+as `timeout` from that run. The replacements, in the seeded order, are `mbppplus/135`, `mbppplus/69`,
+`mbppplus/239` and `mbppplus/57` (order positions 124 to 127, test ranks 96 to 99); `mbppplus/132`
+moves from test rank 0 to tuning rank 19, and the other test tasks move up by up to four ranks. The
+pilot is unchanged. On the new split, `scripts/m2_sandbox_check.py` gave "references passed 123/123,
+broken failed 123/123".
+Pre-registered value: `paths.manifest_code` `reports/m2/manifest-code-valid.json` (was
+`reports/m2/manifest-code.json`). Why: an invalid task measures the sandbox or the test, not the
+answer, and the user chose to drop and replace such tasks rather than change the limits. Why it does
+not bias the results: the rule depends only on the task and its own reference solution and tests,
+never on a model, an answer, a score or a cost; it was fixed and applied before any answer existed;
+every system gets the same tasks; and the replacements come from the same seeded order. Known limits:
+the code population is narrowed to tasks whose reference runs within the standard limits and whose
+tests check the result; run time depends on the machine and on how many sandbox runs share it, so a
+task near the 10 s limit can pass one run and fail another (the next slowest reference took about
+7 s with four runs in parallel).

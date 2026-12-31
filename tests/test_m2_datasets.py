@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import pickle
 import socket
@@ -183,6 +184,60 @@ def test_ner_walk_stops_when_full_and_refuses_when_short():
     assert sel.ner_checked == 3
     with pytest.raises(ValueError, match="only 6 public items"):
         ds.take_public_in_order(list(items), items, check, 7, ds.Selection())
+
+
+def test_d17_validity_walk_replaces_an_invalid_item_with_the_next_eligible_one():
+    """D17: the validity check sees only the public items the walk still needs, in the seeded
+    order; an invalid one is dropped by reason and the next eligible item takes its place."""
+    items = {str(i): ds.Item(str(i), "code", f"harmless task number {i}") for i in range(10)}
+    order = [str(i) for i in (3, 1, 4, 0, 5, 9, 2, 6, 8, 7)]
+    seen: list[list[str]] = []
+    bad = {"4": "timeout", "5": "vacuous_test", "9": "memory"}
+
+    def valid(chunk):
+        seen.append([it.item_id for it in chunk])
+        return [bad.get(it.item_id) for it in chunk]
+
+    def ner(texts):
+        return ["number 0" not in t for t in texts]  # "0" is not public
+
+    sel = ds.Selection()
+    got = ds.take_public_in_order(order, items, ner, 4, sel, batch=2, valid=valid)
+    assert got == ["3", "1", "2", "6"]  # the seeded order, without 0 (NER) and 4, 5, 9 (D17)
+    # Per NER batch, only the public items still needed (never more than the shortfall).
+    assert seen == [["3", "1", "4"], ["5", "9"], ["2", "6"]]
+    assert sel.invalid == bad and sel.validity_checked == 7
+    assert sel.dropped == {"not_public_ner": 1, "invalid_timeout": 1, "invalid_vacuous_test": 1,
+                           "invalid_memory": 1}  # fmt: skip
+    # Without a validity check the walk is exactly as before (D13's split is reproducible).
+    plain = ds.Selection()
+    assert ds.take_public_in_order(order, items, ner, 4, plain, batch=2) == ["3", "1", "4", "5"]
+    assert plain.validity_checked is None and plain.invalid == {}
+    sec = ds.endpoint_manifest({}, plain, [], {}, 1)
+    assert "validity_checked" not in sec["counts"]
+    # A check that answers for the wrong number of items is refused.
+    with pytest.raises(ValueError, match="wrong number"):
+        ds.take_public_in_order(order, items, ner, 4, ds.Selection(), valid=lambda c: [None])
+
+
+def test_d17_select_keeps_the_split_sizes_and_order():
+    items = pool(40)
+    _, assigned0, _ = run_select(items)
+    kept0 = [iid for iid, _, _ in assigned0]
+    drop = {kept0[1]: "timeout", kept0[6]: "vacuous_test"}  # one pilot, one test item
+    sel = ds.Selection(candidates=len(items))
+    assigned, pos = ds.select("chat", items, sel, index(), OV, ner_check, 20261230, COUNTS,
+                              valid=lambda c: [drop.get(it.item_id) for it in c])  # fmt: skip
+    kept = [iid for iid, _, _ in assigned]
+    assert [s for _, s, _ in assigned] == [s for _, s, _ in assigned0]  # 2 / 3 / 5 kept
+    assert not set(drop) & set(kept)
+    # The remaining items keep their seeded order; the replacements come next in that order.
+    assert [i for i in kept0 if i not in drop] == kept[: len(kept0) - 2]
+    assert all(pos[a] < pos[b] for a, b in itertools.pairwise(kept))
+    sec = ds.endpoint_manifest({}, sel, assigned, {}, 20261230, pos)
+    assert sec["counts"]["validity_checked"] == len(kept) + 2
+    assert sec["counts"]["dropped"]["invalid_timeout"] == 1
+    assert sec["counts"]["dropped"]["invalid_vacuous_test"] == 1
 
 
 # ---------------------------------------------------------------- overlap
@@ -383,7 +438,7 @@ def test_committed_split_files_contain_no_prompt_text():
                 texts.append(ref)
     for f in files:
         data = json.loads(f.read_text(encoding="utf-8"))
-        if f.name in ("manifest.json", "manifest-code.json"):
+        if f.name in ("manifest.json", "manifest-code.json", "manifest-code-valid.json"):
             assert ds.manifest_text_problems(data, texts) == []
             for sec in data["endpoints"].values():
                 assert all(len(json.dumps(r)) < 300 for r in sec["items"])
@@ -522,10 +577,41 @@ def mbpp_rows(n=130):
     return rows
 
 
-def code_select(monkeypatch, tmp_path, argv_extra=()):
-    """m2_select with fake downloads, embedder and NER; ROOT and REPORTS_ROOT are tmp stand-ins,
-    so nothing can reach the repo's reports/ or data/."""
+class FakeValidity:
+    """Stands in for the D17 sandbox check (no Docker): `bad` maps task ids to a reason."""
+
+    def __init__(self, bad=None, up=True):
+        from ecoroute.m2 import sandbox as sb
+
+        self.sb, self.bad, self.up = sb, dict(bad or {}), up
+        self.results: dict = {}
+        self.seen: list[str] = []
+
+    def check(self):
+        if not self.up:
+            raise self.sb.DockerUnavailable("no Docker daemon (fixture)")
+
+    def describe(self):
+        return {"image": "fixture", "limits": {"case_timeout_s": 10.0, "memory_mb": 512}}
+
+    def __call__(self, items):
+        out = []
+        for it in items:
+            self.seen.append(it.item_id)
+            reason = self.bad.get(it.item_id)
+            self.results[it.item_id] = self.sb.TaskValidity(
+                "timeout" if reason == "timeout" else "pass",
+                "pass" if reason == "vacuous_test" else "fail", reason)  # fmt: skip
+            out.append(reason)
+        return out
+
+
+def code_select(monkeypatch, tmp_path, argv_extra=(), validity=None):
+    """m2_select with fake downloads, embedder, NER and D17 check; ROOT and REPORTS_ROOT are tmp
+    stand-ins, so nothing can reach the repo's reports/ or data/."""
     m2_select = select_script()
+    fake = validity if validity is not None else FakeValidity()
+    monkeypatch.setattr(m2_select, "make_validity_check", lambda dataset: fake)
     monkeypatch.setattr(m2_select, "ROOT", tmp_path)
     monkeypatch.setattr(m2_select, "REPORTS_ROOT", tmp_path / "reports")
     monkeypatch.setattr(ds, "fetch_reference_texts", lambda: (REFS, {"SPROUT": "fixture"}))
@@ -551,16 +637,18 @@ def fake_chat_reports(tmp_path):
 
 
 def test_select_script_builds_the_code_split_in_its_own_file(monkeypatch, capsys, tmp_path):
-    """D13: the code split goes to the new paths.manifest_code; the chat files are not touched;
-    the reference solutions stay in the local cache only."""
+    """D13 and D17: the code split goes to the new paths.manifest_code; the chat files are not
+    touched; the reference solutions stay in the local cache only."""
     chat_files = fake_chat_reports(tmp_path)
     m2_select = code_select(monkeypatch, tmp_path)
     assert m2_select.main() == 0
     printed = capsys.readouterr().out
     assert "code: pilot 3, tuning 20, test 100" in printed
     assert "code: overlap after filtering: 0" in printed
+    assert "code: validity (D17) checked 123, excluded 0" in printed
     assert all(p.read_bytes() == b for p, b in chat_files.items())
-    out = tmp_path / "reports/m2/manifest-code.json"
+    out = tmp_path / "reports/m2/manifest-code-valid.json"
+    assert not (tmp_path / "reports/m2/manifest-code.json").exists()
     manifest = json.loads(out.read_text(encoding="utf-8"))
     assert list(manifest["endpoints"]) == ["code"]
     sec = manifest["endpoints"]["code"]
@@ -576,6 +664,15 @@ def test_select_script_builds_the_code_split_in_its_own_file(monkeypatch, capsys
     assert "fixture reference solution" not in blob and "def f1(" not in blob
     report = json.loads((out.parent / "overlap_code.json").read_text(encoding="utf-8"))
     assert report["overlap_after_filtering"] == {"exact": 0, "ngram": 0, "embedding": 0}
+    vtext = (out.parent / "code-validity.json").read_text(encoding="utf-8")
+    assert ds.manifest_text_problems({"v": json.loads(vtext)}, secret) == []
+    validity = json.loads(vtext)
+    assert validity["deviation"] == "D17" and validity["excluded"] == []
+    assert validity["counts"] == {"checked": 123, "valid": 123, "excluded": 0, "by_reason": {},
+                                  "excluded_from_check_runs": 0,
+                                  "selected": 123}  # fmt: skip
+    assert validity["vs_superseded"] is None  # no D13 file in this tmp tree
+    assert sec["counts"]["validity_checked"] == 123 and "validity" in sec["filters"]
     cached = [json.loads(x) for x in (tmp_path / "data/m2/cache/code_items.jsonl")
               .read_text(encoding="utf-8").splitlines()]  # fmt: skip
     by_task = {r["task_id"]: r for r in rows}
@@ -594,7 +691,80 @@ def test_select_script_builds_the_code_split_in_its_own_file(monkeypatch, capsys
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.parent.iterdir()} == before
 
 
-@pytest.mark.parametrize("target", ["manifest.json", "manifest-code.json", "overlap_code.json"])
+def test_select_script_d17_drops_and_replaces_invalid_tasks(monkeypatch, capsys, tmp_path):
+    """D17: excluded tasks are replaced by the next eligible tasks of the seeded order, the
+    split stays 3 / 20 / 100, and code-validity.json lists the ids, reasons and the id diff
+    against the superseded D13 split (which is never changed)."""
+    fake_chat_reports(tmp_path)
+    m2_select = code_select(monkeypatch, tmp_path, ["--out", str(tmp_path / "reports/m2/d13.json")])
+    assert m2_select.main() == 0
+    d13_path = tmp_path / "reports/m2/d13.json"
+    d13 = json.loads(d13_path.read_text(encoding="utf-8"))["endpoints"]["code"]
+    old_ids = [r["id"] for r in d13["items"]]
+    superseded = tmp_path / "reports/m2/manifest-code.json"
+    superseded.write_bytes(d13_path.read_bytes())
+    d13_path.unlink()
+    (tmp_path / "reports/m2/code-validity.json").unlink()  # the stand-in run's, not D17's
+    # overlap_code.json stays: the replacements leave it identical (else the run is refused).
+    kept_before = {p: p.read_bytes()
+                   for p in (superseded, tmp_path / "reports/m2/overlap_code.json")}  # fmt: skip
+    bad = {old_ids[50]: "timeout", old_ids[90]: "vacuous_test", old_ids[1]: "memory"}
+    fake = FakeValidity(bad)
+    # One more task failed in an earlier real check run: excluded without being run again.
+    earlier = old_ids[30]
+    m2_select = code_select(monkeypatch, tmp_path, ["--failed-check", f"{earlier}=timeout"],
+                            validity=fake)  # fmt: skip
+    capsys.readouterr()
+    assert m2_select.main() == 0
+    printed = capsys.readouterr().out
+    assert "code: pilot 3, tuning 20, test 100" in printed
+    assert "excluded 4 {'memory': 1, 'timeout': 2, 'vacuous_test': 1}" in printed
+    assert earlier not in fake.seen
+    bad[earlier] = "timeout"
+    sec = json.loads((tmp_path / "reports/m2/manifest-code-valid.json")
+                     .read_text(encoding="utf-8"))["endpoints"]["code"]  # fmt: skip
+    new_ids = [r["id"] for r in sec["items"]]
+    c = sec["counts"]
+    assert (c["pilot"], c["tuning"], c["test_order"]) == (3, 20, 100)
+    assert not set(bad) & set(new_ids)
+    assert [i for i in old_ids if i not in bad] == new_ids[:119]  # same order, ranks move up
+    added = new_ids[119:]
+    assert all(r["order_pos"] > max(x["order_pos"] for x in d13["items"])
+               for r in sec["items"] if r["id"] in added)  # fmt: skip
+    # Every other task, the replacements included, is checked by the same rule.
+    assert fake.seen == [i for i in old_ids if i != earlier] + added
+    v = json.loads((tmp_path / "reports/m2/code-validity.json").read_text(encoding="utf-8"))
+    assert {e["id"]: e["reason"] for e in v["excluded"]} == bad
+    assert {e["id"]: e["source"] for e in v["excluded"]}[earlier] == "check_run"
+    assert {e["source"] for e in v["excluded"] if e["id"] != earlier} == {"check"}
+    assert v["counts"]["excluded"] == 4 and v["counts"]["checked"] == 127
+    assert v["counts"]["excluded_from_check_runs"] == 1 and v["counts"]["valid"] == 123
+    assert v["supersedes"] == "reports/m2/manifest-code.json"
+    assert {r["id"] for r in v["vs_superseded"]["removed"]} == set(bad)
+    assert [r["id"] for r in v["vs_superseded"]["added"]] == added
+    assert c["dropped"]["invalid_timeout"] == 2 and c["validity_checked"] == 127
+    assert {p: p.read_bytes() for p in kept_before} == kept_before
+
+
+@pytest.mark.parametrize("value", ["mbppplus/2", "mbppplus/2=slow", "bad id=timeout"])
+def test_select_script_refuses_a_bad_failed_check(monkeypatch, capsys, tmp_path, value):
+    m2_select = code_select(monkeypatch, tmp_path, ["--failed-check", value])
+    monkeypatch.setattr(ds, "fetch_reference_texts", lambda: pytest.fail("nothing is fetched"))
+    assert m2_select.main() == 2
+    assert "--failed-check needs ID=REASON" in capsys.readouterr().err
+    assert not (tmp_path / "reports").exists()
+
+
+def test_select_script_refuses_code_without_docker(monkeypatch, capsys, tmp_path):
+    m2_select = code_select(monkeypatch, tmp_path, validity=FakeValidity(up=False))
+    monkeypatch.setattr(ds, "fetch_reference_texts", lambda: pytest.fail("nothing is fetched"))
+    assert m2_select.main() == 1
+    assert "D17 validity check needs the Docker sandbox" in capsys.readouterr().err
+    assert not (tmp_path / "reports").exists() and not (tmp_path / "data").exists()
+
+
+@pytest.mark.parametrize("target", ["manifest.json", "manifest-code.json", "overlap_code.json",
+                                    "manifest-code-valid.json", "code-validity.json"])
 def test_select_script_refuses_to_change_an_existing_report(monkeypatch, capsys, tmp_path,
                                                             target):  # fmt: skip
     """An existing file under reports/ is never written or changed: exit 2, nothing written."""
@@ -603,7 +773,8 @@ def test_select_script_refuses_to_change_an_existing_report(monkeypatch, capsys,
     if target != "manifest.json":
         chat_files[m2 / target] = b'{"something": "else"}\n'
         (m2 / target).write_bytes(chat_files[m2 / target])
-    out = m2 / ("manifest.json" if target == "manifest.json" else "manifest-code.json")
+    out = m2 / {"manifest.json": "manifest.json", "manifest-code.json": "manifest-code.json"}.get(
+        target, "manifest-code-valid.json")
     m2_select = code_select(monkeypatch, tmp_path, ["--out", str(out)])
     assert m2_select.main() == 2
     assert "refused: would write or change existing file(s) under reports/" in (

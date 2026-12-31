@@ -1,0 +1,1036 @@
+{
+ "manifest_version": 1,
+ "protocol": "docs/m2-protocol.md",
+ "endpoints": {
+  "code": {
+   "dataset": {
+    "name": "evalplus/mbppplus",
+    "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+    "licence": "Apache-2.0"
+   },
+   "filters": {
+    "validity": "D17: a code task is excluded if its reference solution does not pass in the real Docker sandbox at the standard limits, or its tests accept the broken solution (the reference plus a redefinition of the tested function returning object()); an excluded task is replaced by the next eligible task of the same seeded order, checked the same way",
+    "overlap_against": [
+     "SPROUT",
+     "BigCodeBench",
+     "RouterArena"
+    ],
+    "exact_hash": true,
+    "ngram": 8,
+    "jaccard_max": 0.5,
+    "embed_model": "BAAI/bge-small-en-v1.5",
+    "cosine_max": 0.9,
+    "prompt_level": "public",
+    "detector": "ecoroute.confidentiality RulesLayer + NERLayer (defaults), floor public; rules on every candidate, NER in the seeded order until full"
+   },
+   "seed": 20261230,
+   "counts": {
+    "candidates": 378,
+    "dropped": {
+     "duplicate_id": 0,
+     "duplicate_text": 0,
+     "overlap_exact": 0,
+     "overlap_ngram": 0,
+     "overlap_embedding": 0,
+     "not_public_rules": 5,
+     "not_public_ner": 1,
+     "invalid_timeout": 2,
+     "invalid_vacuous_test": 1,
+     "invalid_memory": 1
+    },
+    "eligible_before_ner": 373,
+    "ner_checked": 128,
+    "validity_checked": 127,
+    "pilot": 3,
+    "tuning": 20,
+    "test_order": 100
+   },
+   "items": [
+    {
+     "id": "mbppplus/404",
+     "sha256": "40af1359959f833c673e6fbd25efedc20ce627fd6780707d208c23ec4a5360df",
+     "split": "pilot",
+     "rank": 0,
+     "order_pos": 0,
+     "task_id": 404
+    },
+    {
+     "id": "mbppplus/610",
+     "sha256": "f2499bba57e672b8ac73933e58ce2ca4b0753330353127d36172c55d29d83afd",
+     "split": "pilot",
+     "rank": 1,
+     "order_pos": 1,
+     "task_id": 610
+    },
+    {
+     "id": "mbppplus/101",
+     "sha256": "ee19177d57b904344aefe3ffcdaaef2314de39503eb2cb63d00c734f3d2edfc7",
+     "split": "pilot",
+     "rank": 2,
+     "order_pos": 2,
+     "task_id": 101
+    },
+    {
+     "id": "mbppplus/418",
+     "sha256": "5cf475e74d0fcb5ff8efda8071af5f4a322ce861a0778bd4502746bce2b263a6",
+     "split": "tuning",
+     "rank": 0,
+     "order_pos": 3,
+     "task_id": 418
+    },
+    {
+     "id": "mbppplus/428",
+     "sha256": "dc934aa8e4046d722f1c38e0f130ec8fac710c1f9a24e55f8978b54a55e9be94",
+     "split": "tuning",
+     "rank": 1,
+     "order_pos": 4,
+     "task_id": 428
+    },
+    {
+     "id": "mbppplus/287",
+     "sha256": "779d0229f3e61467220e78463f5a1aae0f849b3c6dfe2f801f0c03d2ec70f627",
+     "split": "tuning",
+     "rank": 2,
+     "order_pos": 5,
+     "task_id": 287
+    },
+    {
+     "id": "mbppplus/244",
+     "sha256": "6e7a003b30663e538dceb8211788852261a14f7166a2ad1bbb55ebfc14a97348",
+     "split": "tuning",
+     "rank": 3,
+     "order_pos": 6,
+     "task_id": 244
+    },
+    {
+     "id": "mbppplus/268",
+     "sha256": "26fa25f46032864d7d162b1a217d9c8c9fea947d1ecf318983f5b4c7e0cbcd51",
+     "split": "tuning",
+     "rank": 4,
+     "order_pos": 7,
+     "task_id": 268
+    },
+    {
+     "id": "mbppplus/88",
+     "sha256": "b95f1be1ad60a385c825dc5586c32c94174c8bfc464826f8edcaf3465b420585",
+     "split": "tuning",
+     "rank": 5,
+     "order_pos": 8,
+     "task_id": 88
+    },
+    {
+     "id": "mbppplus/266",
+     "sha256": "f6fec930954c8fe591d523a7f173c8d4e8d693b63c3049a3bd27b58eeee1fec7",
+     "split": "tuning",
+     "rank": 6,
+     "order_pos": 9,
+     "task_id": 266
+    },
+    {
+     "id": "mbppplus/630",
+     "sha256": "b653ae18a2fb5b44949edb12cbbfce1739301091594a517015ce6020a39cacc9",
+     "split": "tuning",
+     "rank": 7,
+     "order_pos": 10,
+     "task_id": 630
+    },
+    {
+     "id": "mbppplus/618",
+     "sha256": "1e7d33f7920212a994d2878f652b13429fdb871a3c1b4751d55bdcaeb9c857e9",
+     "split": "tuning",
+     "rank": 8,
+     "order_pos": 12,
+     "task_id": 618
+    },
+    {
+     "id": "mbppplus/801",
+     "sha256": "3bf98f2dcd986cc9bf84b3c38f4cbe729c59cdc1e8726c0dda0a6dc431338f01",
+     "split": "tuning",
+     "rank": 9,
+     "order_pos": 13,
+     "task_id": 801
+    },
+    {
+     "id": "mbppplus/72",
+     "sha256": "1c80a86e62477deedc7ea6852cd24eb3d5e9d0c1ccebca5be65d923614bdf061",
+     "split": "tuning",
+     "rank": 10,
+     "order_pos": 14,
+     "task_id": 72
+    },
+    {
+     "id": "mbppplus/290",
+     "sha256": "6ad12435ac5a7c8f23b2cbff15f7f5737e775e8edfba2e7ee1b520fa31f8fceb",
+     "split": "tuning",
+     "rank": 11,
+     "order_pos": 15,
+     "task_id": 290
+    },
+    {
+     "id": "mbppplus/145",
+     "sha256": "93e7ee7e656f30d0257c1b590b1509bd78d1798ac8247dd33e073fcaea658940",
+     "split": "tuning",
+     "rank": 12,
+     "order_pos": 16,
+     "task_id": 145
+    },
+    {
+     "id": "mbppplus/448",
+     "sha256": "42399136f99c2b6c0a5935db2bdf92e69a6dd510e96cc642e7b97bec73e2af2e",
+     "split": "tuning",
+     "rank": 13,
+     "order_pos": 17,
+     "task_id": 448
+    },
+    {
+     "id": "mbppplus/58",
+     "sha256": "8d7a11ee5147f54802efb25a3c24fba8ce94915d9f7d07fc6c0398f9c475b880",
+     "split": "tuning",
+     "rank": 14,
+     "order_pos": 18,
+     "task_id": 58
+    },
+    {
+     "id": "mbppplus/71",
+     "sha256": "c0eb746e3ed750b7011e076947a48b65910e27598ddab02f49f13e253bbff536",
+     "split": "tuning",
+     "rank": 15,
+     "order_pos": 19,
+     "task_id": 71
+    },
+    {
+     "id": "mbppplus/103",
+     "sha256": "0573c8701a510dbd920e7ef11e2b809cca6f8c15ed7a7af83027b7dcab552b2b",
+     "split": "tuning",
+     "rank": 16,
+     "order_pos": 20,
+     "task_id": 103
+    },
+    {
+     "id": "mbppplus/12",
+     "sha256": "c325d5e91acc5389b6191dde93e87e09241e1640233122fa1b5c13aa511d7597",
+     "split": "tuning",
+     "rank": 17,
+     "order_pos": 21,
+     "task_id": 12
+    },
+    {
+     "id": "mbppplus/752",
+     "sha256": "4c1959031460b7a28092ee0e101f05938be192ac8a5ffc9176b82c0c69405cd8",
+     "split": "tuning",
+     "rank": 18,
+     "order_pos": 22,
+     "task_id": 752
+    },
+    {
+     "id": "mbppplus/132",
+     "sha256": "69e4c60acdad1829aa7a4e4eba3b06601412c376f3eb6451eb4395a03a5fd1c0",
+     "split": "tuning",
+     "rank": 19,
+     "order_pos": 23,
+     "task_id": 132
+    },
+    {
+     "id": "mbppplus/455",
+     "sha256": "81e550b19f65c9a2d20bfffe9587d1f16428a70520bca9810fc0f9be906f7f40",
+     "split": "test",
+     "rank": 0,
+     "order_pos": 24,
+     "task_id": 455
+    },
+    {
+     "id": "mbppplus/269",
+     "sha256": "1395b910b6749d9cb9287986ea8ad860436fadb291c248f09ccf12a15a74dfde",
+     "split": "test",
+     "rank": 1,
+     "order_pos": 25,
+     "task_id": 269
+    },
+    {
+     "id": "mbppplus/638",
+     "sha256": "05196a63dab7b92e75f515a5ac4b00d8ca8b513e50e4416d6dba22190a8b501f",
+     "split": "test",
+     "rank": 2,
+     "order_pos": 26,
+     "task_id": 638
+    },
+    {
+     "id": "mbppplus/620",
+     "sha256": "ea4e92c36027a9099a0d5958adcd27c86ee9838eb80dced5c1ff4c8eefaf1a43",
+     "split": "test",
+     "rank": 3,
+     "order_pos": 27,
+     "task_id": 620
+    },
+    {
+     "id": "mbppplus/119",
+     "sha256": "13c08857c7caf660376216cefd8f1ed2019e5020894bf6c8a61beeea16fff38a",
+     "split": "test",
+     "rank": 4,
+     "order_pos": 28,
+     "task_id": 119
+    },
+    {
+     "id": "mbppplus/780",
+     "sha256": "82dc19e20fd7005f2c2a0e29674f36f3c7e15485101906844cfbdb3cddd94c1d",
+     "split": "test",
+     "rank": 5,
+     "order_pos": 29,
+     "task_id": 780
+    },
+    {
+     "id": "mbppplus/644",
+     "sha256": "a9fb4749d2d507310ab9832d37c54deabee3879721b9df643cb6bb2dcd4640fe",
+     "split": "test",
+     "rank": 6,
+     "order_pos": 30,
+     "task_id": 644
+    },
+    {
+     "id": "mbppplus/108",
+     "sha256": "4e29b7641bfb3e7359bc15dea97ff5be77729b8e7f17739d056cb722df449fe7",
+     "split": "test",
+     "rank": 7,
+     "order_pos": 31,
+     "task_id": 108
+    },
+    {
+     "id": "mbppplus/457",
+     "sha256": "19119c4024f404422abc785f4eba07f53d5b03136f5e234df298b687f5d2ca4d",
+     "split": "test",
+     "rank": 8,
+     "order_pos": 32,
+     "task_id": 457
+    },
+    {
+     "id": "mbppplus/424",
+     "sha256": "aa5354b9563f2342bd5ebcdc9cd3f8fb028c829ac6cd4b474e96fbc6d88d4a37",
+     "split": "test",
+     "rank": 9,
+     "order_pos": 33,
+     "task_id": 424
+    },
+    {
+     "id": "mbppplus/281",
+     "sha256": "1241c6588229a0568faa6da9bc785c39153493f2683eaff5ba8d62ff1a7892c7",
+     "split": "test",
+     "rank": 10,
+     "order_pos": 34,
+     "task_id": 281
+    },
+    {
+     "id": "mbppplus/413",
+     "sha256": "f4e003504e0c5a2a5dfc0d7cd11c32171a8472cfc80d6bc881de6fb2decfef65",
+     "split": "test",
+     "rank": 11,
+     "order_pos": 35,
+     "task_id": 413
+    },
+    {
+     "id": "mbppplus/763",
+     "sha256": "acf1c0259f5daeb3442cfbf9026ab26b3d3beb8ccb601d31714b73b9a5bab711",
+     "split": "test",
+     "rank": 12,
+     "order_pos": 36,
+     "task_id": 763
+    },
+    {
+     "id": "mbppplus/591",
+     "sha256": "2d1698a02f4426fc530d71e63f849fcb0e88a0210ddd6fd6b63722a0c282b54f",
+     "split": "test",
+     "rank": 13,
+     "order_pos": 37,
+     "task_id": 591
+    },
+    {
+     "id": "mbppplus/563",
+     "sha256": "2bc992acb1dc82be2f8fec455d9755def93f088af3d87b777c18ccded8cd9602",
+     "split": "test",
+     "rank": 14,
+     "order_pos": 38,
+     "task_id": 563
+    },
+    {
+     "id": "mbppplus/92",
+     "sha256": "2dd8a65f0239cd84117be5b6f8d61afbe8560b69e209648c0b211e2c0f2e252f",
+     "split": "test",
+     "rank": 15,
+     "order_pos": 39,
+     "task_id": 92
+    },
+    {
+     "id": "mbppplus/730",
+     "sha256": "9c2f6994b912ea03a2f7e8c8946ec2641e1c6758771bf7e08f2e1f6629f19b2c",
+     "split": "test",
+     "rank": 16,
+     "order_pos": 40,
+     "task_id": 730
+    },
+    {
+     "id": "mbppplus/624",
+     "sha256": "356237c327aa3e6d37d41bc6c8a9f9a58466b6f81ebfa8f07b6901ecc2e99f49",
+     "split": "test",
+     "rank": 17,
+     "order_pos": 41,
+     "task_id": 624
+    },
+    {
+     "id": "mbppplus/439",
+     "sha256": "9dcfc8772f0d5336a0cf88c49e0d5cc5413a48a5c0d6d47bab858537e9662cc5",
+     "split": "test",
+     "rank": 18,
+     "order_pos": 42,
+     "task_id": 439
+    },
+    {
+     "id": "mbppplus/137",
+     "sha256": "00c1dbaf966af6ac7ae2383a165313a1e8efcdc893dae2c3776327b9c2e9fc20",
+     "split": "test",
+     "rank": 19,
+     "order_pos": 43,
+     "task_id": 137
+    },
+    {
+     "id": "mbppplus/265",
+     "sha256": "c81eaad14caef4e668058a6b929b0dfe5bd38fd6fe24c89f027c932c6bf23f64",
+     "split": "test",
+     "rank": 20,
+     "order_pos": 44,
+     "task_id": 265
+    },
+    {
+     "id": "mbppplus/126",
+     "sha256": "ad2d167a70a84c913dc9e5bc327c8abe9c1b15f2b7724c56b105958ddd120e81",
+     "split": "test",
+     "rank": 21,
+     "order_pos": 45,
+     "task_id": 126
+    },
+    {
+     "id": "mbppplus/721",
+     "sha256": "fc6809dfa861c86bd748495930a397e5108d2449b5f12ae6596a12be579e8458",
+     "split": "test",
+     "rank": 22,
+     "order_pos": 46,
+     "task_id": 721
+    },
+    {
+     "id": "mbppplus/463",
+     "sha256": "5fc1c54039b2b78cddb01663cb854d4631077a3f5dfa9d2ad2baf5fd2f423d81",
+     "split": "test",
+     "rank": 23,
+     "order_pos": 47,
+     "task_id": 463
+    },
+    {
+     "id": "mbppplus/9",
+     "sha256": "81876e1de49d8683b2fc1ba8a47508e0ebca5bbd6ccf32ff56203f282baf6444",
+     "split": "test",
+     "rank": 24,
+     "order_pos": 49,
+     "task_id": 9
+    },
+    {
+     "id": "mbppplus/223",
+     "sha256": "882ea083ae111830a13d9e0f25f23ff7461ba2f0c2dcf0f54f60f7576be39f5d",
+     "split": "test",
+     "rank": 25,
+     "order_pos": 50,
+     "task_id": 223
+    },
+    {
+     "id": "mbppplus/767",
+     "sha256": "7c889fc3f1b93202a925fd5129220b6ed7a6d7d03ee41fce280c7740d1b13e71",
+     "split": "test",
+     "rank": 26,
+     "order_pos": 51,
+     "task_id": 767
+    },
+    {
+     "id": "mbppplus/741",
+     "sha256": "e3087b1114ce53cfb8717e000816bd6049698494fa61fce9697f2553221fe59b",
+     "split": "test",
+     "rank": 27,
+     "order_pos": 52,
+     "task_id": 741
+    },
+    {
+     "id": "mbppplus/725",
+     "sha256": "677f45be3f46b6f0babbc13023a71c768811c88ce709962ed190787e9ce518e4",
+     "split": "test",
+     "rank": 28,
+     "order_pos": 53,
+     "task_id": 725
+    },
+    {
+     "id": "mbppplus/251",
+     "sha256": "d092acfd2ffd5177f4a5ac20cefa6c448328b834805ba1cb3d862d8ea3da6d61",
+     "split": "test",
+     "rank": 29,
+     "order_pos": 54,
+     "task_id": 251
+    },
+    {
+     "id": "mbppplus/224",
+     "sha256": "982d82d0e6237366b7628a6cef015fee46074d305bdc37d985dab1fafe199a6c",
+     "split": "test",
+     "rank": 30,
+     "order_pos": 55,
+     "task_id": 224
+    },
+    {
+     "id": "mbppplus/628",
+     "sha256": "f950e477521ce844f7e7894dcaf9ffb6f21f3ac93d704ec8aee379f87b0fc6dc",
+     "split": "test",
+     "rank": 31,
+     "order_pos": 56,
+     "task_id": 628
+    },
+    {
+     "id": "mbppplus/580",
+     "sha256": "e45357c17cd67d3cbeadb905b1910337e146b192e4ab60cf4e1a842274ecd7d5",
+     "split": "test",
+     "rank": 32,
+     "order_pos": 57,
+     "task_id": 580
+    },
+    {
+     "id": "mbppplus/389",
+     "sha256": "bf6f542e84f4c24c0c5f02225a326804803ff7bde55327bb30499ce375722490",
+     "split": "test",
+     "rank": 33,
+     "order_pos": 58,
+     "task_id": 389
+    },
+    {
+     "id": "mbppplus/429",
+     "sha256": "4a0c33c231efa4bb9ce721ed4a657d6a6390ce75eda7e064e90dda7c2e964132",
+     "split": "test",
+     "rank": 34,
+     "order_pos": 59,
+     "task_id": 429
+    },
+    {
+     "id": "mbppplus/19",
+     "sha256": "c395d489abc5580d3729093f2b66b3c275834dd1404aa90b1683fda4dd66ef63",
+     "split": "test",
+     "rank": 35,
+     "order_pos": 60,
+     "task_id": 19
+    },
+    {
+     "id": "mbppplus/750",
+     "sha256": "d2cd92790dc780ca999652420c34994f9423193146c75517aefb5b07ce8ba2e5",
+     "split": "test",
+     "rank": 36,
+     "order_pos": 61,
+     "task_id": 750
+    },
+    {
+     "id": "mbppplus/170",
+     "sha256": "68ddf472428bafc8d740717aef86ca5828a99e9f43dc0ecf4f31fa6c2d66217b",
+     "split": "test",
+     "rank": 37,
+     "order_pos": 62,
+     "task_id": 170
+    },
+    {
+     "id": "mbppplus/297",
+     "sha256": "bfb82a200b54c868ca95fd9d95e05fa93216ca06347da56d90672533d3939994",
+     "split": "test",
+     "rank": 38,
+     "order_pos": 63,
+     "task_id": 297
+    },
+    {
+     "id": "mbppplus/412",
+     "sha256": "795abdc0735ab3f2ac0447f0b708bfb6ac6eea2099ff51310101d17bbdec7850",
+     "split": "test",
+     "rank": 39,
+     "order_pos": 64,
+     "task_id": 412
+    },
+    {
+     "id": "mbppplus/586",
+     "sha256": "dfa19ac085aaecb2196a757a30b118d04370113c0518a181bae5cbde11b464db",
+     "split": "test",
+     "rank": 40,
+     "order_pos": 65,
+     "task_id": 586
+    },
+    {
+     "id": "mbppplus/272",
+     "sha256": "b9778a2ea5e736327b3c4f13e0805b22d619e65f1645afbf9f3bc914d4d885c2",
+     "split": "test",
+     "rank": 41,
+     "order_pos": 66,
+     "task_id": 272
+    },
+    {
+     "id": "mbppplus/556",
+     "sha256": "31c6ce7765b40bf2b424efb0237d91ab1744acd71897e64d21621b82a39902c4",
+     "split": "test",
+     "rank": 42,
+     "order_pos": 67,
+     "task_id": 556
+    },
+    {
+     "id": "mbppplus/166",
+     "sha256": "1215d3bac9feb25c5b943248ad15704f75b9d55757985a03a9e9da4e93a4829d",
+     "split": "test",
+     "rank": 43,
+     "order_pos": 68,
+     "task_id": 166
+    },
+    {
+     "id": "mbppplus/758",
+     "sha256": "4bff9a1e39a9c52b5312a514ca83b1ab8eabd8cd7b1e9d5f1b5c6122ef19a308",
+     "split": "test",
+     "rank": 44,
+     "order_pos": 69,
+     "task_id": 758
+    },
+    {
+     "id": "mbppplus/405",
+     "sha256": "53d612f54b4058575e2215645bddf5cc4ab826ac9ba241fc8f3787a2d55d830d",
+     "split": "test",
+     "rank": 45,
+     "order_pos": 70,
+     "task_id": 405
+    },
+    {
+     "id": "mbppplus/622",
+     "sha256": "1faf46f94beffc4a9366ad863518695d75a456f82dd92c12c728e25228f58531",
+     "split": "test",
+     "rank": 46,
+     "order_pos": 71,
+     "task_id": 622
+    },
+    {
+     "id": "mbppplus/757",
+     "sha256": "cfd4573e7a6af1a4994f354be95a1c66022cc70547c750d3458e620759ec108c",
+     "split": "test",
+     "rank": 47,
+     "order_pos": 72,
+     "task_id": 757
+    },
+    {
+     "id": "mbppplus/17",
+     "sha256": "0adb3d1bc81b9b5808076a38ba91f09284c6c55a7d37a7b9eb48da6599d88186",
+     "split": "test",
+     "rank": 48,
+     "order_pos": 74,
+     "task_id": 17
+    },
+    {
+     "id": "mbppplus/479",
+     "sha256": "733d527fe3e0812ea9b46c3ec6a64376c02ce26645f5d3161bf4a4603b042c59",
+     "split": "test",
+     "rank": 49,
+     "order_pos": 75,
+     "task_id": 479
+    },
+    {
+     "id": "mbppplus/415",
+     "sha256": "9c76f9863333c2a0a83c68628044b87e9978c72ad54051006fe4e12470c77cb4",
+     "split": "test",
+     "rank": 50,
+     "order_pos": 76,
+     "task_id": 415
+    },
+    {
+     "id": "mbppplus/577",
+     "sha256": "b80f14f605ceeae22e46fd730a0357bfde4e2b67fbf4d09b518665e0d0959605",
+     "split": "test",
+     "rank": 51,
+     "order_pos": 77,
+     "task_id": 577
+    },
+    {
+     "id": "mbppplus/559",
+     "sha256": "df8fad81c9863f3f08fbe5fe0cce88f7cbe9dcb3891d725e01b8655d39a72b2a",
+     "split": "test",
+     "rank": 52,
+     "order_pos": 78,
+     "task_id": 559
+    },
+    {
+     "id": "mbppplus/615",
+     "sha256": "596a18178770b0e72feb384e79dfe8fe389b2f37d67afb6631eafdd494382e7d",
+     "split": "test",
+     "rank": 53,
+     "order_pos": 79,
+     "task_id": 615
+    },
+    {
+     "id": "mbppplus/576",
+     "sha256": "ee9534db986c4c6388b1578c2e612f53c1ec7bf820e5e586585b10d5328b2705",
+     "split": "test",
+     "rank": 54,
+     "order_pos": 80,
+     "task_id": 576
+    },
+    {
+     "id": "mbppplus/755",
+     "sha256": "45fe0c81cde0a2f054082051f31dbd8634e975273fb46a67668fffabc6f80e41",
+     "split": "test",
+     "rank": 55,
+     "order_pos": 81,
+     "task_id": 755
+    },
+    {
+     "id": "mbppplus/723",
+     "sha256": "e697e948c8a5852c78ea03f32b645fe0cf49f3d89a9b1a43b4b749ade8c1f673",
+     "split": "test",
+     "rank": 56,
+     "order_pos": 82,
+     "task_id": 723
+    },
+    {
+     "id": "mbppplus/91",
+     "sha256": "0cfd30565df9aab5845356c771bcac8c6e5f3845c9d20f5b289dae6a9ca93683",
+     "split": "test",
+     "rank": 57,
+     "order_pos": 83,
+     "task_id": 91
+    },
+    {
+     "id": "mbppplus/558",
+     "sha256": "74cb05e0fe63325dcccd851912a690ede2d7a3e85052f6d4528dc689f5430f08",
+     "split": "test",
+     "rank": 58,
+     "order_pos": 85,
+     "task_id": 558
+    },
+    {
+     "id": "mbppplus/64",
+     "sha256": "4d76c34005d83283eee26b12d3cd1c7da0a0556f83daaaa9ad6f56043b184866",
+     "split": "test",
+     "rank": 59,
+     "order_pos": 86,
+     "task_id": 64
+    },
+    {
+     "id": "mbppplus/165",
+     "sha256": "ceae9dc2d59d8543eae1f4a0baa360e419fd06ae9f771a9c1e41b7d5cb3e913b",
+     "split": "test",
+     "rank": 60,
+     "order_pos": 87,
+     "task_id": 165
+    },
+    {
+     "id": "mbppplus/232",
+     "sha256": "23565c193ff9e63cf04505fe4a2556d5cabae77ae8e21ef2d504b93c641acfdc",
+     "split": "test",
+     "rank": 61,
+     "order_pos": 89,
+     "task_id": 232
+    },
+    {
+     "id": "mbppplus/129",
+     "sha256": "48d803c04f8131c37936861bd1cf57ceb689c131130b82c8da2e8d6ab7ad9974",
+     "split": "test",
+     "rank": 62,
+     "order_pos": 90,
+     "task_id": 129
+    },
+    {
+     "id": "mbppplus/61",
+     "sha256": "0b8ccfb5171bb4167bd16962b9339060607c0574f281e7539ae9c9682be8e59e",
+     "split": "test",
+     "rank": 63,
+     "order_pos": 91,
+     "task_id": 61
+    },
+    {
+     "id": "mbppplus/560",
+     "sha256": "bd4142fb139f2360c5663eabcae8aee8cdfbdd0b7ec8399fecc5b2e325fb6e84",
+     "split": "test",
+     "rank": 64,
+     "order_pos": 92,
+     "task_id": 560
+    },
+    {
+     "id": "mbppplus/565",
+     "sha256": "be912748affaa506ccba563ba938e86d2d8e17baba392a82d4e0d05dd8bcc1f5",
+     "split": "test",
+     "rank": 65,
+     "order_pos": 93,
+     "task_id": 565
+    },
+    {
+     "id": "mbppplus/637",
+     "sha256": "82019988c0f28c3860f512e99a2bf97fcea160eb3b8628deb4e3577782ac9a4c",
+     "split": "test",
+     "rank": 66,
+     "order_pos": 94,
+     "task_id": 637
+    },
+    {
+     "id": "mbppplus/778",
+     "sha256": "210fa78be2cb2ba1fa8ec0713bd5305e3a78b4adfd3e4989f08c25ab4dffb014",
+     "split": "test",
+     "rank": 67,
+     "order_pos": 95,
+     "task_id": 778
+    },
+    {
+     "id": "mbppplus/796",
+     "sha256": "98469c3a55338a3f0032dc9acdebea19936ca3b681c30146b5a7784eab44fc53",
+     "split": "test",
+     "rank": 68,
+     "order_pos": 96,
+     "task_id": 796
+    },
+    {
+     "id": "mbppplus/440",
+     "sha256": "0b58742823bfb7bb354353a36466727677e76d7fb1d8ea5f1622a905b39530eb",
+     "split": "test",
+     "rank": 69,
+     "order_pos": 97,
+     "task_id": 440
+    },
+    {
+     "id": "mbppplus/124",
+     "sha256": "db0cddedeb20cbefba2e6ff9317d9f8f70c6381515e34418627fe77a7f55d5da",
+     "split": "test",
+     "rank": 70,
+     "order_pos": 98,
+     "task_id": 124
+    },
+    {
+     "id": "mbppplus/277",
+     "sha256": "ff3fd5d36da72a47c259eb1424d5d6c3cc01b8892927adc8a065c5986ace5647",
+     "split": "test",
+     "rank": 71,
+     "order_pos": 99,
+     "task_id": 277
+    },
+    {
+     "id": "mbppplus/777",
+     "sha256": "b2092ef13f5cb0b0a5cd7f08a9e34811b8566e5c282099e032575958d2983b6d",
+     "split": "test",
+     "rank": 72,
+     "order_pos": 100,
+     "task_id": 777
+    },
+    {
+     "id": "mbppplus/435",
+     "sha256": "dbc3dc9a843aba0f4e60cb0f6e532523dea727a76286705c1a670e917cccfa56",
+     "split": "test",
+     "rank": 73,
+     "order_pos": 101,
+     "task_id": 435
+    },
+    {
+     "id": "mbppplus/607",
+     "sha256": "87b306d2aa48dac82c30f035d629b4ca667a8ca6cf7a7129b0b2d62e92eda6d7",
+     "split": "test",
+     "rank": 74,
+     "order_pos": 102,
+     "task_id": 607
+    },
+    {
+     "id": "mbppplus/731",
+     "sha256": "cb52db7291c948e5385d72a02fbf80a71720c743524b49411ba0aad265b5bf7f",
+     "split": "test",
+     "rank": 75,
+     "order_pos": 103,
+     "task_id": 731
+    },
+    {
+     "id": "mbppplus/430",
+     "sha256": "c2b00d749abfeae7ffd4223fe1d5446a3072a7a08defc3f99d1c5da873eed1f4",
+     "split": "test",
+     "rank": 76,
+     "order_pos": 104,
+     "task_id": 430
+    },
+    {
+     "id": "mbppplus/445",
+     "sha256": "7108f7c356529ec2d7cc32ee18dcdcb550521f6425641123f808172e75a5e001",
+     "split": "test",
+     "rank": 77,
+     "order_pos": 105,
+     "task_id": 445
+    },
+    {
+     "id": "mbppplus/105",
+     "sha256": "5b19d9f7d6414bf8f55e615965e2ffe92360d76daa9705049bab09add62a8701",
+     "split": "test",
+     "rank": 78,
+     "order_pos": 106,
+     "task_id": 105
+    },
+    {
+     "id": "mbppplus/95",
+     "sha256": "ee5c38173954b205096ff74f1a02f3a75d5553708f956b1e92f0065d98d19744",
+     "split": "test",
+     "rank": 79,
+     "order_pos": 107,
+     "task_id": 95
+    },
+    {
+     "id": "mbppplus/743",
+     "sha256": "e6f0e0450ce736f9e0b7fd3568270a68e1f377323b86083cf7ab7a3a07e72766",
+     "split": "test",
+     "rank": 80,
+     "order_pos": 108,
+     "task_id": 743
+    },
+    {
+     "id": "mbppplus/285",
+     "sha256": "2430fc27da281775555d3332f4295780a5c71ba11a939c574b26573a49229c0f",
+     "split": "test",
+     "rank": 81,
+     "order_pos": 109,
+     "task_id": 285
+    },
+    {
+     "id": "mbppplus/632",
+     "sha256": "cacd488a061caf9fa537ad45ce35756655d67b6cef65b81b20bf3f69e23b7c93",
+     "split": "test",
+     "rank": 82,
+     "order_pos": 110,
+     "task_id": 632
+    },
+    {
+     "id": "mbppplus/635",
+     "sha256": "4ed5d4569fe195b424894e400ebd19f87a14c75bb54c5d2ee7a54e1feeae130a",
+     "split": "test",
+     "rank": 83,
+     "order_pos": 111,
+     "task_id": 635
+    },
+    {
+     "id": "mbppplus/4",
+     "sha256": "d31e64a21ea55da6ee5ad0488f9644a6de1542e45d7815b5d66f628023ff7bc2",
+     "split": "test",
+     "rank": 84,
+     "order_pos": 112,
+     "task_id": 4
+    },
+    {
+     "id": "mbppplus/619",
+     "sha256": "0a30b7a36b24eec72d0b988d2afb7ab5bd64b75f91920146bbe5c2d3af880321",
+     "split": "test",
+     "rank": 85,
+     "order_pos": 113,
+     "task_id": 619
+    },
+    {
+     "id": "mbppplus/286",
+     "sha256": "490c739e244cb5b8e05ddbdd5c4dbb7ac5c9177f425acb8603bd238bd81885a7",
+     "split": "test",
+     "rank": 86,
+     "order_pos": 114,
+     "task_id": 286
+    },
+    {
+     "id": "mbppplus/98",
+     "sha256": "050f352c72cc51c2b7b0e648fbcde5f9a9c3d93194756794c708acbabe123499",
+     "split": "test",
+     "rank": 87,
+     "order_pos": 115,
+     "task_id": 98
+    },
+    {
+     "id": "mbppplus/458",
+     "sha256": "a0e5086612a35664c148731fc5c723381143a18dfb8a6c63b886fa5517bd6a6b",
+     "split": "test",
+     "rank": 88,
+     "order_pos": 116,
+     "task_id": 458
+    },
+    {
+     "id": "mbppplus/788",
+     "sha256": "b02d02b38c1fe9c86aeb9b97b0678dbf784ed5a2d787a580e53ea98ff85f10e1",
+     "split": "test",
+     "rank": 89,
+     "order_pos": 117,
+     "task_id": 788
+    },
+    {
+     "id": "mbppplus/749",
+     "sha256": "cfc1aaacd5fa87a215fcb755d0f7874290f153634ce54e801f66373ff16c1c52",
+     "split": "test",
+     "rank": 90,
+     "order_pos": 118,
+     "task_id": 749
+    },
+    {
+     "id": "mbppplus/426",
+     "sha256": "3aa757558c0e522f78604f000a23990f78dad71a721d8a2f7ebb2974ed163058",
+     "split": "test",
+     "rank": 91,
+     "order_pos": 119,
+     "task_id": 426
+    },
+    {
+     "id": "mbppplus/806",
+     "sha256": "f38363261e47186811dcfa4924275db0018097466189199c01618483f6382c05",
+     "split": "test",
+     "rank": 92,
+     "order_pos": 120,
+     "task_id": 806
+    },
+    {
+     "id": "mbppplus/99",
+     "sha256": "b629fb1ef46a458bf6ac2a375b51ad4591f837e75477d8433473f4be83c96150",
+     "split": "test",
+     "rank": 93,
+     "order_pos": 121,
+     "task_id": 99
+    },
+    {
+     "id": "mbppplus/247",
+     "sha256": "9a7d5a98d64fb6b2ce6bf04060f30614e7210b869099e6baaf864227334ae65e",
+     "split": "test",
+     "rank": 94,
+     "order_pos": 122,
+     "task_id": 247
+    },
+    {
+     "id": "mbppplus/578",
+     "sha256": "c2d28a506bf7577eab2592a56a4460849a6491e8531c4c70ce08f69290f94c63",
+     "split": "test",
+     "rank": 95,
+     "order_pos": 123,
+     "task_id": 578
+    },
+    {
+     "id": "mbppplus/135",
+     "sha256": "71018a6ef227fb2d9abcc994e3d2f1d32de3ffba3c5a771726aa80a8c3798f0e",
+     "split": "test",
+     "rank": 96,
+     "order_pos": 124,
+     "task_id": 135
+    },
+    {
+     "id": "mbppplus/69",
+     "sha256": "7fb03d9a883c8a1e90013d779b775277ad41c72582b274d6be679b35edd800cf",
+     "split": "test",
+     "rank": 97,
+     "order_pos": 125,
+     "task_id": 69
+    },
+    {
+     "id": "mbppplus/239",
+     "sha256": "68a1d0db3876d3efe958649692fb3a7d693a65acacee7d9104471bd8d1fd3022",
+     "split": "test",
+     "rank": 98,
+     "order_pos": 126,
+     "task_id": 239
+    },
+    {
+     "id": "mbppplus/57",
+     "sha256": "da52c2948430edafb034bc27df2a3eb4bd69459bb39b847406d9cb73169eca25",
+     "split": "test",
+     "rank": 99,
+     "order_pos": 127,
+     "task_id": 57
+    }
+   ]
+  }
+ }
+}

@@ -437,6 +437,97 @@ def test_harness_output_comparison():
     assert not same("3\n4\n", "3") and not same("a b", "a") and not same("x", "y")
 
 
+# ---------------------------------------------------------------- D17: task validity
+
+REF = "def add(a, b):\n    return a + b\n"
+ROW = {"test_list": ["assert add(1, 2) == 3"], "test_imports": [],
+       "test": "assert add(2, 2) == 4\n", "reference_code": REF}  # fmt: skip
+
+
+def by_solution(status_of):
+    """A fake harness whose status depends on the solution and the --memory limit."""
+
+    def handler(argv, timeout, input):
+        nonce = input.strip()
+        memory_mb = int(argv[argv.index("--memory") + 1].rstrip("m"))
+        solution = runner.seen_files["solution.py"]
+        status = status_of(solution, memory_mb)
+        return RunOutput(0, json.dumps({"nonce": nonce, "status": status, "cases_passed": 0,
+                                        "cases": 1}) + "\n", "")  # fmt: skip
+
+    runner = FakeRunner(run=handler)
+    return runner
+
+
+def test_tested_function_and_broken_solution():
+    assert sb.tested_function(REF, "assert add(1, 2) == 3") == "add"
+    two = "def helper(x):\n    return x\n\ndef add(a, b):\n    return helper(a) + b\n"
+    assert sb.tested_function(two, "assert add(1, 2) == 3") == "add"
+    assert sb.tested_function(REF, "assert sub(1, 2) == -1") is None
+    assert sb.tested_function("def (", "assert add(1, 2) == 3") is None
+    broken = sb.broken_solution(REF, "add")
+    assert broken.startswith(REF.rstrip()) and broken.endswith("    return object()\n")
+    # Read, never run on the host: the last definition of add returns object().
+    import ast
+
+    last = [n for n in ast.parse(broken).body if isinstance(n, ast.FunctionDef)][-1]
+    assert last.name == "add" and ast.unparse(last.body[0]) == "return object()"
+
+
+@pytest.mark.parametrize(
+    "status_of, want",
+    [
+        # Valid: the reference passes, the broken solution fails.
+        (lambda s, m: "fail" if "object()" in s else "pass", (None, "pass", "fail")),
+        # The tests accept the broken solution.
+        (lambda s, m: "pass", ("vacuous_test", "pass", "pass")),
+        # The reference times out at the standard limits.
+        (lambda s, m: "timeout" if "object()" not in s else "fail", ("timeout", "timeout", "fail")),
+        # The reference fails at 512 MB and passes when only the memory is raised.
+        (lambda s, m: "fail" if "object()" in s else ("pass" if m >= 4096 else "error"),
+         ("memory", "error", "fail")),
+        # More memory does not help: the reference simply fails or crashes.
+        (lambda s, m: "fail", ("reference_fail", "fail", "fail")),
+        (lambda s, m: "error" if "object()" not in s else "fail",
+         ("reference_error", "error", "fail")),
+    ],
+)
+def test_task_validity_reasons(status_of, want):
+    runner = by_solution(status_of)
+    box = Sandbox(runner)
+    v = sb.task_validity(box, "mbppplus", ROW)
+    assert (v.reason, v.reference, v.broken) == want
+    assert v.valid is (want[0] is None)
+    runs = [c[0] for c in runner.calls if c[0][1] == "run"]
+    memories = [r[r.index("--memory") + 1] for r in runs]
+    # The standard limits for the reference and the broken solution; only a failing reference
+    # that is not a timeout gets one diagnosis run with more memory (same other limits).
+    extra = ["4096m"] if want[0] in ("memory", "reference_fail", "reference_error") else []
+    assert memories == ["512m", "512m", *extra]
+    assert box.limits == Limits()  # the box itself is never changed
+    for r in runs:
+        check_run_command(r)  # every run, the diagnosis included, meets the isolation policy
+
+
+def test_task_validity_without_tested_function_or_reference():
+    runner = by_solution(lambda s, m: "pass")
+    row = dict(ROW, test_list=["assert sub(1, 2) == -1"])
+    v = sb.task_validity(Sandbox(runner), "mbppplus", row)
+    assert (v.reason, v.reference, v.broken) == ("no_tested_function", "pass", "no_tested_function")
+    v = sb.task_validity(Sandbox(by_solution(lambda s, m: "pass")), "mbppplus",
+                         dict(ROW, reference_code=""))  # fmt: skip
+    assert v.reason == "no_reference" and v.reference == "no_code"
+    with pytest.raises(ValueError, match="unknown validity reason"):
+        sb.TaskValidity("pass", "fail", "slow")
+    assert set(sb.VALIDITY_REASONS) >= {"timeout", "memory", "vacuous_test"}
+
+
+def test_task_validity_holds_no_text():
+    v = sb.task_validity(Sandbox(by_solution(lambda s, m: "pass")), "mbppplus", ROW)
+    blob = json.dumps(v.__dict__)
+    assert "add" not in blob and "assert" not in blob
+
+
 # ---------------------------------------------------------------- integration (real Docker)
 
 
@@ -473,3 +564,24 @@ def test_integration_known_good_and_known_bad_tasks():
     assert box.run_tests(net, lcb).status == "fail"  # --network none
     write = "open('/task/x', 'w')\n" + good
     assert box.run_tests(write, lcb).status == "fail"  # read-only mount
+
+
+@pytest.mark.skipif(not _docker_up(), reason="`docker info` failed: no Docker daemon")
+def test_integration_d17_task_validity_in_real_docker():
+    """D17 on our own tiny fixture tasks (no dataset text), in real containers: a valid task,
+    a vacuous test, a timeout and a memory failure that only more memory fixes."""
+    box = Sandbox(limits=Limits(case_timeout_s=3, startup_s=30))
+    try:
+        box.check()
+    except DockerUnavailable:
+        box.build_image()
+    assert sb.task_validity(box, "mbppplus", ROW).reason is None
+    vacuous = dict(ROW, test="for x in [1, 2]:\n    add(x, x)\n")
+    assert sb.task_validity(box, "mbppplus", vacuous).reason == "vacuous_test"
+    slow = dict(ROW, reference_code="import time\n\ndef add(a, b):\n    time.sleep(6)\n"
+                                    "    return a + b\n")  # fmt: skip
+    assert sb.task_validity(box, "mbppplus", slow).reason == "timeout"
+    hog = dict(ROW, reference_code="def add(a, b):\n    block = bytearray(800 * 2**20)\n"
+                                   "    return a + b + block[0]\n")  # fmt: skip
+    v = sb.task_validity(box, "mbppplus", hog)
+    assert v.reason == "memory" and v.reference in ("fail", "error")

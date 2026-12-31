@@ -63,7 +63,9 @@ PREREGISTERED: dict[str, Any] = {
     "preflight.required_for": ["pilot", "tune", "main"],
     # D13: the code dataset (chosen by the user) and its own, new manifest file.
     "datasets.code.name": "mbppplus",
-    "paths.manifest_code": "reports/m2/manifest-code.json",
+    # D17 (the user's decision, 2026-12-31): the validated code split, in a new file; it
+    # supersedes D13's reports/m2/manifest-code.json (kept unchanged).
+    "paths.manifest_code": "reports/m2/manifest-code-valid.json",
     # D12 and D14: the pass rule's changes.
     "pass_rule.inconclusive_if_f_star_not_shown_equal": True,
     "pass_rule.unconfirmed_cost_scenarios": ["zero", "worst_case"],
