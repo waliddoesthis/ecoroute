@@ -142,7 +142,9 @@ def test_code_dataset_is_mbppplus_and_paid_stages_wait_for_the_preflight(cfg):
     code = cfg["datasets"]["code"]
     assert code["name"] == "mbppplus"
     assert code["choices"]["mbppplus"] == {"hf_id": "evalplus/mbppplus", "licence": "Apache-2.0"}
-    assert cfg["paths"]["manifest_code"] == "reports/m2/manifest-code.json"
+    # D17 supersedes D13's file with the validated split; the D13 file stays committed.
+    assert cfg["paths"]["manifest_code"] == "reports/m2/manifest-code-valid.json"
+    assert (ROOT / "reports/m2/manifest-code.json").exists()
     assert cfg["paths"]["manifest"] == "reports/m2/manifest.json"  # the chat split, unchanged
     for stage in ("pilot", "tune", "main"):
         assert m2_schema.PREFLIGHT_BLOCKER in run_blockers(cfg, stage, FRESH)
@@ -327,7 +329,7 @@ def test_new_preregistered_values_match_the_config(cfg):
         "judge.timeout_s": 120,
         "preflight.required_for": ["pilot", "tune", "main"],
         "datasets.code.name": "mbppplus",
-        "paths.manifest_code": "reports/m2/manifest-code.json",
+        "paths.manifest_code": "reports/m2/manifest-code-valid.json",  # D13, then D17
         "pass_rule.inconclusive_if_f_star_not_shown_equal": True,
         "pass_rule.unconfirmed_cost_scenarios": ["zero", "worst_case"],
     }
@@ -749,8 +751,8 @@ ML, MLS = re.MULTILINE, re.MULTILINE | re.DOTALL
 def test_protocol_has_the_deviations_d8_to_d14_dated_before_any_data():
     text = PROTOCOL.read_text(encoding="utf-8")
     assert len(re.findall(r"^\*\*D(8|9|10|11|12|13|14), 2026-12-30", text, ML)) == 7
-    # Every deviation, in order: D1-D14, then the user's decisions D15 and D16.
-    assert re.findall(r"^\*\*(D\d+), ", text, ML) == [f"D{i}" for i in range(1, 17)]
+    # Every deviation, in order: D1-D14, then the user's decisions D15, D16 and D17.
+    assert re.findall(r"^\*\*(D\d+), ", text, ML) == [f"D{i}" for i in range(1, 18)]
     sec11 = text.split("## 11. Deviations", 1)[1]
     entries = {m.group(1): " ".join(m.group(0).split())
                for m in re.finditer(r"^\*\*(D\d+), .*?(?=^\*\*D\d+, |\Z)", sec11, MLS)}
@@ -771,7 +773,8 @@ def test_protocol_notes_under_each_superseded_paragraph_and_original_text_kept()
     text = PROTOCOL.read_text(encoding="utf-8")
     sections = {m.group(1): m.group(2)
                 for m in re.finditer(r"^## (\d+)\. [^\n]*\n(.*?)(?=^## )", text, MLS)}
-    want = {"3": {"D13"}, "4": {"D13"}, "5": {"D8", "D10", "D11", "D14"}, "6": {"D9", "D10"},
+    want = {"3": {"D13", "D17"}, "4": {"D13", "D17"}, "5": {"D8", "D10", "D11", "D14"},
+            "6": {"D9", "D10", "D17"},
             "7": {"D8", "D14"}, "8": {"D14"}, "9": {"D9", "D10", "D11"},
             "10": {"D10", "D12", "D14"}}  # fmt: skip
     for num, ids in want.items():
@@ -1026,3 +1029,32 @@ def test_score_records():
             grader="tests",
             score=0.5,
         )
+
+
+def test_d17_the_users_decision_validated_code_split_and_notes(tmp_path):
+    """D17 (the user's decision of 2026-12-31, before any answer): the validity rule, the
+    replacement in the seeded order, the new files, and the frozen new manifest path."""
+    text = PROTOCOL.read_text(encoding="utf-8")
+    assert len(re.findall(r"^\*\*D17, 2026-12-31: ", text, ML)) == 1
+    d17 = _entries(text)["D17"]
+    for needle in ("before any answer existed", "user's decision of 2026-12-31",
+                   "Why it does not bias", "Pre-registered value:", "10 s", "512 MB",
+                   "returns `object()`", "next eligible task", "same seeded order",
+                   "pilot 3, tuning 20, test order 100", "`reports/m2/manifest-code-valid.json`",
+                   "`reports/m2/code-validity.json`", "`reports/m2/manifest-code.json`",
+                   "`timeout`", "`memory`", "`vacuous_test`", "mbppplus/392", "mbppplus/255",
+                   "mbppplus/737", "unchanged", "overlap"):  # fmt: skip
+        assert needle in d17, needle
+    # The superseded value is refused; the new one is frozen and in the config.
+    assert PREREGISTERED["paths.manifest_code"] == "reports/m2/manifest-code-valid.json"
+    p = write_cfg(tmp_path, lambda c: c["paths"].update(manifest_code="reports/m2/manifest-code.json"))
+    with pytest.raises(ConfigError, match="paths.manifest_code"):
+        load_config(p, catalog=CATALOG)
+    # The inline notes the plan assigned to this deviation's commit (tasks 20 and 24).
+    flat = " ".join(text.split())
+    for needle in ("_Changed before any data by D10 and D15: a judge attempt is retried",
+                   "_Changed before any data by D10 and D14: a request that has no ok attempt",
+                   "_Changed before any data by D15: that case is pending too",
+                   "whose `code` is missing, not an integer, or outside 400-599",
+                   "the judge's temperature 0 is not checked"):  # fmt: skip
+        assert needle in flat, needle

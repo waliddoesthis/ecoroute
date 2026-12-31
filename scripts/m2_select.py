@@ -1,7 +1,7 @@
 """Milestone 2: select the items, check overlap, and write the seeded split (no paid call).
 
     python scripts/m2_select.py --endpoint chat --out reports/m2/manifest.json
-    HF_HUB_OFFLINE=1 python scripts/m2_select.py --endpoint code --out reports/m2/manifest-code.json
+    HF_HUB_OFFLINE=1 python scripts/m2_select.py --endpoint code   # D17: needs the Docker sandbox
 
 Downloads (free, ungated, from huggingface.co; none with HF_HUB_OFFLINE=1 and a filled cache):
 WildChat-1M ~3.4 GB; reference sets SPROUT ~0.6 GB, BigCodeBench ~2 MB, RouterArena ~4 MB;
@@ -13,7 +13,18 @@ Writes, per endpoint:
   sha256 of the exact text sent, split, counts, licence (no text, no reference code);
 - overlap_<endpoint>.json next to it: overlap drops by method and source (ids and scores only);
 - <cache>/<endpoint>_items.jsonl: the selected texts and, for code, the hidden tests and the
-  reference solution (private.reference_code), gitignored, never committed.
+  reference solution (private.reference_code), gitignored, never committed;
+- for code (D17), code-validity.json next to the manifest: the validity check's counts and the
+  excluded ids with a short reason (ids and status codes only).
+
+Code tasks (D17, docs/m2-protocol.md): the seeded walk also keeps a task only if it is valid in the
+real Docker sandbox at the standard limits (ecoroute.m2.sandbox.task_validity: the reference
+solution passes, the reference plus a redefinition of the tested function returning object()
+fails). An excluded task is replaced by the next eligible task of the same seeded order, which is
+checked the same way. So the code endpoint needs Docker and the sandbox image (free, no network
+at run time). A task that failed the rule in an earlier real run of scripts/m2_sandbox_check.py
+(for example a reference near the time limit) is excluded with --failed-check ID=REASON, so the
+process repeats until every selected task passes; code-validity.json records the source. The D13 split, reports/m2/manifest-code.json, is superseded by D17 and kept as it is.
 NER and embedding results are cached under data/m2/cache/, so an interrupted run resumes.
 
 An existing file under reports/ is never written or changed: if the rebuilt content differs
@@ -28,6 +39,7 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +50,15 @@ from ecoroute.m2.schema import load_config
 ROOT = Path(__file__).resolve().parent.parent
 # The committed reports: an existing file here is never written or changed (patchable in tests).
 REPORTS_ROOT = ROOT / "reports"
+# D17: the code split it supersedes (relative to ROOT; kept unchanged, read for the id diff only).
+SUPERSEDED_CODE_MANIFEST = "reports/m2/manifest-code.json"
+VALIDITY_FILE = "code-validity.json"
+VALIDITY_RULE = (
+    "D17: a code task is excluded if its reference solution does not pass in the real Docker "
+    "sandbox at the standard limits, or its tests accept the broken solution (the reference "
+    "plus a redefinition of the tested function returning object()); an excluded task is "
+    "replaced by the next eligible task of the same seeded order, checked the same way"
+)
 
 
 def under_reports(path: Path) -> bool:
@@ -141,6 +162,132 @@ def make_ner_check(cache_dir: Path, batch: int):
     return check
 
 
+class Validity:
+    """D17: the seeded walk's validity check, in the real Docker sandbox at the standard limits.
+    Calling it with items returns None (valid) or a short reason per item; `results` keeps each
+    checked id's status codes for code-validity.json (no code, no test text)."""
+
+    def __init__(self, dataset: str, workers: int = 4):
+        from ecoroute.m2 import sandbox as sb
+
+        self.sb = sb
+        self.dataset = dataset
+        self.workers = workers
+        self.box = sb.make_sandbox("docker")
+        self.results: dict[str, object] = {}
+
+    def check(self) -> None:
+        """Refuse (SandboxError) unless the daemon is up and the image exists."""
+        self.box.check()
+
+    def describe(self) -> dict:
+        lim = self.box.limits
+        return {
+            "image": self.box.image,
+            "limits": {"case_timeout_s": lim.case_timeout_s, "startup_s": lim.startup_s,
+                       "memory_mb": lim.memory_mb, "cpus": lim.cpus, "pids": lim.pids},
+            # Only to name a failing reference's reason (never to decide validity).
+            "diagnosis": {"memory_mb": self.sb.DIAGNOSE_MEMORY_MB,
+                          "case_timeout_s": self.sb.DIAGNOSE_CASE_TIMEOUT_S},
+        }  # fmt: skip
+
+    def __call__(self, items: list[ds.Item]) -> list[str | None]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(it: ds.Item):
+            return self.sb.task_validity(self.box, self.dataset, it.private)
+
+        log(f"  validity check (D17): {len(items)} task(s) in the sandbox")
+        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+            got = list(ex.map(one, items))
+        for it, v in zip(items, got, strict=True):
+            self.results[it.item_id] = v
+        return [v.reason for v in got]
+
+
+def make_validity_check(dataset: str) -> Validity:
+    return Validity(dataset)
+
+
+def parse_failed_check(values: list[str]) -> dict[str, str]:
+    """--failed-check ID=REASON values (D17: failures seen in an earlier real check run)."""
+    from ecoroute.m2.sandbox import VALIDITY_REASONS
+
+    out: dict[str, str] = {}
+    for v in values:
+        iid, sep, reason = v.partition("=")
+        if not sep or not ds._ID_RE.match(iid) or reason not in VALIDITY_REASONS:
+            raise ValueError(f"--failed-check needs ID=REASON with REASON in {VALIDITY_REASONS}")
+        out[iid] = reason
+    return out
+
+
+def with_failed_check(check: Validity, failed: dict[str, str]):
+    """The walk's validity callback: a task in `failed` is excluded with its recorded reason
+    without being run again (the process repeats until every task passes, D17); any other task
+    is checked in the sandbox."""
+
+    def valid(items: list[ds.Item]) -> list[str | None]:
+        todo = [it for it in items if it.item_id not in failed]
+        got = iter(check(todo) if todo else [])
+        return [failed[it.item_id] if it.item_id in failed else next(got) for it in items]
+
+    return valid
+
+
+def validity_report(
+    dataset: dict, sel: ds.Selection, check: Validity, assigned: list, order_pos: dict
+) -> dict:
+    """code-validity.json: counts, the excluded ids with their short reason, and the id diff
+    against the superseded D13 split. Ids, positions and status codes only."""
+    superseded = ROOT / SUPERSEDED_CODE_MANIFEST
+    old: dict[str, dict] = {}
+    if superseded.exists():
+        data = json.loads(superseded.read_text(encoding="utf-8"))
+        sec = ((data.get("endpoints") or {}).get("code") or {}) if isinstance(data, dict) else {}
+        old = {r["id"]: r for r in sec.get("items") or []}
+    new = {iid: (split, rank) for iid, split, rank in assigned}
+    excluded = []
+    for iid, reason in sel.invalid.items():
+        v = check.results.get(iid)
+        excluded.append({
+            "id": iid, "reason": reason,
+            # "check": this selection's own sandbox run; "check_run": an earlier real run of
+            # scripts/m2_sandbox_check.py at the same limits (--failed-check).
+            "source": "check" if v is not None else "check_run",
+            "reference": getattr(v, "reference", None), "broken": getattr(v, "broken", None),
+            **({"superseded_split": old[iid]["split"], "superseded_rank": old[iid]["rank"]}
+               if iid in old else {}),
+        })  # fmt: skip
+    return {
+        "endpoint": "code",
+        "deviation": "D17",
+        "protocol": "docs/m2-protocol.md",
+        "rule": VALIDITY_RULE,
+        "dataset": dataset,
+        "sandbox": check.describe(),
+        "supersedes": SUPERSEDED_CODE_MANIFEST,
+        "counts": {
+            "checked": sel.validity_checked or 0,
+            "valid": sum(v.valid for v in check.results.values()),
+            "excluded": len(sel.invalid),
+            "excluded_from_check_runs": sum(e["source"] == "check_run" for e in excluded),
+            "by_reason": dict(sorted(Counter(sel.invalid.values()).items())),
+            "selected": len(assigned),
+        },
+        "excluded": excluded,
+        "vs_superseded": {
+            "removed": [{"id": i, "split": r["split"], "rank": r["rank"]}
+                        for i, r in old.items() if i not in new],
+            "added": [{"id": i, "split": s, "rank": k, "order_pos": order_pos[i]}
+                      for i, (s, k) in new.items() if i not in old],
+            "moved": [{"id": i, "from": [r["split"], r["rank"]], "to": list(new[i])}
+                      for i, r in old.items() if i in new and [r["split"], r["rank"]]
+                      != list(new[i])],
+        } if old else None,
+    }  # fmt: skip
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--endpoint", choices=["chat", "code", "all"], default="all")
@@ -154,11 +301,28 @@ def main() -> int:
     )
     p.add_argument("--cache", type=Path, default=None, help="local cache (default: paths.cache)")
     p.add_argument("--ner-batch", type=int, default=32)
+    p.add_argument(
+        "--failed-check",
+        action="append",
+        default=[],
+        metavar="ID=REASON",
+        help="code (D17): a task that failed the validity rule in an earlier real run of "
+        "scripts/m2_sandbox_check.py at the standard limits; excluded with REASON (repeatable)",
+    )
     args = p.parse_args()
 
     cfg = load_config(args.config)
     cache = args.cache or ROOT / cfg["paths"]["cache"]
     endpoints = ["chat", "code"] if args.endpoint == "all" else [args.endpoint]
+    validity: Validity | None = None
+    try:
+        failed = parse_failed_check(args.failed_check)
+    except ValueError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    if failed and "code" not in endpoints:
+        print("refused: --failed-check is for the code endpoint only", file=sys.stderr)
+        return 2
     if args.out is not None and len(endpoints) > 1:
         print("refused: --out needs one --endpoint (chat and code have their own manifest files)",
               file=sys.stderr)  # fmt: skip
@@ -178,6 +342,14 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
+        # D17: the code walk needs the real sandbox; refuse before anything is fetched.
+        validity = make_validity_check(ds.code_dataset_name(cfg))
+        try:
+            validity.check()
+        except validity.sb.SandboxError as e:  # DockerUnavailable included
+            print(f"refused: the D17 validity check needs the Docker sandbox: {e}",
+                  file=sys.stderr)  # fmt: skip
+            return 1
 
     ov_cfg = cfg["datasets"]["overlap_check"]
     log("loading the reference prompts (SPROUT, BigCodeBench, RouterArena)")
@@ -212,7 +384,7 @@ def main() -> int:
             log(f"reading {choice['hf_id']} (revision {revision})")
             items = ds.code_items(cfg, rows, sel)
             dataset = {"name": choice["hf_id"], "revision": revision, "licence": choice["licence"]}
-            filters = {}
+            filters = {"validity": VALIDITY_RULE}
         log(f"{endpoint}: {sel.candidates:,} candidates, {len(items):,} after field filters")
         filters.update({
             "overlap_against": ov_cfg["against"], "exact_hash": ov_cfg["exact_hash"],
@@ -233,6 +405,7 @@ def main() -> int:
             seed,
             ds.split_counts(cfg, endpoint),
             log,
+            valid=with_failed_check(validity, failed) if endpoint == "code" else None,
         )
         section = ds.endpoint_manifest(dataset, sel, assigned, filters, seed, order_pos)
         chosen = [it for it in sel.items if it.item_id in {a[0] for a in assigned}]
@@ -275,8 +448,17 @@ def main() -> int:
         }  # fmt: skip
         rpath = out.parent / f"overlap_{endpoint}.json"
         report_text = json.dumps(report, indent=1) + "\n"
-        changed = [str(p) for p, t in ((out, manifest_text), (rpath, report_text))
-                   if protected_change(p, t)]  # fmt: skip
+        outputs = [(out, manifest_text), (rpath, report_text)]
+        if endpoint == "code":
+            vreport = validity_report(dataset, sel, validity, assigned, order_pos)
+            vtext = json.dumps(vreport, indent=1) + "\n"
+            # No task text, test text or reference code in it (the manifest's own text check).
+            if ds.manifest_text_problems({"validity": vreport}, secret):
+                print("refused: a task or reference text appears in the validity report",
+                      file=sys.stderr)  # fmt: skip
+                return 1
+            outputs.append((out.parent / VALIDITY_FILE, vtext))
+        changed = [str(p) for p, t in outputs if protected_change(p, t)]
         if changed:
             print(
                 f"refused: would write or change existing file(s) under reports/: "
@@ -286,7 +468,7 @@ def main() -> int:
             )
             return 2
         written = []
-        for p, t in ((out, manifest_text), (rpath, report_text)):
+        for p, t in outputs:
             if write_unless_same(p, t):
                 written.append(str(p))
             else:
@@ -302,6 +484,12 @@ def main() -> int:
             print(f"  dropped {reason}: {n:,}")
         print(f"{endpoint}: pilot {c['pilot']}, tuning {c['tuning']}, test {c['test_order']}")
         print(f"{endpoint}: overlap after filtering: {sum(after.values())}")
+        if endpoint == "code":
+            vc = vreport["counts"]
+            print(f"code: validity (D17) checked {vc['checked']}, excluded {vc['excluded']} "
+                  f"{vc['by_reason']}")  # fmt: skip
+            for e in vreport["excluded"]:
+                print(f"  excluded {e['id']} ({e['reason']})")
         print(f"wrote {', '.join([*written, str(cache / f'{endpoint}_items.jsonl')])}")
     return 0
 

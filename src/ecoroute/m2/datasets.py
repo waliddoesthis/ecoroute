@@ -17,8 +17,12 @@ code is in the fetch_* functions, which scripts/m2_select.py calls.
 
 Nothing here writes prompt text anywhere but the local cache (data/m2/, gitignored). The manifest
 holds ids, sha256 of the exact text sent, split, counts and licence only (manifest_has_no_text).
-The chat split is in reports/m2/manifest.json, the code split in reports/m2/manifest-code.json
-(D13); load_manifests() reads both.
+The chat split is in reports/m2/manifest.json, the code split in paths.manifest_code:
+reports/m2/manifest-code-valid.json since D17, which supersedes D13's reports/m2/manifest-code.json
+(kept unchanged); load_manifests() reads both.
+- D17: a code task is also kept only if it is valid (its reference solution passes in the real
+  sandbox at the standard limits and its tests fail a broken solution). The check is a callback
+  of the seeded walk (``select(..., valid=...)``), so this module never runs code itself.
 """
 
 from __future__ import annotations
@@ -93,6 +97,7 @@ OVERLAP_METHODS = ("exact", "ngram", "embedding")
 OVERLAP_REASONS = tuple(f"overlap_{m}" for m in OVERLAP_METHODS)
 RULES_REASON = "not_public_rules"
 NER_REASON = "not_public_ner"
+INVALID_PREFIX = "invalid_"  # D17: drop reason invalid_<reason>, e.g. invalid_timeout
 
 
 def keywords_sha256() -> str:
@@ -134,6 +139,9 @@ class Selection:
     items: list[Item] = field(default_factory=list)
     overlap_hits: list[dict] = field(default_factory=list)  # ids and scores only
     ner_checked: int = 0  # items of the seeded order the NER layer looked at
+    # D17: items the validity check looked at (None: no validity check), and the excluded ones.
+    validity_checked: int | None = None
+    invalid: dict[str, str] = field(default_factory=dict)  # id -> short reason code
     applied: list[str] = field(default_factory=list)  # reasons checked, even if none dropped
 
     def drop(self, reason: str, n: int = 1) -> None:
@@ -690,22 +698,47 @@ def take_public_in_order(
     need: int,
     sel: Selection,
     batch: int = 64,
+    valid: Callable[[list[Item]], list[str | None]] | None = None,
 ) -> list[str]:
-    """Walk the seeded order and keep the first `need` ids the NER layer leaves public."""
+    """Walk the seeded order and keep the first `need` ids the NER layer leaves public and,
+    with `valid` (D17), that the validity check passes (it returns None for a valid item, else
+    a short reason). The check only sees the public items the walk still needs, in order, so an
+    excluded item is replaced by the next eligible item of the seeded order."""
     sel.ran(NER_REASON)
+    if valid is not None and sel.validity_checked is None:
+        sel.validity_checked = 0
     kept: list[str] = []
     pos = 0
     while len(kept) < need and pos < len(order):
         part = list(order[pos : pos + max(batch, need - len(kept))])
         pos += len(part)
-        for iid, ok in zip(part, ner_check([by_id[i].text for i in part]), strict=True):
-            if len(kept) == need:
-                break
-            sel.ner_checked += 1
-            if ok:
-                kept.append(iid)
-            else:
-                sel.drop(NER_REASON)
+        mask = list(ner_check([by_id[i].text for i in part]))
+        if len(mask) != len(part):
+            raise ValueError("the NER check returned the wrong number of results")
+        i = 0
+        while i < len(part) and len(kept) < need:
+            chunk: list[str] = []
+            while i < len(part) and len(kept) + len(chunk) < need:
+                iid, ok = part[i], mask[i]
+                i += 1
+                sel.ner_checked += 1
+                if ok:
+                    chunk.append(iid)
+                else:
+                    sel.drop(NER_REASON)
+            if valid is None:
+                kept.extend(chunk)
+                continue
+            reasons = list(valid([by_id[c] for c in chunk])) if chunk else []
+            if len(reasons) != len(chunk):
+                raise ValueError("the validity check returned the wrong number of results")
+            sel.validity_checked = (sel.validity_checked or 0) + len(chunk)
+            for iid, reason in zip(chunk, reasons, strict=True):
+                if reason is None:
+                    kept.append(iid)
+                else:
+                    sel.invalid[iid] = str(reason)
+                    sel.drop(INVALID_PREFIX + str(reason))
     if len(kept) < need:
         raise ValueError(
             f"only {len(kept)} public items in the whole order, the split needs {need}"
@@ -782,6 +815,9 @@ def endpoint_manifest(
             "dropped": dropped,
             "eligible_before_ner": len(sel.items),
             "ner_checked": sel.ner_checked,
+            # D17: only when the validity check ran (the D13 manifest has no such count).
+            **({} if sel.validity_checked is None
+               else {"validity_checked": sel.validity_checked}),
             "pilot": n["pilot"],
             "tuning": n["tuning"],
             "test_order": n["test"],
@@ -841,7 +877,7 @@ def manifest_text_problems(manifest: Mapping, texts: Iterable[str] = ()) -> list
 
 def load_manifests(cfg: Mapping, root: str | Path) -> dict:
     """The committed splits as one manifest: the chat split (paths.manifest) plus the code split
-    (paths.manifest_code, D13). A file that does not exist is skipped. An endpoint found in both
+    (paths.manifest_code: D13, since D17 reports/m2/manifest-code-valid.json). A file that does not exist is skipped. An endpoint found in both
     files is refused: each endpoint's split is pre-registered in exactly one file."""
     root = Path(root)
     endpoints: dict[str, Any] = {}
@@ -907,9 +943,12 @@ def select(
     seed: int,
     counts: Mapping[str, int],
     log: Callable[[str], None] = lambda _: None,
+    valid: Callable[[list[Item]], list[str | None]] | None = None,
 ) -> tuple[list[tuple[str, str, int]], dict[str, int]]:
-    """Dedupe, overlap, rules, then the seeded order and the NER walk. Returns the split
-    ((id, split, rank) rows) and each selected id's position in the seeded order.
+    """Dedupe, overlap, rules, then the seeded order and the NER walk (with `valid`, D17: and
+    the validity check, so an invalid item is replaced by the next eligible item of the seeded
+    order). Returns the split ((id, split, rank) rows) and each selected id's position in the
+    seeded order.
 
     Drop counts are per first failing step. The pool before the shuffle is the same whatever
     the order of the filters, since every step is a filter."""
@@ -923,7 +962,10 @@ def select(
     by_id = {it.item_id: it for it in items}
     order = seeded_order(by_id, seed)
     need = counts["pilot"] + counts["tuning"] + counts["test_order"]
-    kept = take_public_in_order(order, by_id, ner_check, need, sel)
+    kept = take_public_in_order(order, by_id, ner_check, need, sel, valid=valid)
     log(f"{endpoint}: NER layer checked {sel.ner_checked:,} items to fill {need}")
+    if valid is not None:
+        log(f"{endpoint}: validity check (D17) ran on {sel.validity_checked:,} items, "
+            f"excluded {len(sel.invalid):,}")  # fmt: skip
     pos = {iid: i for i, iid in enumerate(order)}
     return split_order(kept, counts), {iid: pos[iid] for iid in kept}

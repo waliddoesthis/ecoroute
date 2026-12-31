@@ -1,0 +1,1316 @@
+{
+ "endpoint": "code",
+ "deviation": "D17",
+ "protocol": "docs/m2-protocol.md",
+ "rule": "D17: a code task is excluded if its reference solution does not pass in the real Docker sandbox at the standard limits, or its tests accept the broken solution (the reference plus a redefinition of the tested function returning object()); an excluded task is replaced by the next eligible task of the same seeded order, checked the same way",
+ "dataset": {
+  "name": "evalplus/mbppplus",
+  "revision": "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+  "licence": "Apache-2.0"
+ },
+ "sandbox": {
+  "image": "ecoroute-m2-sandbox:py3.12-slim-df5f432e-numpy2.6.0",
+  "limits": {
+   "case_timeout_s": 10.0,
+   "startup_s": 20.0,
+   "memory_mb": 512,
+   "cpus": 1.0,
+   "pids": 64
+  },
+  "diagnosis": {
+   "memory_mb": 4096,
+   "case_timeout_s": 60.0
+  }
+ },
+ "supersedes": "reports/m2/manifest-code.json",
+ "counts": {
+  "checked": 127,
+  "valid": 123,
+  "excluded": 4,
+  "excluded_from_check_runs": 1,
+  "by_reason": {
+   "memory": 1,
+   "timeout": 2,
+   "vacuous_test": 1
+  },
+  "selected": 123
+ },
+ "excluded": [
+  {
+   "id": "mbppplus/592",
+   "reason": "timeout",
+   "source": "check_run",
+   "reference": null,
+   "broken": null,
+   "superseded_split": "tuning",
+   "superseded_rank": 8
+  },
+  {
+   "id": "mbppplus/392",
+   "reason": "timeout",
+   "source": "check",
+   "reference": "timeout",
+   "broken": "fail",
+   "superseded_split": "test",
+   "superseded_rank": 49
+  },
+  {
+   "id": "mbppplus/737",
+   "reason": "vacuous_test",
+   "source": "check",
+   "reference": "pass",
+   "broken": "pass",
+   "superseded_split": "test",
+   "superseded_rank": 60
+  },
+  {
+   "id": "mbppplus/255",
+   "reason": "memory",
+   "source": "check",
+   "reference": "fail",
+   "broken": "fail",
+   "superseded_split": "test",
+   "superseded_rank": 64
+  }
+ ],
+ "vs_superseded": {
+  "removed": [
+   {
+    "id": "mbppplus/592",
+    "split": "tuning",
+    "rank": 8
+   },
+   {
+    "id": "mbppplus/392",
+    "split": "test",
+    "rank": 49
+   },
+   {
+    "id": "mbppplus/737",
+    "split": "test",
+    "rank": 60
+   },
+   {
+    "id": "mbppplus/255",
+    "split": "test",
+    "rank": 64
+   }
+  ],
+  "added": [
+   {
+    "id": "mbppplus/135",
+    "split": "test",
+    "rank": 96,
+    "order_pos": 124
+   },
+   {
+    "id": "mbppplus/69",
+    "split": "test",
+    "rank": 97,
+    "order_pos": 125
+   },
+   {
+    "id": "mbppplus/239",
+    "split": "test",
+    "rank": 98,
+    "order_pos": 126
+   },
+   {
+    "id": "mbppplus/57",
+    "split": "test",
+    "rank": 99,
+    "order_pos": 127
+   }
+  ],
+  "moved": [
+   {
+    "id": "mbppplus/618",
+    "from": [
+     "tuning",
+     9
+    ],
+    "to": [
+     "tuning",
+     8
+    ]
+   },
+   {
+    "id": "mbppplus/801",
+    "from": [
+     "tuning",
+     10
+    ],
+    "to": [
+     "tuning",
+     9
+    ]
+   },
+   {
+    "id": "mbppplus/72",
+    "from": [
+     "tuning",
+     11
+    ],
+    "to": [
+     "tuning",
+     10
+    ]
+   },
+   {
+    "id": "mbppplus/290",
+    "from": [
+     "tuning",
+     12
+    ],
+    "to": [
+     "tuning",
+     11
+    ]
+   },
+   {
+    "id": "mbppplus/145",
+    "from": [
+     "tuning",
+     13
+    ],
+    "to": [
+     "tuning",
+     12
+    ]
+   },
+   {
+    "id": "mbppplus/448",
+    "from": [
+     "tuning",
+     14
+    ],
+    "to": [
+     "tuning",
+     13
+    ]
+   },
+   {
+    "id": "mbppplus/58",
+    "from": [
+     "tuning",
+     15
+    ],
+    "to": [
+     "tuning",
+     14
+    ]
+   },
+   {
+    "id": "mbppplus/71",
+    "from": [
+     "tuning",
+     16
+    ],
+    "to": [
+     "tuning",
+     15
+    ]
+   },
+   {
+    "id": "mbppplus/103",
+    "from": [
+     "tuning",
+     17
+    ],
+    "to": [
+     "tuning",
+     16
+    ]
+   },
+   {
+    "id": "mbppplus/12",
+    "from": [
+     "tuning",
+     18
+    ],
+    "to": [
+     "tuning",
+     17
+    ]
+   },
+   {
+    "id": "mbppplus/752",
+    "from": [
+     "tuning",
+     19
+    ],
+    "to": [
+     "tuning",
+     18
+    ]
+   },
+   {
+    "id": "mbppplus/132",
+    "from": [
+     "test",
+     0
+    ],
+    "to": [
+     "tuning",
+     19
+    ]
+   },
+   {
+    "id": "mbppplus/455",
+    "from": [
+     "test",
+     1
+    ],
+    "to": [
+     "test",
+     0
+    ]
+   },
+   {
+    "id": "mbppplus/269",
+    "from": [
+     "test",
+     2
+    ],
+    "to": [
+     "test",
+     1
+    ]
+   },
+   {
+    "id": "mbppplus/638",
+    "from": [
+     "test",
+     3
+    ],
+    "to": [
+     "test",
+     2
+    ]
+   },
+   {
+    "id": "mbppplus/620",
+    "from": [
+     "test",
+     4
+    ],
+    "to": [
+     "test",
+     3
+    ]
+   },
+   {
+    "id": "mbppplus/119",
+    "from": [
+     "test",
+     5
+    ],
+    "to": [
+     "test",
+     4
+    ]
+   },
+   {
+    "id": "mbppplus/780",
+    "from": [
+     "test",
+     6
+    ],
+    "to": [
+     "test",
+     5
+    ]
+   },
+   {
+    "id": "mbppplus/644",
+    "from": [
+     "test",
+     7
+    ],
+    "to": [
+     "test",
+     6
+    ]
+   },
+   {
+    "id": "mbppplus/108",
+    "from": [
+     "test",
+     8
+    ],
+    "to": [
+     "test",
+     7
+    ]
+   },
+   {
+    "id": "mbppplus/457",
+    "from": [
+     "test",
+     9
+    ],
+    "to": [
+     "test",
+     8
+    ]
+   },
+   {
+    "id": "mbppplus/424",
+    "from": [
+     "test",
+     10
+    ],
+    "to": [
+     "test",
+     9
+    ]
+   },
+   {
+    "id": "mbppplus/281",
+    "from": [
+     "test",
+     11
+    ],
+    "to": [
+     "test",
+     10
+    ]
+   },
+   {
+    "id": "mbppplus/413",
+    "from": [
+     "test",
+     12
+    ],
+    "to": [
+     "test",
+     11
+    ]
+   },
+   {
+    "id": "mbppplus/763",
+    "from": [
+     "test",
+     13
+    ],
+    "to": [
+     "test",
+     12
+    ]
+   },
+   {
+    "id": "mbppplus/591",
+    "from": [
+     "test",
+     14
+    ],
+    "to": [
+     "test",
+     13
+    ]
+   },
+   {
+    "id": "mbppplus/563",
+    "from": [
+     "test",
+     15
+    ],
+    "to": [
+     "test",
+     14
+    ]
+   },
+   {
+    "id": "mbppplus/92",
+    "from": [
+     "test",
+     16
+    ],
+    "to": [
+     "test",
+     15
+    ]
+   },
+   {
+    "id": "mbppplus/730",
+    "from": [
+     "test",
+     17
+    ],
+    "to": [
+     "test",
+     16
+    ]
+   },
+   {
+    "id": "mbppplus/624",
+    "from": [
+     "test",
+     18
+    ],
+    "to": [
+     "test",
+     17
+    ]
+   },
+   {
+    "id": "mbppplus/439",
+    "from": [
+     "test",
+     19
+    ],
+    "to": [
+     "test",
+     18
+    ]
+   },
+   {
+    "id": "mbppplus/137",
+    "from": [
+     "test",
+     20
+    ],
+    "to": [
+     "test",
+     19
+    ]
+   },
+   {
+    "id": "mbppplus/265",
+    "from": [
+     "test",
+     21
+    ],
+    "to": [
+     "test",
+     20
+    ]
+   },
+   {
+    "id": "mbppplus/126",
+    "from": [
+     "test",
+     22
+    ],
+    "to": [
+     "test",
+     21
+    ]
+   },
+   {
+    "id": "mbppplus/721",
+    "from": [
+     "test",
+     23
+    ],
+    "to": [
+     "test",
+     22
+    ]
+   },
+   {
+    "id": "mbppplus/463",
+    "from": [
+     "test",
+     24
+    ],
+    "to": [
+     "test",
+     23
+    ]
+   },
+   {
+    "id": "mbppplus/9",
+    "from": [
+     "test",
+     25
+    ],
+    "to": [
+     "test",
+     24
+    ]
+   },
+   {
+    "id": "mbppplus/223",
+    "from": [
+     "test",
+     26
+    ],
+    "to": [
+     "test",
+     25
+    ]
+   },
+   {
+    "id": "mbppplus/767",
+    "from": [
+     "test",
+     27
+    ],
+    "to": [
+     "test",
+     26
+    ]
+   },
+   {
+    "id": "mbppplus/741",
+    "from": [
+     "test",
+     28
+    ],
+    "to": [
+     "test",
+     27
+    ]
+   },
+   {
+    "id": "mbppplus/725",
+    "from": [
+     "test",
+     29
+    ],
+    "to": [
+     "test",
+     28
+    ]
+   },
+   {
+    "id": "mbppplus/251",
+    "from": [
+     "test",
+     30
+    ],
+    "to": [
+     "test",
+     29
+    ]
+   },
+   {
+    "id": "mbppplus/224",
+    "from": [
+     "test",
+     31
+    ],
+    "to": [
+     "test",
+     30
+    ]
+   },
+   {
+    "id": "mbppplus/628",
+    "from": [
+     "test",
+     32
+    ],
+    "to": [
+     "test",
+     31
+    ]
+   },
+   {
+    "id": "mbppplus/580",
+    "from": [
+     "test",
+     33
+    ],
+    "to": [
+     "test",
+     32
+    ]
+   },
+   {
+    "id": "mbppplus/389",
+    "from": [
+     "test",
+     34
+    ],
+    "to": [
+     "test",
+     33
+    ]
+   },
+   {
+    "id": "mbppplus/429",
+    "from": [
+     "test",
+     35
+    ],
+    "to": [
+     "test",
+     34
+    ]
+   },
+   {
+    "id": "mbppplus/19",
+    "from": [
+     "test",
+     36
+    ],
+    "to": [
+     "test",
+     35
+    ]
+   },
+   {
+    "id": "mbppplus/750",
+    "from": [
+     "test",
+     37
+    ],
+    "to": [
+     "test",
+     36
+    ]
+   },
+   {
+    "id": "mbppplus/170",
+    "from": [
+     "test",
+     38
+    ],
+    "to": [
+     "test",
+     37
+    ]
+   },
+   {
+    "id": "mbppplus/297",
+    "from": [
+     "test",
+     39
+    ],
+    "to": [
+     "test",
+     38
+    ]
+   },
+   {
+    "id": "mbppplus/412",
+    "from": [
+     "test",
+     40
+    ],
+    "to": [
+     "test",
+     39
+    ]
+   },
+   {
+    "id": "mbppplus/586",
+    "from": [
+     "test",
+     41
+    ],
+    "to": [
+     "test",
+     40
+    ]
+   },
+   {
+    "id": "mbppplus/272",
+    "from": [
+     "test",
+     42
+    ],
+    "to": [
+     "test",
+     41
+    ]
+   },
+   {
+    "id": "mbppplus/556",
+    "from": [
+     "test",
+     43
+    ],
+    "to": [
+     "test",
+     42
+    ]
+   },
+   {
+    "id": "mbppplus/166",
+    "from": [
+     "test",
+     44
+    ],
+    "to": [
+     "test",
+     43
+    ]
+   },
+   {
+    "id": "mbppplus/758",
+    "from": [
+     "test",
+     45
+    ],
+    "to": [
+     "test",
+     44
+    ]
+   },
+   {
+    "id": "mbppplus/405",
+    "from": [
+     "test",
+     46
+    ],
+    "to": [
+     "test",
+     45
+    ]
+   },
+   {
+    "id": "mbppplus/622",
+    "from": [
+     "test",
+     47
+    ],
+    "to": [
+     "test",
+     46
+    ]
+   },
+   {
+    "id": "mbppplus/757",
+    "from": [
+     "test",
+     48
+    ],
+    "to": [
+     "test",
+     47
+    ]
+   },
+   {
+    "id": "mbppplus/17",
+    "from": [
+     "test",
+     50
+    ],
+    "to": [
+     "test",
+     48
+    ]
+   },
+   {
+    "id": "mbppplus/479",
+    "from": [
+     "test",
+     51
+    ],
+    "to": [
+     "test",
+     49
+    ]
+   },
+   {
+    "id": "mbppplus/415",
+    "from": [
+     "test",
+     52
+    ],
+    "to": [
+     "test",
+     50
+    ]
+   },
+   {
+    "id": "mbppplus/577",
+    "from": [
+     "test",
+     53
+    ],
+    "to": [
+     "test",
+     51
+    ]
+   },
+   {
+    "id": "mbppplus/559",
+    "from": [
+     "test",
+     54
+    ],
+    "to": [
+     "test",
+     52
+    ]
+   },
+   {
+    "id": "mbppplus/615",
+    "from": [
+     "test",
+     55
+    ],
+    "to": [
+     "test",
+     53
+    ]
+   },
+   {
+    "id": "mbppplus/576",
+    "from": [
+     "test",
+     56
+    ],
+    "to": [
+     "test",
+     54
+    ]
+   },
+   {
+    "id": "mbppplus/755",
+    "from": [
+     "test",
+     57
+    ],
+    "to": [
+     "test",
+     55
+    ]
+   },
+   {
+    "id": "mbppplus/723",
+    "from": [
+     "test",
+     58
+    ],
+    "to": [
+     "test",
+     56
+    ]
+   },
+   {
+    "id": "mbppplus/91",
+    "from": [
+     "test",
+     59
+    ],
+    "to": [
+     "test",
+     57
+    ]
+   },
+   {
+    "id": "mbppplus/558",
+    "from": [
+     "test",
+     61
+    ],
+    "to": [
+     "test",
+     58
+    ]
+   },
+   {
+    "id": "mbppplus/64",
+    "from": [
+     "test",
+     62
+    ],
+    "to": [
+     "test",
+     59
+    ]
+   },
+   {
+    "id": "mbppplus/165",
+    "from": [
+     "test",
+     63
+    ],
+    "to": [
+     "test",
+     60
+    ]
+   },
+   {
+    "id": "mbppplus/232",
+    "from": [
+     "test",
+     65
+    ],
+    "to": [
+     "test",
+     61
+    ]
+   },
+   {
+    "id": "mbppplus/129",
+    "from": [
+     "test",
+     66
+    ],
+    "to": [
+     "test",
+     62
+    ]
+   },
+   {
+    "id": "mbppplus/61",
+    "from": [
+     "test",
+     67
+    ],
+    "to": [
+     "test",
+     63
+    ]
+   },
+   {
+    "id": "mbppplus/560",
+    "from": [
+     "test",
+     68
+    ],
+    "to": [
+     "test",
+     64
+    ]
+   },
+   {
+    "id": "mbppplus/565",
+    "from": [
+     "test",
+     69
+    ],
+    "to": [
+     "test",
+     65
+    ]
+   },
+   {
+    "id": "mbppplus/637",
+    "from": [
+     "test",
+     70
+    ],
+    "to": [
+     "test",
+     66
+    ]
+   },
+   {
+    "id": "mbppplus/778",
+    "from": [
+     "test",
+     71
+    ],
+    "to": [
+     "test",
+     67
+    ]
+   },
+   {
+    "id": "mbppplus/796",
+    "from": [
+     "test",
+     72
+    ],
+    "to": [
+     "test",
+     68
+    ]
+   },
+   {
+    "id": "mbppplus/440",
+    "from": [
+     "test",
+     73
+    ],
+    "to": [
+     "test",
+     69
+    ]
+   },
+   {
+    "id": "mbppplus/124",
+    "from": [
+     "test",
+     74
+    ],
+    "to": [
+     "test",
+     70
+    ]
+   },
+   {
+    "id": "mbppplus/277",
+    "from": [
+     "test",
+     75
+    ],
+    "to": [
+     "test",
+     71
+    ]
+   },
+   {
+    "id": "mbppplus/777",
+    "from": [
+     "test",
+     76
+    ],
+    "to": [
+     "test",
+     72
+    ]
+   },
+   {
+    "id": "mbppplus/435",
+    "from": [
+     "test",
+     77
+    ],
+    "to": [
+     "test",
+     73
+    ]
+   },
+   {
+    "id": "mbppplus/607",
+    "from": [
+     "test",
+     78
+    ],
+    "to": [
+     "test",
+     74
+    ]
+   },
+   {
+    "id": "mbppplus/731",
+    "from": [
+     "test",
+     79
+    ],
+    "to": [
+     "test",
+     75
+    ]
+   },
+   {
+    "id": "mbppplus/430",
+    "from": [
+     "test",
+     80
+    ],
+    "to": [
+     "test",
+     76
+    ]
+   },
+   {
+    "id": "mbppplus/445",
+    "from": [
+     "test",
+     81
+    ],
+    "to": [
+     "test",
+     77
+    ]
+   },
+   {
+    "id": "mbppplus/105",
+    "from": [
+     "test",
+     82
+    ],
+    "to": [
+     "test",
+     78
+    ]
+   },
+   {
+    "id": "mbppplus/95",
+    "from": [
+     "test",
+     83
+    ],
+    "to": [
+     "test",
+     79
+    ]
+   },
+   {
+    "id": "mbppplus/743",
+    "from": [
+     "test",
+     84
+    ],
+    "to": [
+     "test",
+     80
+    ]
+   },
+   {
+    "id": "mbppplus/285",
+    "from": [
+     "test",
+     85
+    ],
+    "to": [
+     "test",
+     81
+    ]
+   },
+   {
+    "id": "mbppplus/632",
+    "from": [
+     "test",
+     86
+    ],
+    "to": [
+     "test",
+     82
+    ]
+   },
+   {
+    "id": "mbppplus/635",
+    "from": [
+     "test",
+     87
+    ],
+    "to": [
+     "test",
+     83
+    ]
+   },
+   {
+    "id": "mbppplus/4",
+    "from": [
+     "test",
+     88
+    ],
+    "to": [
+     "test",
+     84
+    ]
+   },
+   {
+    "id": "mbppplus/619",
+    "from": [
+     "test",
+     89
+    ],
+    "to": [
+     "test",
+     85
+    ]
+   },
+   {
+    "id": "mbppplus/286",
+    "from": [
+     "test",
+     90
+    ],
+    "to": [
+     "test",
+     86
+    ]
+   },
+   {
+    "id": "mbppplus/98",
+    "from": [
+     "test",
+     91
+    ],
+    "to": [
+     "test",
+     87
+    ]
+   },
+   {
+    "id": "mbppplus/458",
+    "from": [
+     "test",
+     92
+    ],
+    "to": [
+     "test",
+     88
+    ]
+   },
+   {
+    "id": "mbppplus/788",
+    "from": [
+     "test",
+     93
+    ],
+    "to": [
+     "test",
+     89
+    ]
+   },
+   {
+    "id": "mbppplus/749",
+    "from": [
+     "test",
+     94
+    ],
+    "to": [
+     "test",
+     90
+    ]
+   },
+   {
+    "id": "mbppplus/426",
+    "from": [
+     "test",
+     95
+    ],
+    "to": [
+     "test",
+     91
+    ]
+   },
+   {
+    "id": "mbppplus/806",
+    "from": [
+     "test",
+     96
+    ],
+    "to": [
+     "test",
+     92
+    ]
+   },
+   {
+    "id": "mbppplus/99",
+    "from": [
+     "test",
+     97
+    ],
+    "to": [
+     "test",
+     93
+    ]
+   },
+   {
+    "id": "mbppplus/247",
+    "from": [
+     "test",
+     98
+    ],
+    "to": [
+     "test",
+     94
+    ]
+   },
+   {
+    "id": "mbppplus/578",
+    "from": [
+     "test",
+     99
+    ],
+    "to": [
+     "test",
+     95
+    ]
+   }
+  ]
+ }
+}

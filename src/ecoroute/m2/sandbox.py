@@ -36,6 +36,7 @@ against code written to attack the harness; the container limits are the securit
 
 from __future__ import annotations
 
+import ast
 import base64
 import io
 import json
@@ -50,7 +51,7 @@ import tempfile
 import time
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -717,10 +718,99 @@ def _find_report(stdout: str, nonce: str) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------- D17: task validity
+
+# Why a code task is excluded (docs/m2-protocol.md, D17), as short codes. A task is valid when its
+# reference solution passes at the standard limits and its tests fail the broken solution.
+VALIDITY_REASONS = (
+    "timeout",  # the reference times out at the standard limits
+    "memory",  # the reference fails (no timeout) at the standard limits, passes with more memory
+    "reference_fail",  # the reference fails the tests (and more memory does not help)
+    "reference_error",  # the reference crashes or is killed (and more memory does not help)
+    "no_reference",  # the task has no reference solution
+    "no_tested_function",  # no reference function is called by the first test: no broken check
+    "vacuous_test",  # the tests accept the broken solution
+)
+# Diagnosis only (never used to grade or to decide validity): a reference that fails at the
+# standard limits without a timeout is run once more with this memory, and this case timeout so
+# that a slower run with more memory is not cut short, to tell a memory failure from any other.
+DIAGNOSE_MEMORY_MB = 4096
+DIAGNOSE_CASE_TIMEOUT_S = 60.0
+
+
+def tested_function(reference: str, first_test: str) -> str | None:
+    """The first top-level function of the reference that the first test calls, or None."""
+    try:
+        defined = {n.name for n in ast.parse(reference).body if isinstance(n, ast.FunctionDef)}
+        test = ast.parse(first_test)
+    except SyntaxError:
+        return None
+    for node in ast.walk(test):
+        is_call = isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        if is_call and node.func.id in defined:
+            return node.func.id
+    return None
+
+
+def broken_solution(reference: str, name: str) -> str:
+    """The reference plus a redefinition of the tested function that returns object()."""
+    return f"{reference.rstrip()}\n\n\ndef {name}(*args, **kwargs):\n    return object()\n"
+
+
+@dataclass(frozen=True)
+class TaskValidity:
+    """D17 check of one code task: sandbox status codes and a short reason only (rule 3)."""
+
+    reference: str  # status of the reference solution at the standard limits
+    broken: str  # status of the broken solution, or "no_tested_function"
+    reason: str | None  # None: valid; else one of VALIDITY_REASONS
+
+    def __post_init__(self) -> None:
+        if self.reason is not None and self.reason not in VALIDITY_REASONS:
+            raise ValueError(f"unknown validity reason {self.reason!r}")
+
+    @property
+    def valid(self) -> bool:
+        return self.reason is None
+
+
+def task_validity(box: Sandbox, dataset: str, private: Mapping[str, Any]) -> TaskValidity:
+    """D17: run a task's reference solution and its broken solution in ``box`` (the standard
+    limits). A reference that fails without a timeout is run once more with the memory raised
+    to DIAGNOSE_MEMORY_MB and the case timeout to DIAGNOSE_CASE_TIMEOUT_S (every other limit and
+    the isolation unchanged), only to name the reason; that run never decides validity."""
+    tests = parse_tests(dataset, private)
+    ref = str(private.get("reference_code") or "")
+    first = (list(private.get("test_list") or []) or [""])[0]
+    name = tested_function(ref, first)
+    ref_status = box.run_tests(ref, tests).status
+    broken = "no_tested_function" if name is None else (
+        box.run_tests(broken_solution(ref, name), tests).status)  # fmt: skip
+    if ref_status == "pass":
+        if name is None:
+            return TaskValidity(ref_status, broken, "no_tested_function")
+        return TaskValidity(ref_status, broken, "vacuous_test" if broken == "pass" else None)
+    if ref_status == "timeout":
+        reason = "timeout"
+    elif ref_status == "no_code":
+        reason = "no_reference"
+    else:
+        more = replace(box.limits, memory_mb=max(box.limits.memory_mb, DIAGNOSE_MEMORY_MB),
+                       case_timeout_s=max(box.limits.case_timeout_s, DIAGNOSE_CASE_TIMEOUT_S))
+        diag = Sandbox(box.runner, image=box.image, limits=more)
+        diag.image_id = box.image_id
+        passed_with_more = diag.run_tests(ref, tests).status == "pass"
+        reason = "memory" if passed_with_more else f"reference_{ref_status}"
+    return TaskValidity(ref_status, broken, reason)
+
+
 __all__ = [
     "BASE_IMAGE",
+    "DIAGNOSE_CASE_TIMEOUT_S",
+    "DIAGNOSE_MEMORY_MB",
     "DOCKERFILE",
     "IMAGE",
+    "VALIDITY_REASONS",
     "AssertTests",
     "DockerCLI",
     "DockerUnavailable",
@@ -735,11 +825,15 @@ __all__ = [
     "SandboxResult",
     "StdioCase",
     "StdioTests",
+    "TaskValidity",
     "TestFormatError",
+    "broken_solution",
     "check_run_command",
     "extract_code",
     "make_sandbox",
     "parse_livecodebench",
     "parse_mbppplus",
     "parse_tests",
+    "task_validity",
+    "tested_function",
 ]
