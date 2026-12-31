@@ -10,22 +10,32 @@ Cost of a response = what the provider billed:
   https://openrouter.ai/docs/cookbook/administration/usage-accounting (checked 2026-12-30).
   When a catalog entry is given, the token counts are priced too and compared with usage.cost.
 Every BilledCost keeps the raw usage fields (numbers only: no text can ride along).
+- Anthropic thinking is billed inside ``usage.output_tokens``;
+  ``output_tokens_details.thinking_tokens`` ("the part of that total that went to thinking",
+  build-with-claude/thinking/pricing, read 2026-12-31) is kept as Usage.reasoning_tokens.
+- Anthropic refusals (D9(a)) are priced per REFUSAL_PRICING_SOURCE (see anthropic_cost).
+- A ``usage.service_tier`` other than "standard" or a ``usage.inference_geo`` other than
+  "global" leaves the cost unconfirmed (D9(e)): the catalog prices are standard, global prices.
+  A null or missing field counts as "other than" (TIER_GEO_SOURCE): the docs give null no
+  meaning and do not say that a missing field means standard or global.
 
 The OpenRouter credit purchase fee (5.5% on card, $0.80 minimum, https://openrouter.ai/docs/faq
 read 2026-12-30) is never part of a per-request cost. The guard counts it as a separate overhead
 (an estimate: the fee is charged on credit purchases, not on requests) against the cap.
 
 SpendGuard(max_usd) is the hard limit. Before every attempt (each retry is a new attempt) the
-caller reserves the attempt's worst case; the reservation is refused when spent + held +
-reserved + fee overhead would pass the cap, and the guard then stops (SpendStop) so the caller
-can save its results. After the response the reservation settles to the billed cost. A timeout
-stays held at its worst case until reconcile() confirms the billed cost. Nothing here ever
-receives a provider key or prompt text; a state file lets a resumed run continue from what was
-already spent, and its cap can only be lowered, never raised.
+caller reserves the attempt's worst case. A reservation that would pass the cap only because of
+other reservations still in flight waits for them to settle; the guard stops (SpendStop) only
+when spent + held + this worst case + fee overhead would pass the cap, so the caller can save
+its results. After the response the reservation settles to the billed cost. A timeout stays held
+at its worst case until reconcile() confirms the billed cost. Nothing here ever receives a
+provider key or prompt text; a state file lets a resumed run continue from what was already
+spent, its cap can only be lowered, never raised, and it keeps the preflight record (D11).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import math
@@ -57,9 +67,58 @@ FEE_SOURCE = "https://openrouter.ai/docs/faq (read 2026-12-30)"
 OPENROUTER_ERROR_SOURCE = "https://openrouter.ai/pricing (read 2026-12-30)"
 CHARS_PER_TOKEN = 4  # the estimate basis of ecoroute.routing.pricing (characters / 4)
 
+# https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing, read
+# 2026-12-30 and re-read 2026-12-31, table "Rates":
+#   "Partway through the response, in any category | Yes: the input, and the output up to the
+#    refusal"
+#   "Before any output, in `bio`, `frontier_llm`, or `reasoning_extraction` | Yes"
+#   "Before any output, in `cyber`, `cryptanalysis`, or `general_harms` | No"
+#   "Before any output, with a `null` category | No"
+#   "The billed categories can change."
+# "How usage is counted": "A refusal reports its tokens in `usage` whether or not it's billed,
+# and no field says which applies. Work it out from `stop_details.category` and from whether the
+# model produced output." Before any output = an empty `content` ("Before any output | Empty",
+# build-with-claude/refusals-and-fallback/reference/responses, read 2026-12-31).
+REFUSAL_PRICING_SOURCE = (
+    "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing "
+    "(read 2026-12-30, re-read 2026-12-31)"
+)
+REFUSAL_NOT_BILLED_BEFORE_OUTPUT = frozenset({"cyber", "cryptanalysis", "general_harms", None})
+REFUSAL_BILLED_BEFORE_OUTPUT = frozenset({"bio", "frontier_llm", "reasoning_extraction"})
+# "max_tokens covers thinking and text together, and Claude doesn't write past it"
+# (build-with-claude/thinking/reference/configuration, "Output limit", read 2026-12-31).
+THINKING_LIMIT_BASIS = (
+    "thinking inside max_tokens (platform.claude.com build-with-claude/thinking/reference/"
+    "configuration, Output limit, read 2026-12-31)"
+)
+# https://openrouter.ai/docs/api/reference/parameters, "Max Tokens", read 2026-12-31: "For
+# reasoning models, this limit covers reasoning tokens and visible output together on most
+# providers." A provider that bills reasoning beyond max_tokens shows up as
+# billed_above_worst_case, flagged by the guard.
+OPENROUTER_REASONING_LIMIT_BASIS = (
+    "reasoning inside max_tokens on most providers (openrouter.ai/docs/api/reference/"
+    "parameters, Max Tokens, read 2026-12-31)"
+)
+_SHORT_CODE = re.compile(r"^[a-z0-9_]{1,40}$")
+# https://platform.claude.com/docs/en/api/messages, read 2026-12-31, response `usage`:
+#   "`inference_geo: string or null` The geographic region where inference was performed for
+#    this request."
+#   "`service_tier: "standard" or "priority" or "batch" or null` If the request used the
+#    priority, standard, or batch tier."
+# Neither field is marked optional and no meaning is given to null. The request's
+# `inference_geo` says "If not specified, the workspace's `default_inference_geo` is used", and
+# that default can be a geo other than global. So a null or missing field proves neither
+# "standard" nor "global": the cost is unconfirmed, held at its worst case, the guard stops.
+TIER_GEO_SOURCE = "https://platform.claude.com/docs/en/api/messages (usage, read 2026-12-31)"
+TIER_GEO_FLAGS = frozenset({
+    "service_tier_not_standard", "service_tier_null", "service_tier_missing",
+    "inference_geo_not_global", "inference_geo_null", "inference_geo_missing",
+})  # fmt: skip
+
 _Q = Decimal("1e-12")  # accounting unit: 1e-12 USD
 _CALL_ID = re.compile(r"^[A-Za-z0-9_.:/=-]{1,200}$")
 _PROVIDERS = ("anthropic", "openrouter")
+_STOP_REASON = re.compile(r"^[A-Za-z0-9_ .:=$/-]{1,200}$")
 
 
 class SpendCapError(ValueError):
@@ -182,8 +241,62 @@ class BilledCost:
         return self.usd is not None
 
 
-def anthropic_cost(entry: Mapping[str, Any], usage: Any) -> BilledCost:
-    """Billed cost of one Anthropic response, from its ``usage`` and catalog entry ``entry``."""
+def _tier_geo_flags(usage: Mapping) -> list[str]:
+    """D9(e): a service tier other than "standard" or an inference geo other than "global" is
+    not priced by the catalog (standard, global prices). A null or missing field is not
+    "standard" or "global" either (TIER_GEO_SOURCE), so it is flagged the same way."""
+    flags = []
+    for key, want, name in (("service_tier", "standard", "service_tier_not_standard"),
+                            ("inference_geo", "global", "inference_geo_not_global")):  # fmt: skip
+        if key not in usage:
+            flags.append(f"{key}_missing")
+        elif usage[key] is None:
+            flags.append(f"{key}_null")
+        elif usage[key] != want:
+            flags.append(name)
+    return flags
+
+
+def _refusal_billing(category: Any, output_blocks: Any) -> tuple[bool, list[str], str]:
+    """(billed, flags, basis) of one Anthropic refusal, per REFUSAL_PRICING_SOURCE."""
+    if category is not None and not isinstance(category, str):
+        category = "?"  # not a documented shape: an unrecognised category
+    known = category in REFUSAL_NOT_BILLED_BEFORE_OUTPUT or category in REFUSAL_BILLED_BEFORE_OUTPUT
+    flags = [] if known else ["refusal_category_unknown"]
+    name = "null" if category is None else category if known else "an unrecognised category"
+    if isinstance(output_blocks, bool) or not isinstance(output_blocks, int) or output_blocks < 0:
+        # Whether output came first is not known: billed (the upper bound), flagged.
+        flags += ["refusal_output_unknown", "refusal_billed"]
+        return True, flags, f"refusal ({name}), output before it not known: billed as usage x price"
+    if output_blocks == 0 and category in REFUSAL_NOT_BILLED_BEFORE_OUTPUT:
+        flags.append("refusal_not_billed")
+        return False, flags, (f"refusal before any output, category {name}: not billed, "
+                              f"per {REFUSAL_PRICING_SOURCE}")  # fmt: skip
+    flags.append("refusal_billed")
+    when = "before any output" if output_blocks == 0 else "partway through the response"
+    return True, flags, (f"refusal {when}, category {name}: billed as usage x price, "
+                         f"per {REFUSAL_PRICING_SOURCE}")  # fmt: skip
+
+
+def anthropic_cost(
+    entry: Mapping[str, Any],
+    usage: Any,
+    *,
+    stop_reason: str | None = None,
+    refusal_category: str | None = None,
+    output_blocks: int | None = None,
+) -> BilledCost:
+    """Billed cost of one Anthropic response, from its ``usage`` and catalog entry ``entry``.
+
+    ``output_tokens_details.thinking_tokens`` goes to Usage.reasoning_tokens (it is already
+    inside output_tokens, so the price does not change). With ``stop_reason="refusal"``, give
+    ``refusal_category`` (``stop_details.category``; None for a null category) and
+    ``output_blocks`` (the number of ``content`` blocks: 0 = before any output). A refusal
+    before any output in cyber, cryptanalysis, general_harms or a null category costs $0; any
+    other refusal is billed at usage x price, and an unrecognised category is flagged
+    (REFUSAL_PRICING_SOURCE). A service tier other than standard or an inference geo other than
+    global, null or missing included (TIER_GEO_SOURCE), gives usd None (unconfirmed, flagged):
+    the guard then holds it and stops."""
     src = USAGE_SOURCES["anthropic"]
     if not isinstance(usage, Mapping):
         return BilledCost("anthropic", None, {}, None, src, flags=("missing_usage",))
@@ -196,6 +309,11 @@ def anthropic_cost(entry: Mapping[str, Any], usage: Any) -> BilledCost:
     if None in n.values():
         return BilledCost("anthropic", None, raw, None, src, flags=("invalid_usage",))
     flags = []
+    od = usage.get("output_tokens_details")
+    thinking = _count(od, "thinking_tokens") if isinstance(od, Mapping) else 0
+    if thinking is None or thinking > n["output_tokens"]:
+        flags.append("invalid_thinking_tokens")  # kept out of the record; the price is unchanged
+        thinking = 0
     total_w = n["cache_creation_input_tokens"]
     cc = usage.get("cache_creation")
     w5 = _count(cc, "ephemeral_5m_input_tokens") if isinstance(cc, Mapping) else None
@@ -217,6 +335,13 @@ def anthropic_cost(entry: Mapping[str, Any], usage: Any) -> BilledCost:
 
     inp, out, read = n["input_tokens"], n["output_tokens"], n["cache_read_input_tokens"]
     writes = w5 + w1
+    rec = Usage(input_tokens=inp, output_tokens=out, cache_read_input_tokens=read,
+                cache_creation_5m_input_tokens=w5, cache_creation_1h_input_tokens=w1,
+                reasoning_tokens=thinking)  # fmt: skip
+    unpriced = _tier_geo_flags(usage)
+    if unpriced:
+        # D9(e): the usage is recorded, but the catalog does not price this tier or geo.
+        return BilledCost("anthropic", None, raw, rec, src, flags=tuple(flags + unpriced))
     c5 = request_cost(entry, inp, read, writes, out, "5m")
     write_usd = 0.0
     if writes:
@@ -225,9 +350,14 @@ def anthropic_cost(entry: Mapping[str, Any], usage: Any) -> BilledCost:
     usd = c5.input_usd + c5.cache_read_usd + write_usd + c5.output_usd
     if c5.estimated:
         flags.append("catalog_price_fallback")
-    rec = Usage(input_tokens=inp, output_tokens=out, cache_read_input_tokens=read,
-                cache_creation_5m_input_tokens=w5, cache_creation_1h_input_tokens=w1)  # fmt: skip
-    return BilledCost("anthropic", usd, raw, rec, src, flags=tuple(flags), basis=c5.basis)
+    basis = tuple(c5.basis)
+    if stop_reason == "refusal":
+        billed, rflags, rbasis = _refusal_billing(refusal_category, output_blocks)
+        flags += rflags
+        basis += (rbasis,)
+        if not billed:
+            usd = 0.0
+    return BilledCost("anthropic", usd, raw, rec, src, flags=tuple(flags), basis=basis)
 
 
 def openrouter_cost(
@@ -274,12 +404,16 @@ def openrouter_cost(
                       basis=("OpenRouter usage.cost (credits = USD)",))  # fmt: skip
 
 
-def usage_cost(provider: str, usage: Any, entry: Mapping[str, Any] | None = None) -> BilledCost:
-    """Billed cost of one response from `provider` ("anthropic" needs the catalog entry)."""
+def usage_cost(
+    provider: str, usage: Any, entry: Mapping[str, Any] | None = None, **refusal: Any
+) -> BilledCost:
+    """Billed cost of one response from `provider` ("anthropic" needs the catalog entry).
+    `refusal` (stop_reason, refusal_category, output_blocks) goes to anthropic_cost; OpenRouter's
+    usage.cost is already what was billed, refusal or not, so it is not used there."""
     if provider == "anthropic":
         if entry is None:
             raise ValueError("anthropic_cost needs the model's catalog entry")
-        return anthropic_cost(entry, usage)
+        return anthropic_cost(entry, usage, **refusal)
     if provider == "openrouter":
         return openrouter_cost(usage, entry)
     raise ValueError(f"provider must be one of {_PROVIDERS}")
@@ -321,13 +455,16 @@ def anthropic_worst_case(
     entry: Mapping[str, Any], input_tokens: int, max_tokens: int, estimated: bool = True
 ) -> WorstCase:
     """Worst case of one Claude attempt: every input token uncached plus max_tokens output, at
-    the price tier the input reaches. No cache_control and no extended thinking in M2."""
+    the price tier the input reaches. No cache_control in M2. Adaptive thinking (the models'
+    default, D8) is billed as output and stays inside max_tokens (THINKING_LIMIT_BASIS), so
+    max_tokens at the output price covers it."""
     inp = worst_input_tokens(tokens_per_estimate(entry), input_tokens, estimated)
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
         raise ValueError("max_tokens must be a non-negative integer")
     c = request_cost(entry, inp, 0, 0, max_tokens)
     how = "input estimated x tokenizer ratio, rounded up" if estimated else "input counted"
-    basis = f"{inp} input + {max_tokens} max output tokens, {how}; {'; '.join(c.basis)}"
+    basis = (f"{inp} input + {max_tokens} max output tokens, {THINKING_LIMIT_BASIS}, {how}; "
+             f"{'; '.join(c.basis)}")  # fmt: skip
     return WorstCase(c.usd, inp, max_tokens, basis)
 
 
@@ -342,7 +479,8 @@ def openrouter_worst_case(
     """Worst case of one OpenRouter attempt (judge or Auto). `prices` has price_in_per_mtok,
     price_out_per_mtok, optionally price_reasoning_per_mtok (default: the output price) and
     tokens_per_estimate. reasoning_max_tokens (required) is added on top of max_tokens at the
-    reasoning rate, since a reasoning model may bill them beyond the visible output."""
+    reasoning rate (the judge's bound, D7(c)). Auto passes 0: its reasoning is inside max_tokens
+    (OPENROUTER_REASONING_LIMIT_BASIS), and the basis says so."""
     for name, v in (("max_tokens", max_tokens), ("reasoning_max_tokens", reasoning_max_tokens)):
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError(f"{name} must be a non-negative integer")
@@ -359,8 +497,9 @@ def openrouter_worst_case(
     p_out = float(prices["price_out_per_mtok"])
     p_reason = float(prices.get("price_reasoning_per_mtok", p_out))
     usd = (inp * p_in + max_tokens * p_out + reasoning_max_tokens * p_reason) / 1e6
-    basis = (f"{inp} input + {max_tokens} max output + {reasoning_max_tokens} reasoning tokens at "
-             f"{p_in:g}/{p_out:g}/{p_reason:g} $/Mtok"
+    within = "" if reasoning_max_tokens else f" ({OPENROUTER_REASONING_LIMIT_BASIS})"
+    basis = (f"{inp} input + {max_tokens} max output + {reasoning_max_tokens} reasoning tokens"
+             f"{within} at {p_in:g}/{p_out:g}/{p_reason:g} $/Mtok"
              f" ({prices.get('name', 'given prices')}, checked {prices.get('prices_checked', '?')})"
              f"; {how}; card fee counted separately by the guard")  # fmt: skip
     return WorstCase(usd, inp, max_tokens + reasoning_max_tokens, basis)
@@ -446,12 +585,75 @@ def _entry_from_json(cid: Any, e: Any) -> _Entry:
     return _Entry(e["provider"], e["role"], worst, e["status"], billed, list(flags))
 
 
+_HASH_NAME = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_PROBE_NAME = re.compile(r"^[A-Za-z0-9_.:/-]{1,100}$")
+_PROBE_INTS = ("input_tokens", "output_tokens", "thinking_tokens")
+_PROBE_FIELDS = (*_PROBE_INTS, "cost_usd", "served_model")
+_PREFLIGHT_FIELDS = ("key", "date", "probes", "invalidated")
+
+
+def _nonneg_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def validate_preflight(rec: Any) -> dict:
+    """A preflight record (D11), checked and copied; anything else raises SpendCapError:
+    - key: {name: sha256 hex} (protocol, config, catalog entries, probe bodies, ...), non-empty;
+    - date: an ISO date (YYYY-MM-DD);
+    - probes: {probe name: {input_tokens, output_tokens, thinking_tokens: int >= 0,
+      cost_usd: number >= 0, served_model: model id or None}}, non-empty;
+    - invalidated: None, or the short code of the hard stop that invalidated it.
+    No other field is accepted, so no text (prompt, answer, message) can be stored."""
+    if not isinstance(rec, Mapping) or set(rec) - set(_PREFLIGHT_FIELDS):
+        raise SpendCapError("preflight record: not a mapping of key, date, probes, invalidated")
+    key, date, probes = rec.get("key"), rec.get("date"), rec.get("probes")
+    if not isinstance(key, Mapping) or not key or not all(
+        isinstance(k, str) and _HASH_NAME.match(k) and isinstance(v, str) and _SHA256.match(v)
+        for k, v in key.items()
+    ):
+        raise SpendCapError("preflight record: key must map names to sha256 hex digests")
+    try:
+        if not isinstance(date, str) or len(date) != 10:
+            raise ValueError
+        dt.date.fromisoformat(date)
+    except ValueError:
+        raise SpendCapError("preflight record: date must be YYYY-MM-DD") from None
+    if not isinstance(probes, Mapping) or not probes:
+        raise SpendCapError("preflight record: probes must be a non-empty mapping")
+    out_probes = {}
+    for name, p in probes.items():
+        if not isinstance(name, str) or not _PROBE_NAME.match(name) or not isinstance(p, Mapping):
+            raise SpendCapError("preflight record: bad probe")
+        if set(p) - set(_PROBE_FIELDS) or not all(_nonneg_int(p.get(k)) for k in _PROBE_INTS):
+            raise SpendCapError(f"preflight record: probe {name} needs token counts >= 0 only")
+        cost = p.get("cost_usd")
+        if (isinstance(cost, bool) or not isinstance(cost, (int, float))
+                or not math.isfinite(cost) or cost < 0):  # fmt: skip
+            raise SpendCapError(f"preflight record: probe {name} needs cost_usd >= 0")
+        served = p.get("served_model")
+        if served is not None and not (isinstance(served, str) and _PROBE_NAME.match(served)):
+            raise SpendCapError(f"preflight record: probe {name} has a bad served_model")
+        out_probes[name] = {**{k: p[k] for k in _PROBE_INTS}, "cost_usd": cost,
+                            "served_model": served}  # fmt: skip
+    inv = rec.get("invalidated")
+    if inv is not None and not (isinstance(inv, str) and _SHORT_CODE.match(inv)):
+        raise SpendCapError("preflight record: invalidated must be None or a short code")
+    return {"key": dict(key), "date": date, "probes": out_probes, "invalidated": inv}
+
+
 class SpendGuard:
     """Hard spending cap over every call of a run (answers, judge, OpenRouter Auto).
 
-    Thread-safe (one lock, no await inside), so threads and asyncio tasks can share one guard.
-    committed = settled billed costs + held and reserved worst cases + the OpenRouter card fee
-    overhead on the OpenRouter part; a reservation is refused if committed would pass max_usd.
+    Thread-safe (one lock and its condition variable, no await inside), so threads and asyncio
+    tasks can share one guard. committed = settled billed costs + held and reserved worst cases
+    + the OpenRouter card fee overhead on the OpenRouter part, and never passes max_usd.
+
+    A reservation that does not fit only because of reservations in flight (reserved by
+    another thread that is not itself waiting) waits on the condition variable until one of
+    them leaves the reserved state; it stops (SpendStop) when settled + held + this worst case
+    (+ fee) would pass the cap, or when nothing that could still settle is in flight (no
+    deadlock: an asyncio task never waits for a reservation of its own event-loop thread).
     """
 
     def __init__(
@@ -468,9 +670,15 @@ class SpendGuard:
         if self._fee_rate < 0 or self._fee_min < 0:
             raise SpendCapError("OpenRouter fee rate and minimum must be >= 0")
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._entries: dict[str, _Entry] = {}
         self._flags: list[dict] = []
         self._stopped: str | None = None
+        self._preflight: dict | None = None
+        self._inflight: dict[str, int] = {}  # reserved call id -> thread that reserved it
+        self._waiting: dict[int, int] = {}  # thread id -> reservations it is waiting to make
+        self._res_other = Decimal(0)  # reserved (in flight) worst cases, not OpenRouter
+        self._res_openrouter = Decimal(0)
         self._path = Path(state_path) if state_path is not None else None
         self.cap = cap
         if self._path is not None and self._path.exists():
@@ -494,6 +702,8 @@ class SpendGuard:
             fee_min = _dec(data["openrouter_fee_min_usd"], "fee min")
             entries = {cid: _entry_from_json(cid, e) for cid, e in data["entries"].items()}
             flags = list(data.get("flags", []))
+            pre = data.get("preflight")
+            preflight = None if pre is None else validate_preflight(pre)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
             if isinstance(err, SpendCapError):
                 raise
@@ -511,7 +721,7 @@ class SpendGuard:
                 e.status = "held"
                 e.flags.append("in_flight_at_resume")
                 flags.append({"call_id": cid, "flag": "in_flight_at_resume"})
-        self._entries, self._flags = entries, flags
+        self._entries, self._flags, self._preflight = entries, flags, preflight
 
     def _save(self) -> None:
         if self._path is None:
@@ -523,6 +733,7 @@ class SpendGuard:
             "openrouter_fee_min_usd": str(self._fee_min),
             "entries": {cid: e.to_json() for cid, e in self._entries.items()},
             "flags": self._flags,
+            "preflight": self._preflight,
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(self._path.name + ".tmp")
@@ -585,6 +796,12 @@ class SpendGuard:
     def stopped(self) -> str | None:
         return self._stopped
 
+    @property
+    def waiting(self) -> int:
+        """Reservations now waiting for reservations in flight to settle."""
+        with self._lock:
+            return sum(self._waiting.values())
+
     def status_of(self, call_id: str) -> str | None:
         """reserved, held or settled for a call id this guard (or its state file) knows, else
         None. A resumed run uses it so an attempt already reserved is never sent or billed again."""
@@ -596,7 +813,23 @@ class SpendGuard:
         if self._stopped is None:
             self._stopped = reason
             log.warning("spending guard stopped: %s", reason)
+        self._cond.notify_all()  # every waiting reservation stops too
         return SpendStop(reason, self._summary())
+
+    def _leave_reserved(self, cid: str, e: _Entry) -> None:
+        """Call `cid` is no longer in flight (settled, held, errored or cancelled): its
+        reservation stops counting as in flight, and waiting reservations look again."""
+        if self._inflight.pop(cid, None) is not None:
+            if e.provider == "openrouter":
+                self._res_openrouter -= e.worst
+            else:
+                self._res_other -= e.worst
+        self._cond.notify_all()
+
+    def _live_inflight(self, me: int) -> bool:
+        """True if some reservation in flight belongs to a thread that is neither this one nor
+        waiting itself, so it can still settle and free room."""
+        return any(t != me and t not in self._waiting for t in self._inflight.values())
 
     def _entry(self, res: Reservation | str, want: str) -> tuple[str, _Entry]:
         cid = res.call_id if isinstance(res, Reservation) else res
@@ -612,8 +845,10 @@ class SpendGuard:
         self, call_id: str, worst_case_usd: float | WorstCase, *, provider: str,
         role: str = "answer",
     ) -> Reservation:  # fmt: skip
-        """Reserve one attempt's worst case before sending it. Raises SpendStop (and stops the
-        guard for every worker) if the cap would be crossed or the guard is already stopped."""
+        """Reserve one attempt's worst case before sending it. If it fits only once reservations
+        in flight have settled, wait for them (condition variable, no polling). Raises SpendStop
+        (and stops the guard for every worker) if settled + held + this worst case would cross
+        the cap, if nothing in flight could still free room, or if the guard is stopped."""
         if not isinstance(call_id, str) or not _CALL_ID.match(call_id):
             raise ValueError("call_id must be 1-200 characters of [A-Za-z0-9_.:/=-]")
         if provider not in _PROVIDERS:
@@ -624,23 +859,43 @@ class SpendGuard:
         worst = _up(_dec(usd, "worst_case_usd"))
         if worst <= 0:
             raise ValueError("worst_case_usd must be > 0")
-        with self._lock:
-            if self._stopped is not None:
-                raise SpendStop(self._stopped, self._summary())
-            if call_id in self._entries:
-                raise ValueError(f"call_id {call_id!r} was already reserved (a retry needs its own id)")
-            other, opr = self._other, self._openrouter
-            if provider == "openrouter":
-                opr += worst
-            else:
-                other += worst
-            after = self._committed(other, opr)
-            if after > self.cap:
-                raise self._stop(
-                    f"cap reached: reserving ${worst} for {call_id} would commit ${after} "
-                    f"of max_usd ${self.cap}"
-                )
+        me = threading.get_ident()
+        add_or = worst if provider == "openrouter" else Decimal(0)
+        add_other = worst - add_or
+        with self._cond:
+            while True:
+                if self._stopped is not None:
+                    raise SpendStop(self._stopped, self._summary())
+                if call_id in self._entries:
+                    raise ValueError(
+                        f"call_id {call_id!r} was already reserved (a retry needs its own id)")
+                after = self._committed(self._other + add_other, self._openrouter + add_or)
+                if after <= self.cap:
+                    break
+                # Without the reservations in flight: settled + held + this worst case (+ fee).
+                floor = self._committed(self._other - self._res_other + add_other,
+                                        self._openrouter - self._res_openrouter + add_or)
+                if floor > self.cap:
+                    raise self._stop(
+                        f"cap reached: reserving ${worst} for {call_id} would commit ${floor} "
+                        f"of max_usd ${self.cap} with settled and held costs alone"
+                    )
+                if not self._live_inflight(me):
+                    raise self._stop(
+                        f"cap reached: reserving ${worst} for {call_id} would commit ${after} "
+                        f"of max_usd ${self.cap}, and no reservation in flight can free room"
+                    )
+                self._waiting[me] = self._waiting.get(me, 0) + 1
+                try:
+                    self._cond.wait()  # woken by every settle, hold, error, cancel or stop
+                finally:
+                    self._waiting[me] -= 1
+                    if not self._waiting[me]:
+                        del self._waiting[me]
             self._entries[call_id] = _Entry(provider, role, worst, "reserved")
+            self._inflight[call_id] = me
+            self._res_other += add_other
+            self._res_openrouter += add_or
             self._add(provider, worst)
             self._save()
             return Reservation(call_id, provider, role, float(worst))
@@ -652,6 +907,7 @@ class SpendGuard:
         with self._lock:
             cid, e = self._entry(res, "reserved")
             if isinstance(billed, BilledCost) and not billed.confirmed:
+                self._leave_reserved(cid, e)
                 e.status = "held"
                 for f in billed.flags or ("unconfirmed_cost",):
                     self._flag(cid, f)
@@ -661,12 +917,19 @@ class SpendGuard:
                            "held at worst case")  # fmt: skip
                 return float(e.worst)
             usd = billed.usd if isinstance(billed, BilledCost) else billed
-            return self._confirm(cid, e, usd)
+            amount = self._amount(usd)  # a bad amount raises and leaves the attempt reserved
+            self._leave_reserved(cid, e)
+            return self._confirm(cid, e, amount)
 
-    def _confirm(self, cid: str, e: _Entry, usd: Any) -> float:
+    @staticmethod
+    def _amount(usd: Any) -> Decimal:
         amount = _near(_dec(usd, "billed_usd"))
         if amount < 0:
             raise ValueError("billed_usd must be >= 0")
+        return amount
+
+    def _confirm(self, cid: str, e: _Entry, usd: Any) -> float:
+        amount = self._amount(usd)
         e.status, e.billed = "settled", amount
         self._add(e.provider, amount - e.worst)
         if amount > e.worst:
@@ -683,6 +946,7 @@ class SpendGuard:
             raise ValueError("reason must be a short code like timeout")
         with self._lock:
             cid, e = self._entry(res, "reserved")
+            self._leave_reserved(cid, e)
             e.status = "held"
             self._flag(cid, reason)
             self._save()
@@ -708,6 +972,7 @@ class SpendGuard:
             raise TypeError("http_status must be an integer")
         with self._lock:
             cid, e = self._entry(res, "reserved")
+            self._leave_reserved(cid, e)
             self._flag(cid, f"http_{http_status}")
             if e.provider == "openrouter" and http_status >= 400:
                 self._flag(cid, "error_not_charged")
@@ -717,11 +982,63 @@ class SpendGuard:
             self._save()
             return float(e.worst)
 
+    def stop(self, reason: str) -> str:
+        """Stop the guard for every worker (a hard stop, D10(d): no new attempt anywhere). Every
+        reservation waiting now wakes and raises SpendStop, and every later reserve() raises
+        SpendStop, so none of them returns a reservation. The first reason is kept and returned.
+        Like every guard stop it is not written to the state file: a resumed run finds the
+        hard stop in its records and stops again before any call. Call it before settling or
+        cancelling the attempt that caused the stop, so the room that frees is never used.
+        `reason` is a short code or phrase ([A-Za-z0-9_ .:=$/-], at most 200 characters), never
+        a prompt, answer or message text."""
+        if not isinstance(reason, str) or not _STOP_REASON.match(reason):
+            raise ValueError("reason must be 1-200 characters of [A-Za-z0-9_ .:=$/-]")
+        with self._lock:
+            self._stop(reason)
+            return self._stopped
+
     def cancel(self, res: Reservation | str) -> None:
         """Release a reservation whose request was never sent (only while still reserved)."""
         with self._lock:
             cid, e = self._entry(res, "reserved")
+            self._leave_reserved(cid, e)
             del self._entries[cid]
             self._add(e.provider, -e.worst)
             self._flags.append({"call_id": cid, "flag": "cancelled_unsent"})
             self._save()
+
+    # -------------------------------------------------- preflight record (D11)
+    def record_preflight(self, record: Mapping[str, Any]) -> dict:
+        """Record a passing preflight (validate_preflight; `invalidated` must be absent or None)
+        in the guard state, replacing any earlier one. Returns the stored copy."""
+        rec = validate_preflight(record)
+        if rec["invalidated"] is not None:
+            raise SpendCapError("record_preflight records a pass: invalidated must be None")
+        with self._lock:
+            self._preflight = rec
+            self._save()
+            return json.loads(json.dumps(rec))
+
+    def preflight(self) -> dict | None:
+        """A copy of the preflight record (None if there is none)."""
+        with self._lock:
+            return None if self._preflight is None else json.loads(json.dumps(self._preflight))
+
+    def invalidate_preflight(self, code: str) -> bool:
+        """Invalidate the preflight pass (a hard stop, D10(d)) with a short code, saved at once.
+        The first code is kept. Returns False if there is no preflight record."""
+        if not isinstance(code, str) or not _SHORT_CODE.match(code):
+            raise ValueError("code must be a short code like http_400")
+        with self._lock:
+            if self._preflight is None:
+                return False
+            if self._preflight["invalidated"] is None:
+                self._preflight["invalidated"] = code
+                self._save()
+            return True
+
+    def preflight_passed(self, key: Mapping[str, str]) -> bool:
+        """True only for a recorded, not invalidated preflight whose key equals `key`."""
+        with self._lock:
+            p = self._preflight
+            return p is not None and p["invalidated"] is None and p["key"] == dict(key)

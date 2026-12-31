@@ -13,6 +13,7 @@ import logging
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,7 +35,7 @@ from ecoroute.m2.clients import (
     RequestRefused,
     check_no_auxiliary,
 )
-from ecoroute.m2.grading import JudgeSettings, judge_worst_case
+from ecoroute.m2.grading import BlindItem, JudgeSettings, judge_worst_case
 from ecoroute.m2.sandbox import DockerUnavailable, SandboxResult
 from ecoroute.m2.schema import ConfigError, load_config
 from ecoroute.m2.stats import Settings, settings_from_config
@@ -110,7 +111,8 @@ def anth_ok(body, text="Fine answer.", out=50, stop="end_turn"):
     return httpx.Response(200, json={
         "model": body["model"], "stop_reason": stop,
         "content": [{"type": "text", "text": text}],
-        "usage": {"input_tokens": 30, "output_tokens": out},
+        "usage": {"input_tokens": 30, "output_tokens": out, "service_tier": "standard",
+                  "inference_geo": "global"},
     })  # fmt: skip
 
 
@@ -1091,3 +1093,164 @@ def test_paid_stage_accepts_a_data_dir_inside_the_answer_root(
     out = capsys.readouterr().out
     assert code == hs.EXIT_REFUSED and "is blocked" in out  # past the path check
     assert not m2_run.inside_answer_root(m2_run.ROOT / "data" / "m2" / "x")
+
+
+# ---------------------------------------------------------------- review fix: hard stop vs waiters
+
+HARD_TIMEOUT_S = 15.0
+
+
+class _BoundedCondition(threading.Condition):
+    """A guard wait without a timeout fails after HARD_TIMEOUT_S instead of hanging."""
+
+    def wait(self, timeout=None):
+        if timeout is not None:
+            return super().wait(timeout)
+        if not super().wait(HARD_TIMEOUT_S):
+            raise AssertionError("SpendGuard.reserve() still waiting after the hard timeout")
+        return True
+
+
+def _bounded(guard):
+    guard._cond = _BoundedCondition(guard._lock)
+    return guard
+
+
+def _start(fn):
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as err:  # noqa: BLE001 - checked by the test
+            box["error"] = err
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+def _until(cond):
+    deadline = time.monotonic() + HARD_TIMEOUT_S
+    while not cond():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.001)
+
+
+def _join(t):
+    t.join(HARD_TIMEOUT_S)
+    assert not t.is_alive(), "thread still blocked after the hard timeout"
+
+
+OVER_BOUND = {"prompt_tokens": 500, "completion_tokens": 2500, "cost": 0.06,
+              "completion_tokens_details": {"reasoning_tokens": 2100}}  # fmt: skip
+
+
+@pytest.mark.parametrize("hard", ["auto_outside", "judge_over_bound", "request_refused"])
+def test_a_hard_stop_wakes_a_waiting_worker_and_no_attempt_follows(tmp_path, cfg, hard):
+    # The reviewer's scenario: worker A's attempt is in flight; worker B waits in reserve()
+    # because A's worst case leaves no room; A ends in a hard stop and settles (or cancels)
+    # far below its worst case. B must not get the freed room: no new attempt anywhere.
+    gate = threading.Event()
+
+    def held(reply):
+        def fn(body, n):
+            assert gate.wait(HARD_TIMEOUT_S)
+            return reply(body)
+        return fn
+
+    fake = Fake(auto=held(lambda b: or_ok(b, "hi", "openai/some-model")),
+                judge=held(lambda b: or_ok(b, '{"score": 9}', b["model"], dict(OVER_BOUND))))
+    h = make(tmp_path, cfg, [chat_item(1)], fake, fee=False)
+    item = h.items[0]
+    spec_a = h.answer_spec(item, hs.AUTO_MODEL)
+    if hard == "judge_over_bound":
+        spec_a = h._judge_spec(item, HAIKU, BlindItem("b1", item.text, "An answer."),
+                               f"{h.run_id}:{item.item_id}:{HAIKU}:answer:a1")  # fmt: skip
+    if hard == "request_refused":
+        def refused(body):
+            assert gate.wait(HARD_TIMEOUT_S)
+            raise RequestRefused("refused before sending")
+        h.openrouter.send = refused
+    spec_b = h.answer_spec(item, HAIKU)
+    wa, wb = spec_a.worst.usd, spec_b.worst.usd
+    cap = max(wa, wb) + 0.5 * min(wa, wb)  # each fits alone, both together do not
+    h.guard = _bounded(SpendGuard(cap, tmp_path / "tight.json", openrouter_fee_rate=0,
+                                  openrouter_fee_min_usd=0))  # fmt: skip
+    ta, box_a = _start(lambda: h._attempt(spec_a, 1))
+    _until(lambda: h.guard.summary()["reserved_usd"] > 0)  # A is in flight
+    tb, box_b = _start(lambda: h._answer(spec_b))
+    _until(lambda: h.guard.waiting == 1)  # B waits for A
+    gate.set()
+    _join(ta)
+    _join(tb)
+    assert isinstance(box_a.get("error"), hs.HardStop)
+    assert isinstance(box_b.get("error"), (hs.SpendStop, hs._Cancelled)), box_b
+    assert fake.count("anthropic") == 0  # B's attempt was never sent
+    assert h.guard.status_of(f"{spec_b.prefix}1") is None
+    assert h.guard.summary()["reserved_usd"] == 0
+    assert h.guard.stopped == f"hard stop: {box_a['error'].code}"
+
+
+def test_a_reservation_granted_as_the_run_halts_is_cancelled_unsent(tmp_path, cfg):
+    fake = Fake()
+    h = make(tmp_path, cfg, [chat_item(1)], fake)
+    spec = h.answer_spec(h.items[0], HAIKU)
+    reserve = h.guard.reserve
+
+    def reserve_then_halt(*args, **kwargs):
+        res = reserve(*args, **kwargs)
+        h._halt.set()  # a hard stop elsewhere while reserve() was returning
+        return res
+
+    h.guard.reserve = reserve_then_halt
+    with pytest.raises(hs._Cancelled):
+        h._attempt(spec, 1)
+    assert fake.count() == 0 and h.guard.status_of(f"{spec.prefix}1") is None
+    assert h.guard.summary()["reserved_usd"] == 0
+
+
+@pytest.mark.parametrize("usage", [
+    {"input_tokens": 30, "output_tokens": 5, "service_tier": "standard", "inference_geo": "us"},
+    {"input_tokens": 30, "output_tokens": 5, "service_tier": "priority", "inference_geo": "global"},
+    {"input_tokens": 30, "output_tokens": 5, "service_tier": None, "inference_geo": None},
+    {"input_tokens": 30, "output_tokens": 5},
+])  # fmt: skip
+def test_unconfirmed_tier_or_geo_has_its_own_kind_and_stops(tmp_path, cfg, usage):
+    def anth(body, n):
+        if body["model"] == SONNET:
+            return httpx.Response(200, json={"model": SONNET, "stop_reason": "end_turn",
+                                             "content": [{"type": "text", "text": "x"}],
+                                             "usage": usage})  # fmt: skip
+        return None
+
+    fake = Fake(anth=anth)
+    h = make(tmp_path, cfg, [chat_item(1, "tuning"), chat_item(2, "tuning")], fake,
+             stage="tune", workers=1)  # fmt: skip
+    assert h.run() == hs.EXIT_STOPPED
+    rec = calls_of(tmp_path / "run" / "records.jsonl", model=SONNET)
+    assert [r["error_kind"] for r in rec] == ["unconfirmed_tier_geo"]
+    assert fake.count("anthropic", SONNET) == 1
+    assert SpendGuard(50, tmp_path / "state.json").summary()["held_usd"] > 0
+
+
+@dataclass(frozen=True)
+class _RefusalReply(m2_clients.Reply):
+    refusal_category: str | None = None
+    output_blocks: int | None = None
+
+
+@pytest.mark.parametrize("category, blocks, free", [
+    ("cyber", 0, True), (None, 0, True), ("bio", 0, False), ("cyber", 2, False),
+])  # fmt: skip
+def test_a_refusal_is_billed_per_the_refusal_table(tmp_path, cfg, category, blocks, free):
+    fake = Fake()
+    h = make(tmp_path, cfg, [chat_item(1)], fake)
+    spec = h.answer_spec(h.items[0], HAIKU)
+    usage = {"input_tokens": 1000, "output_tokens": 40, "service_tier": "standard",
+             "inference_geo": "global"}  # fmt: skip
+    h.anthropic.send = lambda body: _RefusalReply("", usage, "refusal", HAIKU, 200, None,
+                                                  category, blocks)  # fmt: skip
+    _, rec, _ = h._attempt(spec, 1)
+    assert (rec.cost_usd == 0.0) == free
+    assert h.guard.summary()["spent_usd"] == rec.cost_usd
