@@ -411,7 +411,7 @@ def test_anthropic_timeout_and_connect_error_reach_the_client_as_such():
     assert e.value.kind == "timeout" and e.value.retryable
     with pytest.raises(ClientError) as e:
         client.send(body)
-    assert e.value.kind == "network_error"
+    assert e.value.kind == "connect_error"
     assert client.send(body).http_status == 200  # the script is used up
 
 
@@ -776,7 +776,7 @@ def test_openrouter_timeout_and_connect_error_reach_the_client_as_such():
     assert e.value.kind == "timeout"
     with pytest.raises(ClientError) as e:
         client.send(judge_body())
-    assert e.value.kind == "network_error"
+    assert e.value.kind == "connect_error"
 
 
 def test_openrouter_served_model_can_be_scripted():
