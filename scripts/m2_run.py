@@ -26,7 +26,10 @@ it replays both routers offline and writes the report to reports/m2/main-<size>-
 
 Exit codes: 0 done, 1 calls done but the report could not be built (records kept; run again to
 resume and retry the report), 2 usage, 3 stopped by the spending guard ("stopped at cap, $X
-billed"), 4 refused before any call, 5 hard stop (e.g. a judge reply over the reasoning bound).
+billed"), 4 refused before any call (or code grading stopped by a sandbox error), 5 hard stop
+(a 400, 401, 403, 404 or other non-retryable 4xx, also inside an OpenRouter 200 body; a judge
+reply over the reasoning bound; ...), 6 requests still pending after their round (no score was
+written for them: run the same command again).
 """
 
 from __future__ import annotations
@@ -133,8 +136,8 @@ def _dry_run(args: argparse.Namespace, cfg: dict) -> int:
     def harness(stage: str, items: list, where: Path, run_id: str) -> hs.Harness:
         return hs.Harness(
             cfg, stage, items, guard, where,
-            anthropic=AnthropicClient("dry-run-key", timeout_s=timeout, transport=t_anth),
-            openrouter=OpenRouterClient("dry-run-key", timeout_s=timeout, transport=t_or),
+            anthropic=AnthropicClient(hs.DRY_RUN_KEY, timeout_s=timeout, transport=t_anth),
+            openrouter=OpenRouterClient(hs.DRY_RUN_KEY, timeout_s=timeout, transport=t_or),
             sandbox=hs.DryRunSandbox(), workers=args.workers, fee_rate=0, fee_min_usd=0,
             run_id=run_id,
         )  # fmt: skip
